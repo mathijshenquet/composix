@@ -52,14 +52,23 @@ pub(crate) fn unit_path(path: &str) -> String {
     })
 }
 
+/// The name of a service in the path of a directory. systemd reads the `\x2d` of a unit name
+/// as an escape in some settings that take a path, and not in others. `+` is in no service name.
+pub(crate) fn directory_segment(path: &str) -> String {
+    unit_path(path).replace("\\x2d", "+")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::unit_path;
+    use super::{directory_segment, unit_path};
 
     #[test]
     fn unit_paths_preserve_component_boundaries() {
         assert_eq!(unit_path("tier/api"), "tier-api");
         assert_eq!(unit_path("tier-api"), r"tier\x2dapi");
         assert_ne!(unit_path("a-b/c"), unit_path("a/b-c"));
+        assert_eq!(directory_segment("tier/a_b.c"), "tier-a_b.c");
+        assert_eq!(directory_segment("tier-api"), "tier+api");
+        assert_ne!(directory_segment("a-b/c"), directory_segment("a/b-c"));
     }
 }

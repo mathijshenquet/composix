@@ -47,6 +47,7 @@ pub fn options_for_unit(unit: &str, user: bool) -> Result<ClosedRootOptions> {
     if unit.is_empty()
         || unit.contains('/')
         || !unit
+            .replace(r"\x2d", "-")
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@'))
     {
@@ -62,7 +63,10 @@ pub fn options_for_unit(unit: &str, user: bool) -> Result<ClosedRootOptions> {
         PathBuf::from("/run/cix")
     };
     Ok(ClosedRootOptions {
-        root_directory: runtime.join("closed-roots").join(unit),
+        // No backslash in a path of a unit: systemd reads it as an escape in some settings.
+        root_directory: runtime
+            .join("closed-roots")
+            .join(unit.replace(r"\x2d", "+")),
         gc_root_directory: runtime.join("gcroots"),
         identity_override: None,
         resolver_source: PathBuf::from("/etc/resolv.conf"),
@@ -227,6 +231,17 @@ mod tests {
     fn unsafe_identity_is_refused() {
         assert!(validate_identity("escape:0:0").is_err());
         assert!(validate_identity("line\nbreak").is_err());
+    }
+
+    #[test]
+    fn an_escaped_unit_name_gives_a_root_without_a_backslash() {
+        let root = |unit| options_for_unit(unit, false).map(|options| options.root_directory);
+        assert_eq!(
+            root(r"cix-a-my\x2dapi.service").unwrap(),
+            PathBuf::from("/run/cix/closed-roots/cix-a-my+api.service")
+        );
+        assert!(root(r"cix-a\x2fb.service").is_err());
+        assert!(root("cix-a+b.service").is_err());
     }
 
     #[test]

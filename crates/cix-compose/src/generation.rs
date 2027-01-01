@@ -20,6 +20,7 @@ use crate::{
         bind_value, collect_shared_directories, manifest_directory, private_service,
         render_shared_directory_unit, shared_group, DirectoryBacking, DirectoryRole,
     },
+    directory_segment,
     model::{Restart, DEFAULT_RESTART_WINDOW},
     network::{
         default_leases, filesystem_segment, namespace_name, netns_unit_name, parent_path,
@@ -625,7 +626,7 @@ fn render_units(
         }
         let compiled = compile_unit_for_host(
             &checked_service.store_path,
-            &service_segment,
+            &directory_segment(service_name),
             &compiled_service,
             &checked_service.config,
             UnitMode::System,

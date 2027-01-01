@@ -26,7 +26,7 @@ scenario.node ''
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down gc")
 
   with subtest("a service restarts after the cix that made its unit was replaced"):
-      machine.succeed("mkdir -p /tmp/old/bin; cp ${cix}/bin/.cix-wrapped /tmp/old/bin/cix")
+      machine.succeed("cp -r ${cix} /tmp/old; chmod -R u+w /tmp/old; mv /tmp/old/bin/.cix-wrapped /tmp/old/bin/cix")
       old = machine.succeed("nix store add-path --name cix-old /tmp/old").strip()
       machine.succeed(f"CIX_STATE_DIR=/var/lib/cix-index {old}/bin/cix up --closed-root /tmp/scenario/compose.json")
       machine.succeed(f"grep -rF {old}/bin/cix $(readlink -f /nix/var/nix/profiles/cix-compose-gc)/units")

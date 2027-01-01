@@ -10,6 +10,7 @@ use cix_manifest::Service;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    directory_segment,
     generation::{DirectoryBackingKind, ManifestDirectory},
     model::ComposeService,
     resolve::{CheckResult, CheckedService},
@@ -417,7 +418,7 @@ fn private_host_path(composite: &str, service: &str, role: DirectoryRole, path: 
         DirectoryRole::Run => "/run",
     };
     Path::new(root)
-        .join(format!("cix-{composite}-{}", unit_path(service)))
+        .join(format!("cix-{composite}-{}", directory_segment(service)))
         .join(path.strip_prefix("/").expect("validated absolute path"))
 }
 

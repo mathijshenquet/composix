@@ -223,6 +223,18 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-service-names": [
+      "compose-core",
+      "compose-directories",
+      "index-local",
+      "runtime-core",
+      "runtime-directories"
+    ],
+    "scenario-root-helpers": [
+      "compose-core",
+      "index-local",
+      "runtime-core"
+    ],
     "scenario-control-socket": [
       "compose-core",
       "compose-directories",
