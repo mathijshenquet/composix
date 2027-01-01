@@ -187,7 +187,7 @@ scenario.nodeWith {
           "head -50 /var/lib/cix-compose/*/instances/*.json /run/cix-compose/*/instances/*.runs /run/cix-compose/*.json "
           + (f"/tmp/{file}.log " if file else "")
           + "; tail -20 /var/lib/cix-*/var/lib/lease/log; ps -ef | grep '[c]ix '; systemctl list-jobs --no-pager"
-          + "; journalctl --no-pager -n 60 -u 'cix-*@*' -t cix"
+          + "; for u in $(systemctl list-units --all --no-legend --plain 'cix-*@*' | awk '{ print $1 }'); do systemctl cat $u | grep -E '^(Exec|User|Dynamic)'; journalctl --no-pager -n 40 -u $u; done"
       )[1])
 
   def background_result(file):
