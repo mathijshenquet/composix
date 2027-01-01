@@ -183,7 +183,6 @@ dependencies = [
  "sha2",
  "signal-hook",
  "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -201,7 +200,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror",
  "url",
 ]
 
@@ -212,7 +210,6 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -273,7 +270,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "url",
 ]
 

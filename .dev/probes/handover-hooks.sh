@@ -40,6 +40,8 @@ while :; do
 done
 EOF
 sudo -n tee "/run/systemd/system/$name@.service" >/dev/null <<EOF
+[Unit]
+StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=all

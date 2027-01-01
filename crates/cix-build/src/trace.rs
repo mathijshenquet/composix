@@ -1012,7 +1012,9 @@ fn encode_relative(relative: &Path) -> String {
 fn decode_hex(encoded: &str) -> Vec<u8> {
     encoded
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
             let low = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;

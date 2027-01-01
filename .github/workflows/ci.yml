@@ -11,7 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
-      - uses: dtolnay/rust-toolchain@stable
+      # The version devenv has. A moving one turns CI red by itself: new lints arrive every six weeks.
+      - uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: rustfmt, clippy
       - name: Install bubblewrap and unrestrict userns (RUN sandbox; Ubuntu's apparmor
