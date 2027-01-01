@@ -150,7 +150,7 @@ inactive
 ```console
 $ jq '.children.alerts.env.VERSION = "two"' compose.json > next.json && mv next.json compose.json
 $ cix up compose.json > /dev/null 2>&1
-$ until [ "$(systemctl show -P ActiveState cix-weather-alerts@blue)" = inactive ]; do sleep 1; done; \
+$ until [ "$(systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green | xargs)" = "inactive active" ]; do sleep 1; done; \
   systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 inactive
 active
@@ -220,7 +220,7 @@ A rollback is a handover too, in the other direction:
 
 ```console
 $ cix rollback weather > /dev/null 2>&1
-$ until grep -q 'two passive' /var/lib/cix-weather-alerts/var/lib/alerts/log; do sleep 1; done; \
+$ until grep -v sends /var/lib/cix-weather-alerts/var/lib/alerts/log | tail -1 | grep -q 'one active'; do sleep 1; done; \
   sort -s -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
 two passive
 one active
