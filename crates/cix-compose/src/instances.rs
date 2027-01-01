@@ -693,8 +693,6 @@ pub(crate) struct Plan {
     pub(crate) targets: BTreeSet<String>,
     /// The services whose instance in the goal differs from their target's.
     pub(crate) handovers: BTreeSet<String>,
-    /// What a running instance needs, by the service it belongs to.
-    needs: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Reads, or for a new service writes, each record: blue is the first target. A
@@ -753,18 +751,37 @@ pub(crate) fn plan(composite: &str, goal: &Path, manifest: &Manifest) -> Result<
                 }
             }
         }
-        if !runs.is_empty() {
-            plan.needs.insert(
-                service,
-                crate::activation::unit_text(goal, target)?
+    }
+    Ok(plan)
+}
+
+/// The units that the running instances of each service of `manifest` require, each in
+/// the generation it runs from. Changes nothing, so that a change can be refused before
+/// it begins.
+pub(crate) fn needs(
+    composite: &str,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut needs = BTreeMap::<String, BTreeSet<String>>::new();
+    for (service, units) in services(manifest) {
+        let Some(place) = read_record(composite, &service)? else {
+            continue;
+        };
+        for instance in runs(composite, &service)?.keys() {
+            let (Some(generation), Some(unit)) =
+                (place.generation.get(instance), units.get(instance))
+            else {
+                continue;
+            };
+            needs.entry(service.clone()).or_default().extend(
+                crate::activation::unit_text(generation, unit)?
                     .iter()
                     .filter_map(|line| line.strip_prefix("Requires="))
-                    .flat_map(|value| value.split(' ').map(str::to_owned))
-                    .collect(),
+                    .flat_map(|value| value.split(' ').map(str::to_owned)),
             );
         }
     }
-    Ok(plan)
+    Ok(needs)
 }
 
 /// The units of `units` that run, start, stop or wait to restart.
@@ -793,8 +810,11 @@ fn same_text(one: &Path, other: &Path, unit: &str) -> Result<bool> {
 }
 
 /// CIP-116 §3.4: nothing that cix restarts takes an instance along.
-pub(crate) fn refuse_restarts_under(plan: &Plan, restarts: &BTreeSet<String>) -> Result<()> {
-    for (service, needs) in &plan.needs {
+pub(crate) fn refuse_restarts_under(
+    needs: &BTreeMap<String, BTreeSet<String>>,
+    restarts: &BTreeSet<String>,
+) -> Result<()> {
+    for (service, needs) in needs {
         let taken = needs.intersection(restarts).cloned().collect::<Vec<_>>();
         if !taken.is_empty() {
             bail!(

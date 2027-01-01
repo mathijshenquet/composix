@@ -359,6 +359,9 @@ pub(crate) fn transition(
         converge(layout, host, name, goal, &clean, rotated, false)?;
         return Ok(Outcome::Done);
     }
+    if mode == Mode::Transaction {
+        refuse_restarts_under_instances(layout, name, goal, &manifest, rotated)?;
+    }
     let mut journal = open_change(layout, name, goal)?;
     if mode == Mode::Activate {
         // The goal is active, so this is the repair.
@@ -418,6 +421,26 @@ pub(crate) fn transition(
             "activation failed, and returning to the active generation failed too: {repair_error:#}; run cix up or cix rollback again to repair"
         ))),
     }
+}
+
+/// CIP-116 §3.4 before anything stops: the restarts that the forward converge of an up
+/// or a rollback to `goal` would make, against what the running instances need.
+fn refuse_restarts_under_instances(
+    layout: &Layout,
+    name: &str,
+    goal: &Path,
+    manifest: &Manifest,
+    rotated: &BTreeSet<String>,
+) -> Result<()> {
+    let mut generations = read_journal(layout, name)?
+        .map(|journal| journal.generations)
+        .unwrap_or_default();
+    generations.extend(linked(layout, name)?.generations());
+    generations.extend(instances::generations(name)?);
+    generations.insert(goal.to_path_buf());
+    let differing = differing(&generations, goal, manifest)?;
+    let (infrastructure, _) = restart_plan(name, manifest, &differing, rotated);
+    instances::refuse_restarts_under(&instances::needs(name, manifest)?, &infrastructure)
 }
 
 /// Stops every candidate of `name`. It stops being one first, under its
@@ -654,7 +677,9 @@ fn converge(
     let (mut infrastructure, mut services) = restart_plan(name, &manifest, &differing, rotated);
     infrastructure.retain(|unit| !halted.contains(unit));
     services.retain(|unit| !halted.contains(unit));
-    instances::refuse_restarts_under(&plan, &infrastructure)?;
+    // An up or a rollback was refused before it began (refuse_restarts_under_instances);
+    // this guards a repair, which returns to what ran before.
+    instances::refuse_restarts_under(&instances::needs(name, &manifest)?, &infrastructure)?;
     let halted = halted
         .into_iter()
         .chain(journal.stopped.intersection(&plan.targets).cloned())

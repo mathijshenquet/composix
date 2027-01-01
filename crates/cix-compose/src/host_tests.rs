@@ -410,3 +410,57 @@ fn an_older_up_does_not_stop_the_candidate_of_a_newer_one() {
     assert_eq!(record().generation["green"], three);
     assert_eq!(active_state(GREEN), "active");
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_refused_change_stops_nothing_and_leaves_active_working() {
+    reset();
+    let instance = "[Unit]\nRequires=cix-w-shared-x.service\n";
+    let one = generation(
+        1,
+        &[
+            (BLUE, "instance", SERVICE, instance),
+            (GREEN, "instance", SERVICE, instance),
+            ("cix-w-shared-x.service", "edge", "", "one"),
+            ("cix-w-old.service", "service", "old", "old"),
+        ],
+    );
+    let two = generation(
+        2,
+        &[
+            (BLUE, "instance", SERVICE, instance),
+            (GREEN, "instance", SERVICE, instance),
+            ("cix-w-shared-x.service", "edge", "", "two"),
+        ],
+    );
+    active(&one, &[&one]);
+    linked(&one, &[BLUE, "cix-w-shared-x.service", "cix-w-old.service"]);
+    running(&[("blue", true)]);
+    unit_state("cix-w-shared-x.service", "ActiveState=active\n");
+    unit_state("cix-w-old.service", "ActiveState=active\n");
+    instances::write_record(COMPOSITE, SERVICE, &place("blue", None, &[("blue", &one)])).unwrap();
+    let host = host_lock();
+    let transition = |goal: &Path| {
+        activation::transition(
+            &Layout::system(),
+            &host,
+            COMPOSITE,
+            goal,
+            &BTreeSet::new(),
+            Mode::Transaction,
+            &[goal.to_path_buf()],
+            || Ok(()),
+        )
+    };
+    let refused = transition(&two).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("cix refuses such a change"),
+        "{refused:#}"
+    );
+    assert_eq!(active_state("cix-w-old.service"), "active");
+    assert!(!Path::new("/run/cix-compose/w.json").exists());
+    for _ in 0..2 {
+        transition(&one).unwrap();
+        assert_eq!(active_state("cix-w-old.service"), "active");
+    }
+}
