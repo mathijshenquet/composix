@@ -145,6 +145,15 @@
     }
   ],
   "scenarios": {
+    "scenario-activation-history": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-activation-power": [
       "compose-core",
       "compose-directories",
@@ -285,6 +294,60 @@
       "index-local",
       "runtime-core",
       "runtime-directories"
+    ],
+    "scenario-steps-broken-fail": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-broken-kill": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-repair-fail": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-repair-kill": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-up-fail": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-up-kill": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
     ],
     "scenario-stopdispo": [
       "compose-core",

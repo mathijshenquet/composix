@@ -116,6 +116,10 @@ pub fn up(
     };
     warn_degradations(&built.manifest);
     let generation = built.store_path.clone();
+    let mut history = host::history(&name)?;
+    if history.last() != Some(&generation) {
+        history.push(generation.clone());
+    }
     let result =
         host::register_generation_gc_roots(&name, &generation, &built.manifest).and_then(|()| {
             activation::transition(
@@ -127,14 +131,16 @@ pub fn up(
                 Mode::Transaction,
                 || {
                     save_secret_state(&name, &secret_state)?;
-                    host::commit_active(&name, &generation, true)
+                    host::commit_active(&name, &generation, &history)
                 },
             )
         });
     if let Err(error) = result {
         let in_use = activation::in_use(&Layout::system(), &name)?;
         host::drop_unreferenced_gc_roots(&name, &generation, &in_use)?;
-        release_ipam(&new_leases)?;
+        if active_generation(&name)?.as_deref() != Some(generation.as_path()) {
+            release_ipam(&new_leases)?;
+        }
         return Err(error.context(format!("cix up {name} failed")));
     }
     println!("activated {name} from {}", generation.display());
@@ -364,22 +370,16 @@ pub fn rollback(name: &str) -> Result<()> {
     validate_composite_name(name)?;
     let _composite = Lock::composite(name)?;
     let host = Lock::host()?;
-    let history = host::history(name)?;
-    let reference = match active_generation(name)? {
-        Some(active) => active,
-        None => history
-            .last()
-            .cloned()
-            .with_context(|| format!("composite {name:?} has no generation to roll back"))?,
-    };
-    let previous = host::generation_before(&history, &reference)
-        .with_context(|| {
-            format!(
-                "composite {name:?} has no generation before {}",
-                reference.display()
-            )
-        })?
-        .clone();
+    let mut history = host::history(name)?;
+    let index = host::rollback_target(&history).with_context(|| match history.last() {
+        Some(last) => format!(
+            "composite {name:?} has no generation before {}",
+            last.display()
+        ),
+        None => format!("composite {name:?} has no generation to roll back"),
+    })?;
+    history.truncate(index + 1);
+    let previous = history[index].clone();
     activation::transition(
         &Layout::system(),
         &host,
@@ -387,7 +387,7 @@ pub fn rollback(name: &str) -> Result<()> {
         &previous,
         &BTreeSet::new(),
         Mode::Transaction,
-        || host::commit_active(name, &previous, false),
+        || host::commit_active(name, &previous, &history),
     )
     .with_context(|| format!("cix rollback {name} failed"))?;
     println!("rolled back {name} to {}", previous.display());
