@@ -464,3 +464,34 @@ fn a_refused_change_stops_nothing_and_leaves_active_working() {
         assert_eq!(active_state("cix-w-old.service"), "active");
     }
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_first_up_that_never_says_ready_ends_after_within() {
+    reset();
+    let (one, _, _) = three();
+    unit_state(BLUE, "Job=7\n");
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let host = host_lock();
+        let result = activation::transition(
+            &Layout::system(),
+            &host,
+            COMPOSITE,
+            &one,
+            &BTreeSet::new(),
+            Mode::Transaction,
+            std::slice::from_ref(&one),
+            || Ok(()),
+        );
+        done.send(result.map(|_| ())).unwrap();
+    });
+    let error = finished
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the up returns after within")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(&format!("{BLUE} did not say READY within 3s")),
+        "{error:#}"
+    );
+}
