@@ -4,11 +4,16 @@
 # are refused at check time with an error that teaches.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
-  # Touches 8M more memory every 100ms, far past its 64M limit.
+  # After SIGUSR1 it touches 8M more memory every 100ms, far past its 64M limit.
+  # It waits, because `cix up` rightly fails when a service dies while it looks.
   hog = pkgs.runCommand "scenario-limits-hog" { } ''
     mkdir -p "$out/opt/limits"
     cat > "$out/opt/limits/hog.py" <<'PY'
+    import signal
     import time
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    print("limits-hog ready", flush=True)
+    signal.sigwait([signal.SIGUSR1])
     chunks = []
     for step in range(1, 64):
         chunks.append(bytearray(8 * 1024 * 1024))
@@ -74,6 +79,8 @@ scenario.nodeWith {
   machine.succeed(env + "cix up /tmp/scenario/compose.json")
 
   with subtest("exceeding memory kills the service"):
+      machine.wait_until_succeeds("journalctl -u cix-limits-hog.service --no-pager -o cat | grep -Fx 'limits-hog ready'", timeout=60)
+      machine.succeed("systemctl kill --signal USR1 --kill-whom main cix-limits-hog.service")
       machine.wait_until_succeeds("systemctl show cix-limits-hog.service --property=Result --value | grep -qx oom-kill", timeout=60)
       journal = machine.succeed("journalctl -u cix-limits-hog.service --no-pager -o cat")
       assert "limits-hog holds 8M" in journal, journal
