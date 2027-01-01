@@ -217,3 +217,35 @@ fn ready_completes_the_pending_change() {
     drop(host_lock());
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_stale_run_of_a_colour_does_not_refuse_its_next_start() {
+    reset();
+    let (one, two, three) = three();
+    running(&[("green", true)]);
+    let mut runs: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read("/run/cix-compose/w/instances/alerts.runs").unwrap())
+            .unwrap();
+    runs.insert(
+        "blue".into(),
+        serde_json::json!({ "invocation": "ended-without-a-hook", "ready": true }),
+    );
+    fs::write(
+        "/run/cix-compose/w/instances/alerts.runs",
+        serde_json::to_vec(&runs).unwrap(),
+    )
+    .unwrap();
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("green", None, &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    instances::begin(COMPOSITE, &three, &BTreeSet::from([SERVICE.to_owned()])).unwrap();
+    assert!(matches!(
+        instances::condition(COMPOSITE, SERVICE, "blue").unwrap(),
+        instances::Condition::Start
+    ));
+    assert_eq!(record().candidate.as_deref(), Some("blue"));
+}

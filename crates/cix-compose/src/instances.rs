@@ -335,9 +335,9 @@ fn runs_path(composite: &str, service: &str) -> PathBuf {
     directory(composite).join(format!("{}.runs", unit_path(service)))
 }
 
-/// The instances that passed their condition and still run in that invocation. A crash
-/// with `Restart=` runs no `ExecStopPost=` on systemd 261, so what the file says is
-/// checked against systemd.
+/// The instances that passed their condition and still run in that invocation. A stop
+/// hook that failed leaves its run in the file, so what the file says is checked against
+/// systemd.
 pub(crate) fn runs(composite: &str, service: &str) -> Result<BTreeMap<String, Run>> {
     let unit = crate::activation::service_unit_name(composite, service);
     let mut live = BTreeMap::new();
@@ -848,6 +848,12 @@ pub(crate) fn begin(
         let other = Place::other(&place.target);
         if runs(composite, service)?.contains_key(other) {
             bail!("{other} of {service} still runs, so it cannot start as the new version");
+        }
+        // A run of this colour that ended without its stop hook would make the
+        // condition take the new candidate for one that already exited.
+        let mut recorded = recorded_runs(composite, service)?;
+        if recorded.remove(other).is_some() {
+            write_runs(composite, service, &recorded)?;
         }
         place.candidate = Some(other.to_owned());
         place
