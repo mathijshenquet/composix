@@ -32,7 +32,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     # The tests write generations of their own into /nix/store, which the VM mounts read-only.
     print(machine.succeed(
-        "unshare --mount sh -c 'mount -o remount,rw /nix/store && "
+        "unshare --mount sh -c 'mount -o remount,bind,rw /nix/store && "
         "PATH=${../host-tests}:$PATH exec ${tests}/bin/cix-compose-tests --ignored --test-threads=1 host_tests::' 2>&1"
     ))
   '';
