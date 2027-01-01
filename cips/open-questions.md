@@ -10,6 +10,12 @@ questions live in `cips/draft/` — this file only points at them.
 
 ## Open drafts in the inbox (each self-contained)
 
+- [fewer-new-commands](draft/fewer-new-commands.md) — drop `handover abort`
+  and `prune`, hide `activate`.
+- [network-reach](draft/network-reach.md) — what a service with a port, and
+  `egress` in a pod, can still reach.
+- [host-lifecycle-details](draft/host-lifecycle-details.md) — restart delay,
+  exit 0, private shared memory, old units, groups on NixOS.
 - [nodes-and-edges](draft/nodes-and-edges.md) — the language epoch:
   argv-first steps (one command per node), heredoc-only shell,
   LET/ARG + per-node WITH edges (builder-ENV banned, leaf-ENV stays),
