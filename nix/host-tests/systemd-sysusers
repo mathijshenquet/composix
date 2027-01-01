@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "systemd-sysusers $*" >> /run/cix-compose/calls

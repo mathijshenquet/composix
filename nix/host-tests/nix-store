@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "nix-store $*" >> /run/cix-compose/calls
+[ "$1" = --add-root ] && { mkdir -p "$(dirname "$2")"; ln -sfn "$5" "$2"; }
+exit 0

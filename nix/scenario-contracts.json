@@ -118,6 +118,13 @@
       ]
     },
     {
+      "surface": "host-tests",
+      "paths": [
+        "crates/cix-compose/src/host_tests.rs",
+        "nix/host-tests/**"
+      ]
+    },
+    {
       "surface": "compose-network",
       "paths": [
         "crates/cix-compose/src/network.rs"
@@ -281,6 +288,14 @@
       "compose-observability",
       "host-boot",
       "index-local",
+      "runtime-core"
+    ],
+    "scenario-host-tests": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "compose-observability",
+      "host-tests",
       "runtime-core"
     ],
     "scenario-health": [

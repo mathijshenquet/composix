@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# A systemctl for the host tests: units are files of properties under
+# /run/cix-compose/fake, and every call is appended to /run/cix-compose/calls.
+import os
+import sys
+
+FAKE = "/run/cix-compose/fake/"
+DEFAULTS = {
+    "ActiveState": "inactive",
+    "SubState": "dead",
+    "InvocationID": "",
+    "Job": "",
+    "Result": "success",
+    "ExecMainCode": "0",
+    "ExecMainStatus": "0",
+    "NRestarts": "0",
+    "RestartUSec": "100ms",
+    "ExecMainStartTimestampMonotonic": "1",
+    "ActiveEnterTimestampMonotonic": "1",
+    "KillSignal": "15",
+    "NeedDaemonReload": "no",
+}
+os.makedirs(FAKE, exist_ok=True)
+arguments = sys.argv[1:]
+with open("/run/cix-compose/calls", "a") as calls:
+    calls.write("systemctl " + " ".join(arguments) + "\n")
+
+
+def read(unit):
+    properties = dict(DEFAULTS)
+    try:
+        with open(FAKE + unit) as file:
+            properties.update(line.split("=", 1) for line in file.read().splitlines())
+    except FileNotFoundError:
+        pass
+    return properties
+
+
+def write(unit, properties):
+    with open(FAKE + unit, "w") as file:
+        file.write("".join(f"{key}={value}\n" for key, value in properties.items()))
+
+
+command = arguments[0] if arguments else ""
+if os.path.exists(f"/run/cix-compose/fail-systemctl-{command}"):
+    print(f"injected failure of systemctl {command}", file=sys.stderr)
+    sys.exit(1)
+if command == "show":
+    names, units, values, index = [], [], False, 1
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in ("-p", "-P"):
+            values = argument == "-P"
+            names.extend(arguments[index + 1].split(","))
+            index += 1
+        elif argument.startswith("--property="):
+            names.extend(argument.removeprefix("--property=").split(","))
+        elif argument == "--value":
+            values = True
+        elif not argument.startswith("-"):
+            units.append(argument)
+        index += 1
+    print("\n\n".join(
+        "\n".join(read(unit).get(name, "") if values else f"{name}={read(unit).get(name, '')}" for name in names)
+        for unit in units
+    ))
+elif command in ("start", "restart", "stop"):
+    for unit in arguments[1:]:
+        if unit.startswith("-"):
+            continue
+        properties = read(unit)
+        properties["ActiveState"] = "inactive" if command == "stop" else "active"
+        properties["SubState"] = "dead" if command == "stop" else "running"
+        if command == "stop":
+            properties["InvocationID"] = ""
+        write(unit, properties)
+elif command == "is-active":
+    units = [unit for unit in arguments[1:] if not unit.startswith("-")]
+    sys.exit(0 if any(read(unit)["ActiveState"] == "active" for unit in units) else 3)
