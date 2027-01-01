@@ -197,6 +197,9 @@ pub(crate) fn watch_handovers(
         let mut exited = Vec::new();
         let mut took_over = Vec::new();
         for service in services {
+            instances::ready_again(name, service).with_context(|| {
+                format!("the new instance of {service} said READY, but cix could not record it; both instances keep running")
+            })?;
             let place = instances::read_record(name, service)?
                 .with_context(|| format!("the record of {service} is gone"))?;
             if place.candidate.is_some() {

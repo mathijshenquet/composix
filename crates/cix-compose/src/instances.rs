@@ -519,23 +519,49 @@ pub(crate) fn ready(composite: &str, service: &str, instance: &str) -> Result<()
         let mut runs = runs(composite, service)?;
         runs.entry(instance.to_owned()).or_default().ready = true;
         write_runs(composite, service, &runs)?;
-        let mut place = read_record(composite, service)?
-            .with_context(|| format!("no record of the instances of {service}"))?;
-        if place.candidate.as_deref() == Some(instance) {
-            place.target = instance.to_owned();
-            place.candidate = None;
-            write_record(composite, service, &place)?;
-            let other = Place::other(instance);
-            if let Some(run) = runs.get(other) {
-                if let Err(error) =
-                    arm_retire(composite, service, &place.generation[instance], other, run)
-                {
-                    eprintln!("warning: {other} of {service} will not be retired: {error:#}");
-                }
+        take_over(composite, service, instance, &runs)?;
+    }
+    crate::activation::complete_after_release(composite);
+    Ok(())
+}
+
+/// Under the service's lock: the candidate `instance`, which said `READY`, becomes the
+/// target, and `retire` is armed for the other.
+fn take_over(
+    composite: &str,
+    service: &str,
+    instance: &str,
+    runs: &BTreeMap<String, Run>,
+) -> Result<()> {
+    let mut place = read_record(composite, service)?
+        .with_context(|| format!("no record of the instances of {service}"))?;
+    if place.candidate.as_deref() == Some(instance) {
+        place.target = instance.to_owned();
+        place.candidate = None;
+        write_record(composite, service, &place)?;
+        let other = Place::other(instance);
+        if let Some(run) = runs.get(other) {
+            if let Err(error) =
+                arm_retire(composite, service, &place.generation[instance], other, run)
+            {
+                eprintln!("warning: {other} of {service} will not be retired: {error:#}");
             }
         }
     }
-    crate::activation::complete_after_release(composite);
+    Ok(())
+}
+
+/// Finishes a `READY` that its hook recorded in the runs file but not in the record, as
+/// on a full disk: the candidate said it, so it takes over now.
+pub(crate) fn ready_again(composite: &str, service: &str) -> Result<()> {
+    let _lock = lock(composite, service)?;
+    let Some(candidate) = read_record(composite, service)?.and_then(|place| place.candidate) else {
+        return Ok(());
+    };
+    let runs = runs(composite, service)?;
+    if runs.get(&candidate).is_some_and(|run| run.ready) {
+        take_over(composite, service, &candidate, &runs)?;
+    }
     Ok(())
 }
 
