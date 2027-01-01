@@ -47,6 +47,12 @@ scenario.nodeWith scenario.moduleConfig ''
   assert "activated keep from" in boot_log
   assert "parked" not in boot_log
 
+  # A garbage collection right after the reboot takes nothing away that a restart needs.
+  machine.succeed("nix-collect-garbage -d")
+  machine.succeed("systemctl restart cix-keep-db.service cix-keep-api.service")
+  machine.wait_until_succeeds("curl --max-time 5 --fail --silent http://127.0.0.1:18080/ | grep -Fx v1:PONG")
+  machine.succeed(env + "cix ls | grep -Fx scenario-api:v1")
+
   # The composite that was taken down stays down.
   machine.fail("curl --max-time 2 --silent http://127.0.0.1:18081/")
   machine.succeed("test -z \"$(find /run/systemd/system -name 'cix-parked*')\"")

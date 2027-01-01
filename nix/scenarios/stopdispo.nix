@@ -6,7 +6,9 @@ let
     mkdir -p "$out/bin"
     cat > "$out/bin/stopdispo" <<'SH'
     #!${pkgs.runtimeShell}
-    exec ${pkgs.coreutils}/bin/sleep infinity
+    # Takes longer to stop than the host's default of 1 s allows.
+    trap '${pkgs.coreutils}/bin/sleep 4; echo stopped-cleanly; exit 0' QUIT
+    while :; do ${pkgs.coreutils}/bin/sleep 0.2; done
     SH
     chmod 0755 "$out/bin/stopdispo"
     cat > "$out/cix-manifest.json" <<'EOF'
@@ -20,7 +22,7 @@ let
       "children": {
         "service": {
           "item": "scenario-stopdispo:v1",
-          "stopTimeout": "3s"
+          "stopTimeout": "5min"
         }
       }
     }
@@ -31,6 +33,7 @@ scenario.node ''
   machine.succeed("cp ${compose} /tmp/scenario/compose.json")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/compose.json")
   machine.succeed("systemctl cat cix-stopdispo-service.service | grep -Fx 'KillSignal=SIGQUIT'")
-  machine.succeed("test \"$(systemctl show cix-stopdispo-service.service --property=TimeoutStopUSec --value)\" = 3s")
+  machine.succeed("test \"$(systemctl show cix-stopdispo-service.service --property=TimeoutStopUSec --value)\" = 5min")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down stopdispo")
+  machine.succeed("journalctl -u cix-stopdispo-service.service --no-pager -o cat | grep -Fx stopped-cleanly")
 ''

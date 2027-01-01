@@ -223,6 +223,11 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-host-surface": [
+      "compose-core",
+      "index-local",
+      "runtime-core"
+    ],
     "scenario-dirs2": [
       "compose-core",
       "compose-directories",
