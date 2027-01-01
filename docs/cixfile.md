@@ -600,6 +600,33 @@ a signal that process 1 has no handler for. So handle SIGTERM in the program. Wi
 each stop, update and rollback waits for the whole stop limit and then kills it. That limit is
 `stopTimeout` in compose, else the `IN` time of `READINESS`, else the host's default.
 
+<a id="control-socket"></a>
+
+### A directory that others may use
+
+To let an operator, or one other service, reach a service by a unix socket, or read its files,
+give it a directory that you own. cix never changes the owner or mode of such a directory, so a
+group decides who gets in:
+
+```nix
+systemd.tmpfiles.rules = [ "d /run/control-server 2750 control-server control-operators" ];
+```
+
+```json
+"server": {
+  "item": "server:v1",
+  "identity": "control-server",
+  "dirs": { "/run/control": { "host": "/run/control-server" } }
+}
+```
+
+The service makes its socket in `/run/control` and gives it mode 0660. The `2` in 2750 gives what
+it makes there the group of the directory. Members of `control-operators` can connect, others
+cannot. Another service gets in with the same `dirs` line when its `identity` is a member of that
+group. Each identity needs a group of its own name, next to any other. This also works in a closed
+root. `nix/scenarios/control-socket.nix` tests all of it; `nix/scenarios/adopt-state.nix` does the
+same for a directory with data.
+
 <a id="closed-root"></a>
 
 ### Closed-root audit mode

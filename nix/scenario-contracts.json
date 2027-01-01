@@ -223,6 +223,13 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-control-socket": [
+      "compose-core",
+      "compose-directories",
+      "index-local",
+      "runtime-core",
+      "runtime-directories"
+    ],
     "scenario-host-surface": [
       "compose-core",
       "index-local",
