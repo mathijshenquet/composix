@@ -47,3 +47,9 @@ Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numb
   because `register_generation_gc_roots` roots it.
 - systemd reads the `\x2d` of an escaped unit name in some settings that take a path, and not in
   others, depending on its version. Paths use `directory_segment`, without a backslash.
+- systemd 261 runs a `+` command (`ExecCondition=+`, `ExecStartPost=+`, …) in the
+  unit's mount namespace, although its man page says the file-system namespacing is
+  not applied: such a command sees the unit's `/var/lib` tmpfs, not the host's. The
+  instance hooks of CIP-116 therefore join PID 1's mount namespace first. It also has
+  the unit's PATH, which does not hold `systemctl` on NixOS.
+- `systemctl is-active a b` exits 0 when at least one of the units is active.
