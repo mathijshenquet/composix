@@ -411,7 +411,7 @@ fn render_units(
         sysusers.push_str(&format!("g {group} - -\n"));
         let members = std::iter::once(edge.producer.child.as_str())
             .chain(edge.consumers.keys().map(String::as_str))
-            .map(|service| service_unit_name(composite, service))
+            .flat_map(|service| running_units(composite, checked, service))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -435,7 +435,7 @@ fn render_units(
             .or_default()
             .push(EdgeClaim {
                 unit: edge_unit.clone(),
-                dependency: None,
+                dependency: Vec::new(),
                 group: group.clone(),
                 source: format!("/run/{runtime}"),
                 destination: edge.producer.path.display().to_string(),
@@ -443,7 +443,7 @@ fn render_units(
         for (consumer, config) in &edge.consumers {
             service_edges.entry(consumer).or_default().push(EdgeClaim {
                 unit: edge_unit.clone(),
-                dependency: Some(service_unit_name(composite, &edge.producer.child)),
+                dependency: running_units(composite, checked, &edge.producer.child),
                 group: group.clone(),
                 source: format!("/run/{runtime}"),
                 destination: config
@@ -715,7 +715,11 @@ fn render_units(
         let after = requires
             .iter()
             .cloned()
-            .chain(claims.iter().filter_map(|claim| claim.dependency.clone()))
+            .chain(
+                claims
+                    .iter()
+                    .flat_map(|claim| claim.dependency.iter().cloned()),
+            )
             .chain(
                 unit_properties
                     .iter()
@@ -963,7 +967,7 @@ fn render_units(
 #[derive(Clone)]
 struct EdgeClaim {
     unit: String,
-    dependency: Option<String>,
+    dependency: Vec<String>,
     group: String,
     source: String,
     destination: String,
@@ -1069,6 +1073,23 @@ fn add_unit_dependencies(
         &format!("\n{properties}\n[Service]\n"),
         1,
     )
+}
+
+/// The units that run `service`: its instances with handover, else its service unit.
+fn running_units(composite: &str, checked: &CheckResult, service: &str) -> Vec<String> {
+    let unit = service_unit_name(composite, service);
+    if checked
+        .services
+        .get(service)
+        .is_some_and(|service| service.declaration.handover.is_some())
+    {
+        instances::INSTANCES
+            .iter()
+            .map(|instance| instances::unit_name(&unit, instance))
+            .collect()
+    } else {
+        vec![unit]
+    }
 }
 
 fn service_unit_name(composite: &str, path: &str) -> String {
