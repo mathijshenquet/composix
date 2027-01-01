@@ -305,20 +305,26 @@ pub(crate) fn runs(composite: &str, service: &str) -> Result<BTreeMap<String, Ru
     let unit = crate::activation::service_unit_name(composite, service);
     let mut live = BTreeMap::new();
     for (instance, run) in recorded_runs(composite, service)? {
+        // systemctl prints properties in its own order, not in the order asked for.
         let output = host::command(
             "systemctl",
             &[
                 "show",
-                "-P",
+                "-p",
                 "InvocationID",
-                "-P",
+                "-p",
                 "ActiveState",
                 &unit_name(&unit, &instance),
             ],
         )?;
         let output = String::from_utf8_lossy(&output.stdout);
-        let mut lines = output.lines();
-        let (invocation, state) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        let property = |name: &str| {
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or("")
+        };
+        let (invocation, state) = (property("InvocationID"), property("ActiveState"));
         if invocation == run.invocation && !matches!(state, "inactive" | "failed" | "") {
             live.insert(instance, run);
         }
