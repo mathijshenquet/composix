@@ -170,6 +170,13 @@ pub(crate) fn linked(layout: &Layout, name: &str) -> Result<Links> {
     })
 }
 
+/// The generation that the open change of `name` waits for its handovers to reach.
+pub(crate) fn pending(layout: &Layout, name: &str) -> Result<Option<PathBuf>> {
+    Ok(read_journal(layout, name)?
+        .and_then(|journal| journal.pending)
+        .map(|pending| pending.generation))
+}
+
 fn read_journal(layout: &Layout, name: &str) -> Result<Option<Journal>> {
     let path = layout.journal(name);
     match fs::read(&path) {

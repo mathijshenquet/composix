@@ -372,3 +372,41 @@ fn a_rollback_that_meets_ready_goes_back_one_version() {
     result.unwrap();
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn an_older_up_does_not_stop_the_candidate_of_a_newer_one() {
+    reset();
+    let (one, two, three) = three();
+    active(&one, &[&one]);
+    linked(&one, &[BLUE]);
+    running(&[("blue", true)]);
+    // A rollback has just withdrawn the candidate of the up to two.
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", None, &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    let newer = Lock::composite(COMPOSITE).unwrap();
+    let manifest = activation::load_manifest(&two).unwrap();
+    let goal = two.clone();
+    let older = std::thread::spawn(move || {
+        crate::runtime::watch_handovers(
+            COMPOSITE,
+            &goal,
+            &manifest,
+            &BTreeSet::from([SERVICE.to_owned()]),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    // The up to three took the lock first, and its candidate runs.
+    journal(&[&one, &three], Some((&three, &[&one, &three])));
+    instances::begin(COMPOSITE, &three, &BTreeSet::from([SERVICE.to_owned()])).unwrap();
+    running(&[("blue", true), ("green", false)]);
+    drop(newer);
+    let said = older.join().unwrap().unwrap_err();
+    assert_eq!(record().candidate.as_deref(), Some("green"), "{said:#}");
+    assert_eq!(record().generation["green"], three);
+    assert_eq!(active_state(GREEN), "active");
+}
