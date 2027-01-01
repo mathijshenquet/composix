@@ -603,8 +603,8 @@ impl Service {
         for claim in &self.claims {
             let key = match claim {
                 Claim::Named(name) => {
-                    if !matches!(name.as_str(), "jit" | "egress" | "gpu") {
-                        bail!("unknown claim {name:?}; supported claims: jit, egress, gpu, device");
+                    if !matches!(name.as_str(), "jit" | "egress" | "loopback" | "gpu") {
+                        bail!("unknown claim {name:?}; supported claims: jit, egress, loopback, gpu, device");
                     }
                     name.clone()
                 }
@@ -1139,5 +1139,18 @@ mod tests {
         .unwrap();
         let service = spec.select_service(None).unwrap().1;
         assert_eq!(service.dirs.state.len(), 2);
+    }
+
+    #[test]
+    fn loopback_is_a_supported_claim() {
+        let spec = Spec::from_slice(
+            br#"{"cixManifest":0,"start":["bin/app"],"claims":["egress","loopback"]}"#,
+        )
+        .unwrap();
+        assert!(spec.services.values().next().unwrap().has_claim("loopback"));
+        let error =
+            Spec::from_slice(br#"{"cixManifest":0,"start":["bin/app"],"claims":["localhost"]}"#)
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("loopback"), "{error:#}");
     }
 }
