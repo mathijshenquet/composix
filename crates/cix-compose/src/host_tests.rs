@@ -33,14 +33,18 @@ fn generation(n: u32, units: &[(&str, &str, &str, &str)]) -> PathBuf {
         }
         entries.insert((*unit).into(), entry);
     }
-    let manifest = serde_json::json!({
-        "name": COMPOSITE,
-        "units": entries,
-        "services": { SERVICE: {
-            "itemService": "alerts", "storePath": "/x", "narHash": "x",
-            "handover": { "within": "3s" }
-        }},
-    });
+    let services = units
+        .iter()
+        .filter(|(_, kind, _, _)| *kind == "instance")
+        .map(|(_, _, service, _)| {
+            let declaration = serde_json::json!({
+                "itemService": service, "storePath": "/x", "narHash": "x",
+                "handover": { "within": "3s" }
+            });
+            ((*service).to_owned(), declaration)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let manifest = serde_json::json!({ "name": COMPOSITE, "units": entries, "services": services });
     fs::write(path.join("manifest.json"), manifest.to_string()).unwrap();
     path
 }
@@ -93,11 +97,12 @@ fn active_state(unit: &str) -> String {
         .to_owned()
 }
 
-/// `colours` run, as the condition hook and systemd would have it; `ready` of each.
-fn running(colours: &[(&str, bool)]) {
+/// `colours` of `service` run, as the condition hook and systemd would have it; `ready` of
+/// each.
+fn running_of(service: &str, colours: &[(&str, bool)]) {
     let mut runs = serde_json::Map::new();
     for (colour, ready) in colours {
-        let unit = instances::unit_name("cix-w-alerts.service", colour);
+        let unit = instances::unit_name(&format!("cix-w-{service}.service"), colour);
         unit_state(
             &unit,
             &format!("ActiveState=active\nSubState=running\nInvocationID=i-{colour}\n"),
@@ -108,11 +113,15 @@ fn running(colours: &[(&str, bool)]) {
         );
     }
     fs::create_dir_all("/run/cix-compose/w/instances").unwrap();
-    fs::write(
-        "/run/cix-compose/w/instances/alerts.runs",
-        serde_json::to_vec(&runs).unwrap(),
-    )
-    .unwrap();
+    fs::write(runs_file(service), serde_json::to_vec(&runs).unwrap()).unwrap();
+}
+
+fn running(colours: &[(&str, bool)]) {
+    running_of(SERVICE, colours);
+}
+
+fn runs_file(service: &str) -> String {
+    format!("/run/cix-compose/w/instances/{service}.runs")
 }
 
 fn place(target: &str, candidate: Option<&str>, generations: &[(&str, &Path)]) -> Place {
@@ -173,25 +182,24 @@ fn host_lock() -> Lock {
     Lock::host().unwrap()
 }
 
-/// What `instance` does when it starts and says READY, as the hooks would.
-fn say_ready(instance: &str) {
+/// What `instance` of `service` does when it starts and says READY, as the hooks would.
+fn say_ready_of(service: &str, instance: &str) {
     let mut runs: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(&fs::read("/run/cix-compose/w/instances/alerts.runs").unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(runs_file(service)).unwrap()).unwrap();
     runs.insert(
         instance.into(),
         serde_json::json!({ "invocation": format!("i-{instance}"), "ready": false }),
     );
-    fs::write(
-        "/run/cix-compose/w/instances/alerts.runs",
-        serde_json::to_vec(&runs).unwrap(),
-    )
-    .unwrap();
+    fs::write(runs_file(service), serde_json::to_vec(&runs).unwrap()).unwrap();
     unit_state(
-        &instances::unit_name("cix-w-alerts.service", instance),
+        &instances::unit_name(&format!("cix-w-{service}.service"), instance),
         &format!("ActiveState=active\nSubState=running\nInvocationID=i-{instance}\n"),
     );
-    instances::ready(COMPOSITE, SERVICE, instance).unwrap();
+    instances::ready(COMPOSITE, service, instance).unwrap();
+}
+
+fn say_ready(instance: &str) {
+    say_ready_of(SERVICE, instance);
 }
 
 #[test]
@@ -226,17 +234,12 @@ fn a_stale_run_of_a_colour_does_not_refuse_its_next_start() {
     let (one, two, three) = three();
     running(&[("green", true)]);
     let mut runs: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(&fs::read("/run/cix-compose/w/instances/alerts.runs").unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(runs_file(SERVICE)).unwrap()).unwrap();
     runs.insert(
         "blue".into(),
         serde_json::json!({ "invocation": "ended-without-a-hook", "ready": true }),
     );
-    fs::write(
-        "/run/cix-compose/w/instances/alerts.runs",
-        serde_json::to_vec(&runs).unwrap(),
-    )
-    .unwrap();
+    fs::write(runs_file(SERVICE), serde_json::to_vec(&runs).unwrap()).unwrap();
     instances::write_record(
         COMPOSITE,
         SERVICE,
@@ -494,4 +497,57 @@ fn a_first_up_that_never_says_ready_ends_after_within() {
         format!("{error:#}").contains(&format!("{BLUE} did not say READY within 3s")),
         "{error:#}"
     );
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_service_that_fails_leaves_the_handover_of_another_alone() {
+    reset();
+    let pair = |n: u32, text: &str| {
+        let units = ["a", "b"].map(|service| {
+            (
+                ["blue", "green"].map(|colour| format!("cix-w-{service}@{colour}.service")),
+                service,
+            )
+        });
+        let entries = units
+            .iter()
+            .flat_map(|(names, service)| names.iter().map(move |name| (name, *service)))
+            .map(|(name, service)| (name.as_str(), "instance", service, text))
+            .collect::<Vec<_>>();
+        generation(n, &entries)
+    };
+    let (one, two) = (pair(1, "one"), pair(2, "two"));
+    active(&one, &[&one]);
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    running_of("a", &[("blue", true), ("green", false)]);
+    running_of("b", &[("blue", true)]);
+    let candidate = place("blue", Some("green"), &[("blue", &one), ("green", &two)]);
+    instances::write_record(COMPOSITE, "a", &candidate).unwrap();
+    // The candidate of b exited before READY, and its stop hook withdrew it.
+    let exited = place("blue", None, &[("blue", &one), ("green", &two)]);
+    instances::write_record(COMPOSITE, "b", &exited).unwrap();
+    let manifest = activation::load_manifest(&two).unwrap();
+    let goal = two.clone();
+    let up = std::thread::spawn(move || {
+        crate::runtime::watch_handovers(
+            COMPOSITE,
+            &goal,
+            &manifest,
+            &BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+        )
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let a = instances::read_record(COMPOSITE, "a").unwrap().unwrap();
+    assert_eq!(a.candidate.as_deref(), Some("green"));
+    assert_eq!(active_state("cix-w-a@green.service"), "active");
+    say_ready_of("a", "green");
+    let said = format!("{:#}", up.join().unwrap().unwrap_err());
+    assert!(
+        said.contains("the new instance of b exited before it said READY"),
+        "{said}"
+    );
+    let a = instances::read_record(COMPOSITE, "a").unwrap().unwrap();
+    assert_eq!((a.target.as_str(), &a.generation["green"]), ("green", &two));
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(one));
 }
