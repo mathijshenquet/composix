@@ -346,7 +346,7 @@ scenario.nodeWith {
       sign("solo", "lease", "warm-v4")
       status, output = up(solo("v4"))
       assert status == 0, output
-      wait_for_log("solo", "lease", "green v3 passive")
+      wait_for_log("solo", "lease", "blue v3 passive")
       assert record("solo", "lease")["target"] == "green"
       status, output = up(solo("v5"))
       assert status != 0, output
