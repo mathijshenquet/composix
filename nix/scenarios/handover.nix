@@ -350,11 +350,18 @@ scenario.nodeWith {
       status, output = up("pair-1")
       assert status == 0, output
       first = active("pair")
-      sign("pair", "a", "warm-v2")
       sign("pair", "b", "warm-broken")
       compose("pair-2", "pair", {"a": lease_service("v2"), "b": lease_service("broken")})
-      status, output = up("pair-2")
+      up_in_background("pair-2")
+      wait_for_log("pair", "b", "green broken fails")
+      # Each hands over on its own: the up waits for a, and stops nothing of it.
+      time.sleep(2)
+      assert record("pair", "a")["candidate"] == "green", record("pair", "a")
+      machine.succeed("systemctl is-active " + unit("pair", "a", "green"))
+      sign("pair", "a", "warm-v2")
+      status, output = background_result("pair-2")
       assert status != 0 and "the new instance of b exited before it said READY" in output, output
+      assert "a took over and stays" in output, output
       assert active("pair") == first
       assert record("pair", "a")["target"] == "green" and record("pair", "b")["target"] == "blue"
       closing("pair", "a")

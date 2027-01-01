@@ -171,82 +171,131 @@ pub fn up(
     Ok(())
 }
 
-/// Waits without a lock until the `READY` hooks complete the handovers, for
-/// the longest `within` of them (CIP-116 §3.4). A candidate that exits
-/// before `READY` fails it at once, and the composite returns to `active`.
+/// Waits without a lock until the `READY` hooks complete the handovers (CIP-116 §3.4).
+/// Each service hands over on its own, within its own `within`. A candidate that exits
+/// before `READY` fails only its own service: once no other is still on its way, the up
+/// fails and the composite returns to `active`, where those that took over stay.
 pub(crate) fn watch_handovers(
     name: &str,
     goal: &Path,
     manifest: &crate::generation::Manifest,
     services: &BTreeSet<String>,
 ) -> Result<()> {
-    let limit = services
-        .iter()
-        .filter_map(|service| manifest.services.get(service)?.handover.as_ref())
-        .map(|handover| cix_manifest::parse_duration(&handover.within))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .max()
-        .unwrap_or_default();
+    let mut limits = BTreeMap::new();
+    for service in services {
+        let handover = manifest
+            .services
+            .get(service)
+            .and_then(|service| service.handover.as_ref())
+            .with_context(|| format!("{service} has no handover in {}", goal.display()))?;
+        limits.insert(service, cix_manifest::parse_duration(&handover.within)?);
+    }
     let started = std::time::Instant::now();
     let mut announced = false;
-    'watch: loop {
-        // The goal can be active already while an instance hands back to it.
-        let settled = services.iter().try_fold(true, |settled, service| {
-            Ok::<_, anyhow::Error>(
-                settled
-                    && instances::read_record(name, service)?.is_some_and(|place| {
-                        place.candidate.is_none() && place.generation[&place.target] == goal
-                    }),
-            )
-        })?;
-        if settled && active_generation(name)?.as_deref() == Some(goal) {
-            return Ok(());
-        }
-        if !announced && started.elapsed() > activation::WAIT_NOTICE {
-            eprintln!(
-                "handing over {} of {name}; waiting up to {} for READY",
-                services.iter().cloned().collect::<Vec<_>>().join(", "),
-                cix_manifest::format_duration(limit)
-            );
-            announced = true;
-        }
+    loop {
+        let mut waiting = Vec::new();
+        let mut exited = Vec::new();
+        let mut took_over = Vec::new();
         for service in services {
             let place = instances::read_record(name, service)?
                 .with_context(|| format!("the record of {service} is gone"))?;
-            if place.candidate.is_none() && place.generation[&place.target] != goal {
-                let _composite = Lock::composite(name)?;
-                let host = Lock::host()?;
-                let layout = Layout::system();
-                // While this waited for the lock, a later up or rollback may have opened
-                // a change of its own, with a candidate that this must not stop.
-                if activation::pending(&layout, name)?.as_deref() != Some(goal) {
-                    bail!(
-                        "a later cix up or cix rollback of {name} took over before {service} said READY; this one changed nothing"
-                    );
-                }
-                let place = instances::read_record(name, service)?
-                    .with_context(|| format!("the record of {service} is gone"))?;
-                if place.candidate.is_some() || place.generation[&place.target] == goal {
-                    continue 'watch;
-                }
-                let active = activation::return_to_active(&layout, &host, name)?;
+            if place.candidate.is_some() {
+                waiting.push((service, place.target));
+            } else if place.generation[&place.target] != goal {
+                exited.push((service, place.target));
+            } else {
+                took_over.push(service.as_str());
+            }
+        }
+        if waiting.is_empty() && exited.is_empty() {
+            // The goal can be active already while an instance hands back to it.
+            if active_generation(name)?.as_deref() == Some(goal) {
+                return Ok(());
+            }
+            // The hook of the last READY commits unless someone held the lock, and
+            // then that holder does; a commit that failed there is tried here once more.
+            let _composite = Lock::composite(name)?;
+            let _host = Lock::host()?;
+            activation::complete(&Layout::system(), name)?;
+            continue;
+        }
+        if waiting.is_empty() {
+            let _composite = Lock::composite(name)?;
+            let host = Lock::host()?;
+            let layout = Layout::system();
+            // While this waited for the lock, a later up or rollback may have opened
+            // a change of its own, with a candidate that this must not stop.
+            if activation::pending(&layout, name)?.as_deref() != Some(goal) {
                 bail!(
-                    "the new instance of {service} exited before it said READY; {} stays the target, and {name} returned to the active generation {}",
-                    place.target,
-                    active.display()
+                    "a later cix up or cix rollback of {name} took over before {} said READY; this one changed nothing",
+                    names(&exited)
                 );
             }
-            if started.elapsed() > limit {
-                bail!(
-                    "{service} did not say READY within {}: {} is still its target and both instances keep running; wait for it, or run cix rollback {name} to stop the new one",
-                    cix_manifest::format_duration(limit),
-                    place.target
-                );
-            }
+            let active = activation::return_to_active(&layout, &host, name)?;
+            let stayed = if took_over.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} took over and stays, so the next cix up does only the rest",
+                    took_over.join(", ")
+                )
+            };
+            bail!(
+                "the new instance of {} exited before it said READY; {} stays the target, and {name} returned to the active generation {}{stayed}",
+                names(&exited),
+                targets(&exited),
+                active.display()
+            );
+        }
+        if let Some((service, target)) = waiting
+            .iter()
+            .find(|(service, _)| started.elapsed() > limits[service])
+        {
+            let exited = if exited.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; the new instance of {} exited before it said READY",
+                    names(&exited)
+                )
+            };
+            bail!(
+                "{service} did not say READY within {}: {target} is still its target and both instances keep running; wait for it, or run cix rollback {name} to stop the new one{exited}",
+                cix_manifest::format_duration(limits[service])
+            );
+        }
+        if !announced && started.elapsed() > activation::WAIT_NOTICE {
+            let longest = waiting
+                .iter()
+                .map(|(service, _)| limits[service])
+                .max()
+                .unwrap_or_default();
+            eprintln!(
+                "handing over {} of {name}; waiting up to {} for READY",
+                names(&waiting),
+                cix_manifest::format_duration(longest)
+            );
+            announced = true;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+fn names(services: &[(&String, String)]) -> String {
+    services
+        .iter()
+        .map(|(service, _)| service.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Each service with the target it keeps, as `blue of b`.
+fn targets(services: &[(&String, String)]) -> String {
+    services
+        .iter()
+        .map(|(service, target)| format!("{target} of {service}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn warn_check_warnings(checked: &crate::CheckResult) {
