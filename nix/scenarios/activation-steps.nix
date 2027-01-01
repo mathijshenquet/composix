@@ -82,7 +82,7 @@ let
         if properties.get("NeedDaemonReload") == "yes":
             problems.append(f"{unit} needs a daemon reload")
         message = re.search(r"MESSAGE=([\w.-]+)", open(f"{active}/units/{unit}").read())
-        if entry["kind"] == "service" and expected == "active" and message:
+        if entry["kind"] == "service" and properties.get("ActiveState") == "active" and message:
             environment = open(f"/proc/{properties['MainPID']}/environ", "rb").read().decode(errors="replace").split("\0")
             if f"MESSAGE={message.group(1)}" not in environment:
                 running = [value for value in environment if value.startswith("MESSAGE=")]

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     generation::{Manifest, UnitKind},
     host::{command, jobs_of, parse_time_span, systemctl, unit_properties, Lock},
-    unit_path, Compose,
+    unit_path,
 };
 
 /// A started service counts as up once it has run for one restart delay, and
@@ -398,27 +398,21 @@ fn converge(
     prepare_closed_roots(&manifest)?;
     let now = linked(layout, name)?;
     let mut foreign = now.units.keys().cloned().collect::<BTreeSet<_>>();
-    let mut edge_paths = BTreeSet::new();
     for generation in journal
         .generations
         .iter()
         .filter(|generation| *generation != goal)
     {
         foreign.extend(load_manifest(generation)?.units.into_keys());
-        edge_paths.extend(edge_destinations(generation)?);
     }
     // A unit file that is not ours stays, and so does its unit: the journal
     // only says that a unit of that name may have run from our generation.
     foreign
         .retain(|unit| !manifest.units.contains_key(unit) && !held_by_another(layout, name, unit));
-    for path in edge_destinations(goal)? {
-        edge_paths.remove(&path);
-    }
     stop(host, &foreign)?;
     for unit in &foreign {
         unlink(&layout.units, unit)?;
     }
-    remove_edge_destinations(&edge_paths)?;
     for unit in manifest.units.keys() {
         link(layout, &layout.units, name, "units", unit, goal)?;
     }
@@ -756,11 +750,9 @@ fn remove_all(layout: &Layout, host: &Lock, name: &str, journal: &Journal) -> Re
     generations.extend(links.generations());
     let mut units = links.units.keys().cloned().collect::<BTreeSet<_>>();
     let mut manifests = Vec::new();
-    let mut edge_paths = BTreeSet::new();
     for generation in &generations {
         let manifest = load_manifest(generation)?;
         units.extend(manifest.units.keys().cloned());
-        edge_paths.extend(edge_destinations(generation)?);
         manifests.push(manifest);
     }
     units.retain(|unit| !held_by_another(layout, name, unit));
@@ -778,7 +770,6 @@ fn remove_all(layout: &Layout, host: &Lock, name: &str, journal: &Journal) -> Re
     systemctl(&["daemon-reload"])?;
     reset_failed(&units)?;
     reload_network(false, !links.network.is_empty())?;
-    remove_edge_destinations(&edge_paths)?;
     for manifest in &manifests {
         remove_closed_roots(manifest)?;
     }
@@ -902,7 +893,6 @@ fn link(
         .with_context(|| format!("installing {}", destination.display()))
 }
 
-/// Only called for names that [`linked`] or a manifest of this composite gave.
 fn held_by_another(layout: &Layout, name: &str, unit: &str) -> bool {
     let path = layout.units.join(unit);
     match fs::read_link(&path) {
@@ -911,6 +901,7 @@ fn held_by_another(layout: &Layout, name: &str, unit: &str) -> bool {
     }
 }
 
+/// Only called for names that [`linked`] or a manifest of this composite gave.
 fn unlink(directory: &Path, file: &str) -> Result<()> {
     let path = directory.join(file);
     match fs::remove_file(&path) {
@@ -1005,56 +996,6 @@ fn stop_order(unit: &str) -> u8 {
         4
     } else {
         2
-    }
-}
-
-/// The edge mountpoints directly below `/run` that generation `generation` uses.
-fn edge_destinations(generation: &Path) -> Result<BTreeSet<PathBuf>> {
-    let compose = Compose::load(&generation.join("compose.json"))?;
-    let mut edge_paths = Vec::new();
-    collect_edge_paths(&compose.children, &compose.edges, &mut edge_paths);
-    Ok(edge_paths
-        .into_iter()
-        .filter(|path| path.parent() == Some(Path::new("/run")))
-        .map(Path::to_path_buf)
-        .collect())
-}
-
-fn remove_edge_destinations(paths: &BTreeSet<PathBuf>) -> Result<()> {
-    for path in paths {
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("removing edge mountpoint {}", path.display()))
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_edge_paths<'a>(
-    children: &'a BTreeMap<String, crate::Child>,
-    edges: &'a BTreeMap<String, crate::model::Edge>,
-    paths: &mut Vec<&'a Path>,
-) {
-    for edge in edges.values() {
-        paths.push(&edge.producer.path);
-        paths.extend(
-            edge.consumers
-                .values()
-                .filter_map(|consumer| consumer.path.as_deref()),
-        );
-    }
-    for child in children.values() {
-        if let crate::Child::Group(group) = child {
-            collect_edge_paths(&group.children, &group.edges, paths);
-        }
     }
 }
 
