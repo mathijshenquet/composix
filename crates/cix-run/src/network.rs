@@ -109,7 +109,7 @@ fn require_uplink_nameserver(source: &Path) -> Result<()> {
         )
     };
     bail!(
-        "CLAIM egress closes host loopback, but the host's resolver configuration {} {found}; declare CLAIM loopback in the item to reach it (that opens every service on loopback, since systemd filters addresses, not ports), or give the host a resolver off loopback",
+        "CLAIM egress closes host loopback, but the host's resolver configuration {} {found}; declare CLAIM loopback in the item or give the service \"loopback\": true in compose to reach it (either opens every service on loopback, since systemd filters addresses, not ports), or give the host a resolver off loopback",
         source.display()
     )
 }

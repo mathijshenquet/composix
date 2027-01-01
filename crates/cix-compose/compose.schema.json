@@ -80,6 +80,7 @@
         },
         "stopTimeout": {"type": "string", "minLength": 1},
         "egress": {"type": "boolean"},
+        "loopback": {"const": true, "description": "Opens host loopback, as CLAIM loopback does; outside a pod only."},
         "restart": {
           "oneOf": [
             {"type": "boolean"},

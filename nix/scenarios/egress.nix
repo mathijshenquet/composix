@@ -89,7 +89,8 @@ let
       "name": "egress",
       "children": {
         "closed": { "item": "scenario-egress-closed:v1" },
-        "open": { "item": "scenario-egress-open:v1", "env": { "PORT": "7101" } }
+        "open": { "item": "scenario-egress-open:v1", "env": { "PORT": "7101" } },
+        "granted": { "item": "scenario-egress-closed:v1", "loopback": true, "env": { "PORT": "7102" } }
       }
     }
   '';
@@ -167,6 +168,7 @@ scenario.nodeWith {
   assert "no-op" not in check, check
   assert "children.closed: egress outside a pod dials out over the host network" in check, check
   assert "children.open:" not in check, check
+  assert "children.granted.loopback: LOUD capability grant" in check, check
 
   machine.succeed(env + "cix up /tmp/scenario/compose.json")
 
@@ -180,6 +182,13 @@ scenario.nodeWith {
       assert closed["bind-undeclared"].startswith("refused errno=1 "), closed
       assert closed["loopback"].startswith("refused "), closed
       assert closed["pods"].startswith("refused "), closed
+
+  with subtest("the operator opens loopback in compose, as CLAIM loopback does"):
+      granted = probe_lines("cix-egress-granted.service")
+      assert granted["tcp-out"] == "ok tcp-pong", granted
+      assert granted["loopback"] == "open loopback-secret", granted
+      assert granted["pods"].startswith("refused "), granted
+      assert granted["bind-undeclared"].startswith("refused errno=1 "), granted
 
   with subtest("CLAIM loopback opens loopback"):
       opened = probe_lines("cix-egress-open.service")
@@ -206,7 +215,7 @@ scenario.nodeWith {
       machine.succeed("mount --bind /tmp/loopback-resolv.conf /run/systemd/resolve/resolv.conf")
       refused = machine.fail(f"cix run {closed_item} --detach 2>&1")
       print(refused)
-      assert "declare CLAIM loopback" in refused, refused
+      assert "declare CLAIM loopback in the item or give the service \"loopback\": true in compose" in refused, refused
       unit = machine.succeed(f"cix run {open_item} --detach").strip()
       assert probe_lines(unit)["loopback"] == "open loopback-secret"
       machine.succeed(f"systemctl stop {unit}")

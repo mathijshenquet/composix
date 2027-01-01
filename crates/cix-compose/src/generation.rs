@@ -595,6 +595,11 @@ fn render_units(
                 .claims
                 .push(cix_manifest::Claim::Named("egress".into()));
         }
+        if checked_service.loopback && !checked_service.spec.has_claim("loopback") {
+            compiled_service
+                .claims
+                .push(cix_manifest::Claim::Named("loopback".into()));
+        }
         if let Some(size) = declaration.shm.as_ref().and_then(|shm| shm.size.as_ref()) {
             compiled_service.shm = Some(size.clone());
         }
@@ -1088,6 +1093,7 @@ mod tests {
             shm: None,
             stop_timeout: None,
             egress: None,
+            loopback: None,
             restart: None,
             limits: None,
         };
@@ -1104,6 +1110,7 @@ mod tests {
             shm: None,
             stop_timeout: None,
             egress: None,
+            loopback: None,
             restart: None,
             limits: None,
         };
@@ -1177,6 +1184,7 @@ mod tests {
                         declaration: web_declaration,
                         pod: None,
                         egress: false,
+                        loopback: false,
                         kind: cix_manifest::ManifestKind::Service,
                         shm_group: None,
                     },
@@ -1208,6 +1216,7 @@ mod tests {
                         declaration: worker_declaration,
                         pod: None,
                         egress: false,
+                        loopback: false,
                         kind: cix_manifest::ManifestKind::Service,
                         shm_group: None,
                     },
@@ -1592,7 +1601,14 @@ mod tests {
         fs::write(&resolv, "nameserver 127.0.0.53\n").unwrap();
         let error = format!("{:#}", render(&checked, "stub").unwrap_err());
         assert!(error.contains("children.web"), "{error}");
-        assert!(error.contains("declare CLAIM loopback"), "{error}");
+        assert!(error.contains("declare CLAIM loopback in the item or give the service \"loopback\": true in compose"), "{error}");
+
+        checked.services.get_mut("web").unwrap().loopback = true;
+        render(&checked, "granted").unwrap();
+        let web = fs::read_to_string(directory.path().join("granted/units/cix-stack-web.service"))
+            .unwrap();
+        assert!(!web.contains("IPAddressDeny=localhost"), "{web}");
+        assert!(web.contains("IPAddressDeny=10.231.0.0/16\n"), "{web}");
     }
 
     #[test]

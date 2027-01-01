@@ -549,7 +549,7 @@ host loopback (`127.0.0.0/8` and `::1`) and the address range of cix's pods (`10
 are closed. DNS goes to the uplink resolver, as in a pod: cix mounts systemd-resolved's
 `/run/systemd/resolve/resolv.conf`, or the host's `/etc/resolv.conf` when resolved does not run.
 When that file names only resolvers on loopback, cix refuses the service and asks for
-`CLAIM loopback`: systemd filters addresses, not ports, so an exception for the resolver would
+`CLAIM loopback` in the item or `"loopback": true` on the service in compose: systemd filters addresses, not ports, so an exception for the resolver would
 open every service on its address. Two things stay open, because systemd has no setting for
 them: the host's other addresses, and abstract unix sockets. A service that must be kept from
 them belongs in a pod. Every service with a network binds only its declared ports, with or
@@ -558,7 +558,11 @@ An explicit UDP `bind` to port 0, which some QUIC libraries do, is refused too: 
 `PORT` for such a service. `CLAIM loopback` opens host loopback, all of it; with `egress` it
 lifts the loopback rule, and without `egress` it gives a service that needs a local database or
 cache loopback and nothing else. Inside a pod loopback is the pod's own, so the claim adds
-nothing there. `CLAIM gpu` replaces the
+nothing there. Whether the host's resolver lives on loopback is a fact of the host that the
+item's maker cannot know, so the operator can open loopback too, with `"loopback": true` on a
+service in compose: it acts exactly like `CLAIM loopback`, and `cix compose check` reports it
+as a loud grant. Compose refuses `"loopback": false`, which cannot take back an item's claim,
+and `"loopback": true` inside a pod, where it means nothing. `CLAIM gpu` replaces the
 ordinary `PrivateDevices=` sandbox with `DevicePolicy=closed`, allows the `/dev/dri` class, and
 adds `video` and `render`. `CLAIM device /dev/<node>` adds exactly that node and resolves its
 owning group while generating the unit. If the node is absent at generation time cix warns and

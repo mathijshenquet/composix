@@ -42,6 +42,8 @@ pub struct CheckedService {
     pub declaration: ComposeService,
     pub pod: Option<String>,
     pub egress: bool,
+    /// The item's `CLAIM loopback`, or the operator's `"loopback": true`.
+    pub loopback: bool,
     pub kind: ManifestKind,
     /// The `shm.group`, scoped to the compose group that declares the service.
     pub shm_group: Option<String>,
@@ -146,7 +148,7 @@ fn check_with_calendar(
     validate_shared_directories(&services)?;
     validate_shm_groups(&services)?;
     for (path, service) in &services {
-        let loopback = service.spec.has_claim("loopback");
+        let loopback = service.loopback;
         if let Some(pod_path) = &service.pod {
             pods.get_mut(pod_path)
                 .expect("service pod was registered")
@@ -158,7 +160,7 @@ fn check_with_calendar(
             }
         } else if service.egress && !loopback {
             warnings.push(format!(
-                "children.{path}: egress outside a pod dials out over the host network; it binds only its declared ports and cannot reach host loopback or cix's pods, unless the item declares CLAIM loopback for loopback; the host's other addresses and abstract unix sockets stay reachable, so a service that must be kept from them belongs in a pod (CIP-115)"
+                "children.{path}: egress outside a pod dials out over the host network; it binds only its declared ports and cannot reach host loopback or cix's pods, unless the item declares CLAIM loopback or compose gives it \"loopback\": true; the host's other addresses and abstract unix sockets stay reachable, so a service that must be kept from them belongs in a pod (CIP-115)"
             ));
         }
     }
@@ -377,6 +379,23 @@ impl TreeBuilder<'_> {
                 "children.{path}.egress: LOUD capability grant: the item did not declare CLAIM egress (D49a)"
             ));
         }
+        let declared_loopback = service.has_claim("loopback");
+        match declaration.loopback {
+            Some(false) => bail!(
+                "children.{path}.loopback: only true means something, and it opens host loopback; leave the field out otherwise (compose cannot take back an item's CLAIM loopback)"
+            ),
+            Some(true) if pod.is_some() => bail!(
+                "children.{path}.loopback: inside a pod loopback is the pod's own, so opening the host's means nothing here; leave the field out"
+            ),
+            Some(true) if declared_loopback => self.warnings.push(format!(
+                "children.{path}.loopback: the item already declares CLAIM loopback, so this adds nothing"
+            )),
+            Some(true) => self.warnings.push(format!(
+                "children.{path}.loopback: LOUD capability grant: the item did not declare CLAIM loopback; every service on host loopback is reachable (CIP-115)"
+            )),
+            None => {}
+        }
+        let loopback = declared_loopback || declaration.loopback == Some(true);
         self.services.insert(
             path.to_owned(),
             CheckedService {
@@ -389,6 +408,7 @@ impl TreeBuilder<'_> {
                 declaration: declaration.clone(),
                 pod: pod.map(str::to_owned),
                 egress,
+                loopback,
                 kind: spec.kind,
                 shm_group,
             },
@@ -1334,10 +1354,9 @@ mod tests {
         );
         let checked = check_children(&egress, r#"{"client":{"item":"egress:v1"}}"#).unwrap();
         assert!(
-            checked
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("unless the item declares CLAIM loopback")),
+            checked.warnings.iter().any(|warning| warning.contains(
+                "unless the item declares CLAIM loopback or compose gives it \"loopback\": true"
+            )),
             "{:?}",
             checked.warnings
         );
@@ -1352,6 +1371,62 @@ mod tests {
         );
         let checked = check_children(&loopback, r#"{"client":{"item":"loopback:v1"}}"#).unwrap();
         assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+    }
+
+    #[test]
+    fn the_operator_opens_loopback_outside_a_pod_and_nowhere_it_means_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let egress = write_item(
+            directory.path(),
+            "egress",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"],"claims":["egress"]"#),
+        );
+        let checked = check_children(
+            &egress,
+            r#"{"client":{"item":"egress:v1","loopback":true}}"#,
+        )
+        .unwrap();
+        assert!(checked.services["client"].loopback);
+        assert_eq!(
+            checked.warnings,
+            ["children.client.loopback: LOUD capability grant: the item did not declare CLAIM loopback; every service on host loopback is reachable (CIP-115)"]
+        );
+
+        let error = check_children(
+            &egress,
+            r#"{"client":{"item":"egress:v1","loopback":false}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("children.client.loopback: only true means something"),
+            "{error}"
+        );
+        let error = check_children(
+            &egress,
+            r#"{"pod":{"network":"pod","children":{"client":{"item":"egress:v1","loopback":true}}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("children.pod/client.loopback: inside a pod"),
+            "{error}"
+        );
+
+        let claimed = write_item(
+            directory.path(),
+            "claimed",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"],"claims":["egress","loopback"]"#),
+        );
+        let checked = check_children(
+            &claimed,
+            r#"{"client":{"item":"claimed:v1","loopback":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            checked.warnings,
+            ["children.client.loopback: the item already declares CLAIM loopback, so this adds nothing"]
+        );
     }
 
     #[test]
