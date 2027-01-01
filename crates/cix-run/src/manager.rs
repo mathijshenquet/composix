@@ -39,6 +39,13 @@ pub struct StartedUnit {
 pub(crate) struct ForegroundResult {
     pub status: ExitStatus,
     pub stderr: String,
+    /// Whether the unit's main process got past systemd's setup and ran; None under a pty,
+    /// where systemd-run prints no summary. A failed unit whose program ran must never be
+    /// retried: that would run the program twice.
+    pub main_started: Option<bool>,
+    /// The main process's own exit status, when it exited; systemd-run's status may instead
+    /// report a process that failed after it.
+    pub main_exit_code: Option<i32>,
 }
 
 pub(crate) fn start_scheduled_app(
@@ -891,8 +898,12 @@ fn run_transient_foreground_with_type(
     if user {
         command.arg("--user");
     }
+    // Under --pipe, systemd-run's summary says whether the main process ran; a pty gets
+    // none, so it stays quiet there.
+    if interactive {
+        command.arg("--quiet");
+    }
     command
-        .arg("--quiet")
         .arg("--collect")
         .arg("--wait")
         .arg(if interactive { "--pty" } else { "--pipe" })
@@ -929,32 +940,72 @@ fn run_transient_foreground_with_type(
         .context("failed to capture systemd-run diagnostics")?;
     let diagnostics = thread::spawn(move || {
         let mut captured = Vec::new();
+        let mut summary = Vec::new();
+        let mut first = true;
         let mut stderr = BufReader::new(stderr);
         loop {
             let mut line = Vec::new();
             match stderr.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    if should_stream_systemd_diagnostic(&line) {
-                        let _ = std::io::stderr().write_all(&line);
+                    let text = String::from_utf8_lossy(&line);
+                    let text = text.trim();
+                    let banner =
+                        std::mem::take(&mut first) && text.starts_with("Running as unit: ");
+                    if !summary.is_empty() || text.starts_with("Finished with result: ") {
+                        summary.extend_from_slice(&line);
+                    } else if !banner {
+                        if should_stream_systemd_diagnostic(&line) {
+                            let _ = std::io::stderr().write_all(&line);
+                        }
+                        captured.extend_from_slice(&line);
                     }
-                    captured.extend_from_slice(&line);
                 }
                 Err(_) => break,
             }
         }
-        captured
+        (captured, summary)
     });
     let status = child
         .wait()
         .with_context(|| format!("failed to wait for systemd-run for {name}"))?;
-    let stderr = diagnostics
+    let (stderr, summary) = diagnostics
         .join()
         .map_err(|_| anyhow::anyhow!("systemd-run diagnostics thread panicked"))?;
+    let summary = String::from_utf8_lossy(&summary);
+    let (main_started, main_exit_code) = main_termination(&summary);
     Ok(ForegroundResult {
         status,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        main_started: (!interactive).then_some(main_started),
+        main_exit_code,
     })
+}
+
+/// Reads systemd-run's summary: whether the main process ran, and its exit status if it
+/// exited. Statuses 200 to 245 are systemd's own (systemd.exec(5), up to EXIT_BPF): the main
+/// process failed in a setup step such as NAMESPACE, before the program ran. No summary means
+/// the unit never started.
+pub(crate) fn main_termination(summary: &str) -> (bool, Option<i32>) {
+    let Some(termination) = summary
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Main processes terminated with: "))
+    else {
+        return (false, None);
+    };
+    let exit_code = termination
+        .contains("code=exited")
+        .then(|| termination.split_once("status="))
+        .flatten()
+        .and_then(|(_, status)| {
+            status
+                .split(|character: char| !character.is_ascii_digit())
+                .next()?
+                .parse::<i32>()
+                .ok()
+        });
+    let setup_failure = exit_code.is_some_and(|status| (200..=245).contains(&status));
+    (!setup_failure, exit_code)
 }
 
 fn should_stream_systemd_diagnostic(line: &[u8]) -> bool {
@@ -1168,6 +1219,19 @@ mod tests {
     use crate::runtime::{materialize_run_directories, RunOptions};
     use crate::spec::Spec;
     use crate::target::split_single_hash;
+
+    #[test]
+    fn the_summary_tells_a_program_that_ran_from_a_failed_setup() {
+        let ran = "Failed to set up mount namespacing: Operation not supported\n          Finished with result: exit-code\nMain processes terminated with: code=exited, status=0/SUCCESS\n               Service runtime: 97ms\n";
+        assert_eq!(main_termination(ran), (true, Some(0)));
+        let setup = "          Finished with result: exit-code\nMain processes terminated with: code=exited, status=226/NAMESPACE\n";
+        assert_eq!(main_termination(setup), (false, Some(226)));
+        let failed = "          Finished with result: exit-code\nMain processes terminated with: code=exited, status=23\n";
+        assert_eq!(main_termination(failed), (true, Some(23)));
+        let killed = "          Finished with result: signal\nMain processes terminated with: code=killed, status=9/KILL\n";
+        assert_eq!(main_termination(killed), (true, None));
+        assert_eq!(main_termination(""), (false, None));
+    }
 
     #[test]
     fn splits_store_and_double_hash_service_selectors() {
