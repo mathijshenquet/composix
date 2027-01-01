@@ -1,3 +1,14 @@
 #!/bin/sh
 echo sync >> /run/cix-compose/calls
-[ ! -e /run/cix-compose/fail-sync ] || { echo "No space left on device" >&2; exit 1; }
+# fail-sync empty: every sync fails. With a number n: n more succeed, then one fails, and
+# the disk is free again.
+sign=/run/cix-compose/fail-sync
+[ -e "$sign" ] || exit 0
+left=$(cat "$sign")
+if [ -n "$left" ] && [ "$left" -gt 0 ]; then
+  echo $((left - 1)) > "$sign"
+  exit 0
+fi
+[ -z "$left" ] || rm "$sign"
+echo "No space left on device" >&2
+exit 1

@@ -609,6 +609,8 @@ fn repair(
     journal.generations.insert(active.clone());
     write_journal(layout, name, journal)?;
     converge(layout, host, name, &active, journal, &BTreeSet::new(), true)?;
+    // A commit can fail after active moved: the records then still name what ran before.
+    instances::advance(name, &active, &load_manifest(&active)?)?;
     Ok(Some(active))
 }
 
