@@ -493,7 +493,6 @@ pub(crate) fn unit_properties(
     Ok(blocks)
 }
 
-/// Ids of the queued or running jobs of `units`.
 /// The queued jobs of `units`, as job id and unit.
 pub(crate) fn jobs_of(units: &BTreeSet<String>) -> Result<Vec<(String, String)>> {
     let output = command("systemctl", &["list-jobs", "--no-legend", "--plain"])?;

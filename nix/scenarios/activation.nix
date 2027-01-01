@@ -1,7 +1,7 @@
 { pkgs, cix }:
 
 # CIP-115 §3.2: every activation ends on `active` and on the units that really
-# run. Three checks that run side by side:
+# run. Checks that run side by side:
 # - restart: what changed restarts even while the composite is still starting,
 #   a unit that is not up fails the up, and a new member of an edge alone does
 #   not restart the others;
@@ -10,6 +10,8 @@
 #   person answers, and units from the old layout in /etc are refused;
 # - history: rollback follows the versions that were active, whatever the
 #   history file or the Nix profile holds;
+# - stopped: units that are inactive for another reason than an operator
+#   (a killed down, a failed boot, a service that exited) run after an up;
 # - power: a power cut after an up does not leave `active` on empty files.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
@@ -80,6 +82,12 @@ let
     u-v2 = compose "u" "18135" "scenario-api:v2" null;
     u-v3 = compose "u" "28135" "scenario-api:v1" null;
     r-v0 = compose "r" "18142" "scenario-api:v2" null;
+    y-v1 = compose "y" "18151" "scenario-api:v1" null;
+    y-v2 = compose "y" "18151" "scenario-api:v2" null;
+    m-v1 = compose "m" "18152" "scenario-api:v1" null;
+    x-v1 = compose "x" "18153" "scenario-api:v1" { item = "scenario-done:v1"; port = "18163"; };
+    x-v2 = compose "x" "18153" "scenario-api:v1" { item = "scenario-api:v2"; port = "18163"; };
+    pod-v1 = pkgs.writeText "activation-pod.json" (builtins.toJSON { cixCompose = 1; name = "pod"; network = "pod"; children.db.item = "scenario-db:v1"; });
   };
   setup = ''
     env = "CIX_STATE_DIR=/var/lib/cix-index "
@@ -321,6 +329,71 @@ let
     run([up_after_rollback, repeated_rollback, history_from_the_profile, damaged_history, profile_that_cannot_move])
   '';
 
+  # A service of it that ran and exited with status 0.
+  done = pkgs.runCommand "scenario-done" { } ''
+    mkdir -p "$out"
+    cat > "$out/cix-manifest.json" <<EOF
+    {"cixManifest":0,"start":["${pkgs.python3}/bin/python3","-c","print('done')"],"listeners":{"http":{"type":"stream"}},"dirs":{"state":["/var/lib/api"],"run":["/run/api"]}}
+    EOF
+  '';
+
+  stopped = ''
+    machine.succeed(env + "cix tag $(nix store add-path ${done}) scenario-done:v1")
+
+    def disturbed(arguments, act, nth):
+        return sh("echo 0 > /tmp/steps-n; PATH=${scenario.disturbingSystemctl}/bin:$PATH ACT=" + act + " NTH=" + str(nth) + " " + env + "cix " + arguments)
+
+    def settle(name):
+        machine.wait_until_succeeds("test -z \"$(systemctl list-units --plain --no-legend --state=activating,deactivating 'cix-" + name + "-*')\"", timeout=60)
+
+    def all_up(name):
+        # Every service and socket of the composite runs, as after any up that succeeds.
+        machine.wait_until_succeeds("for unit in $(cd /run/systemd/system && ls | grep '^cix-" + name + "-.*[.]\\(service\\|socket\\)$'); do systemctl is-active --quiet $unit || exit 1; done", timeout=30)
+        consistent(name)
+
+    def like_a_boot(name):
+        machine.succeed("systemctl stop cix-" + name + ".target")
+        settle(name)
+        machine.succeed("rm /run/systemd/system/cix-" + name + "[-.]*; systemctl daemon-reload; systemctl reset-failed")
+
+    def a_down_that_was_killed():
+        # Units a killed down left inactive were not stopped by an operator.
+        assert up("y-v1")[0] == 0
+        disturbed("down y", "kill", 1)
+        settle("y")
+        for version in ["y-v1", "y-v1", "y-v2"]:
+            assert up(version)[0] == 0
+            all_up("y")
+        serves("18151", "v2:PONG")
+
+    def b_boot_that_failed_once():
+        assert up("m-v1")[0] == 0
+        like_a_boot("m")
+        assert disturbed("activate --all", "fail", 1)[0] != 0
+        assert up("m-v1")[0] == 0
+        all_up("m")
+
+    def c_namespace_that_failed_at_boot():
+        assert up("pod-v1")[0] == 0
+        like_a_boot("pod")
+        machine.succeed("mkdir /run/systemd/system/cix-pod-netns.service.d && printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/false\\n' > /run/systemd/system/cix-pod-netns.service.d/fail.conf")
+        sh(env + "cix activate pod")
+        settle("pod")
+        machine.succeed("rm -r /run/systemd/system/cix-pod-netns.service.d && systemctl daemon-reload")
+        assert up("pod-v1")[0] == 0
+        all_up("pod")
+
+    def d_service_that_exited_0():
+        # A new version of a service that had exited runs before active moves.
+        assert up("x-v1")[0] == 0
+        machine.wait_until_succeeds("test \"$(systemctl show -p ActiveState,Result --value cix-x-extra.service | paste -sd,)\" = inactive,success", timeout=30)
+        assert up("x-v2")[0] == 0
+        all_up("x")
+        serves("18163", "v2:PONG")
+
+    run([a_down_that_was_killed, b_boot_that_failed_once, c_namespace_that_failed_at_boot, d_service_that_exited_0])
+  '';
+
   power = ''
     import time
     assert up("f-v1")[0] == 0
@@ -341,5 +414,6 @@ in
   restart = scenario.node (setup + restart);
   repair = scenario.node (setup + repair);
   history = scenario.node (setup + history);
+  stopped = scenario.nodeWith { networking.useNetworkd = true; } (setup + stopped);
   power = scenario.nodeWith scenario.moduleConfig (setup + power);
 }
