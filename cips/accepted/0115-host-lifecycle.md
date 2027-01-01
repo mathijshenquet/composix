@@ -64,6 +64,14 @@ P1 to P5 block even a trial with one listener that holds no key.
 - The profile and `active` move only after the new units are up. On a
   failure cix puts the old links back, restarts what it had touched, and
   exits non-zero.
+- "Up" means: with `READINESS`, it passed. Without, the service ran for longer
+  than one restart delay and did not restart. Waiting for a restart is a
+  failure.
+- cix records an open change before it touches the first link. The next command
+  that gets the lock repairs what a killed one left behind. `active` is the
+  only truth; `rollback` goes to the version before `active`.
+- The lock covers changes, not long waits. At boot cix does not wait for
+  services to become ready.
 - `cix compose diff` compares with what is active.
 - `cix prune --keep N` drops older generations and their GC roots.
 
@@ -76,19 +84,28 @@ with status 0 stays down. Compose can tune it:
 "restart": { "delay": "1s", "burst": 4, "window": "2min" }
 ```
 
-`"restart": false` turns it off. `LIVENESS` keeps its meaning: it detects a
+Without these, cix never gives up: the delay grows while the service keeps
+failing, and `cix ps` shows the restarts. So an outage at boot that lasts
+longer than a few attempts does not leave a service down for good. `burst` is
+the opt-in to giving up. `"restart": false` turns restarting off. `LIVENESS` keeps its meaning: it detects a
 hang.
 
 ### 3.4 `egress` outside a pod dials out and nothing else (amends D43)
 
 The service uses the host's network, so there is no NAT or extra hop.
-It may bind only its declared ports. Loopback is closed, except for a
-resolver that lives there. A transient unit on systemd 262 confirmed it: TCP
+It may bind only its declared ports. Loopback (127.0.0.0/8 and ::1) and the
+address range of cix's pods are closed. DNS goes to the uplink resolver, as in
+a pod. If the host's only resolver is on loopback, cix asks for
+`CLAIM loopback`, because an exception for its address would open every service
+on that address. A transient unit on systemd 262 confirmed it: TCP
 out, UDP out and DNS work, binding a TCP port is refused, and loopback times
 out.
 
 - A service that needs a local service says so with `CLAIM loopback`. It
   opens all of loopback for now; choosing single services is stage 3.
+- Not closed: the host's other addresses, and abstract unix sockets. systemd
+  has no setting for either. A service that must be kept from them belongs in a
+  pod.
 - One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
   libraries do that. Such a service has to declare a UDP port.
 - A refused bind must be visible in the journal, with the unit, the protocol
@@ -179,3 +196,5 @@ Adopted 2027-01-01 (Mathijs), as recommended:
 
 - 2027-01-01: drafted.
 - 2027-01-01: adopted as CIP-115.
+- 2027-01-01: after a design review: what "up" means, an open change is
+  recorded, no burst limit by default, no exception for a resolver on loopback.

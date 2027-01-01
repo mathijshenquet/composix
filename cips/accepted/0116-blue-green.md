@@ -62,8 +62,15 @@ more places later. The first version has one place, `main`, and at most one
 candidate.
 
 ```json
-{ "main": { "target": "blue", "candidate": "green" } }
+{ "main": { "target": "blue", "candidate": "green",
+            "generation": { "blue": "/nix/store/…", "green": "/nix/store/…" } } }
 ```
+
+It also names the generation of each instance, and is written before the
+candidate starts. A handover can outlive the `cix up` that began it: the
+candidate may say `READY` an hour later, with no cix running. So the hook that
+handles `READY` also completes the deploy, and `cix up` only watches. After a
+reboot, `rollback`, `diff` and `prune` all follow this record.
 
 Only these events change anything:
 
@@ -71,16 +78,16 @@ Only these events change anything:
 | --- | --- |
 | the candidate says `READY` | it becomes the target |
 | the target exits with status 0 and the other one lives | the other becomes the target |
-| the target crashes, or exits with status 0 while no other lives | it restarts, and stays the target |
+| the target crashes, is stopped for lack of memory, or exits with status 0 while no other lives | it restarts, and stays the target |
 | an instance that is not the target exits or crashes | it stays down |
 | an operator stops it, or the host shuts down | the target does not change |
 
 After a reboot only the target starts.
 
 So one instance always runs, or is being restarted, until an operator stops
-it. When restarts use up their burst limit (CIP-115 §3.3) the unit ends
-as failed, which `cix ps` shows and an `OnFailure=` can report. An ordinary
-service without `handover` still stays down after status 0.
+it. An instance has no burst limit: a target that waits for a lease with a time
+to live exits and returns until the lease runs out. An ordinary service without
+`handover` still stays down after status 0.
 
 ### 3.3 The contract
 
@@ -93,7 +100,7 @@ service without `handover` still stays down after status 0.
 4. It exits with status 0 when it has given the lease away and is done
    watching.
 5. It makes sure by itself that two instances are never active together.
-6. Its lease ends when the holder dies. A kernel lock or a port does this by
+6. Its lease ends when the holder dies, or a known time later. A kernel lock or a port does this by
    itself. A lease that is only a record on disk does not: after a reboot cix
    may start the one that the record does not name, and then nobody is active.
 
@@ -123,7 +130,8 @@ from that.
 
 - **`within`** is how long `cix up` waits for `READY`. It has no upper limit.
   When it passes, `cix up` fails and names the target; both instances keep
-  running. The operator waits longer, or runs `cix handover abort api`.
+  running. The operator waits longer, or runs `cix handover abort api`, which
+  refuses when the candidate has become the target by then.
 - **`cix up` fails at once** when the candidate exits before `READY`.
 - **`retire`** is optional. That long after `READY`, an old instance that still
   runs gets its stop signal. This serves a program that does not leave by
@@ -132,15 +140,20 @@ from that.
 - **An overlap shows** in `cix ps`, with a warning when it lasts longer than
   `within` or `retire`.
 - **A `cix up` during an overlap** is refused.
-- **`cix rollback`** is a handover to the version before.
+- **`cix rollback`** is a handover to the version before. If the target hangs
+  with the lease it never gets it; `cix rollback --stop-first` then stops the
+  target and accepts the gap.
+- **Nothing that cix restarts or retires takes an instance along.** Other units
+  do not `Require=` an instance. A change that must restart something an
+  instance needs (its pod, a shared directory) is refused with `handover`.
 - Limits count per instance, so an overlap can use twice the memory.
 - New limits or secrets take effect at the next handover. `cix up` says so.
 
 ### 3.5 How it works without a daemon
 
-Each instance is a `Type=notify` unit with `Restart=always` and three hooks: `ExecCondition=` (may I
-start?), `ExecStartPost=` (runs after `READY`) and `ExecStopPost=` (runs after
-any exit, with its status). `.dev/probes/handover-hooks.sh` is a prototype; it
+Each instance is a `Type=notify` unit with `Restart=always` and three hooks:
+`ExecCondition=` (may I start?), `ExecStartPost=` (runs after `READY`) and
+`ExecStopPost=` (runs after any exit, with its status and result). `.dev/probes/handover-hooks.sh` is a prototype; it
 passes every step on systemd 262, including both instances leaving at the same
 moment. What it taught:
 
@@ -154,9 +167,20 @@ moment. What it taught:
   pending job. So an operator's stop leaves the target alone. A real shutdown
   should look the same, but is not tested yet.
 
+- The result counts, not only the status. When systemd stops a service because
+  one of its processes ran out of memory, the main process can still exit with
+  status 0. Only `success`, or `protocol` before `READY`, is a voluntary exit.
+
+A hook must not take the service down by failing. The condition hook exits with
+255 on an error, so systemd restarts the unit, and with 1 only for "not
+wanted". The `READY` hook may fail without stopping the program. Records are
+replaced whole and flushed to disk; the target is kept in `/var/lib`, who lives
+in `/run`.
+
 Receipts for the build: a VM scenario with a service that uses a real `flock`.
 It covers a good handover, one that never gets ready, a crash and a reboot in
-each phase, and a shutdown during an overlap. Both instances write to one log,
+each phase, a shutdown during an overlap, a power cut right after `READY`, an
+unreadable record, and a process that runs out of memory. Both instances write to one log,
 which must never show two active at once.
 
 ## 4. Open questions
@@ -178,3 +202,6 @@ off by default.
   service wrote is gone: `READY=1` and the exit status replace it, and cix
   alone keeps the target.
 - 2027-01-01: adopted as CIP-116.
+- 2027-01-01: after a design review: the record names generations and the
+  `READY` hook completes the deploy; lack of memory is a crash; no burst limit;
+  failing hooks; `rollback --stop-first`.

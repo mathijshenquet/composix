@@ -5,6 +5,7 @@ set -euo pipefail
 name=cixhook$$; dir=/run/$name; bin=/run/current-system/sw/bin; fail=0
 cleanup() {
   sudo -n systemctl stop "$name@blue" "$name@green" 2>/dev/null || true
+  sudo -n systemctl stop "system-$name.slice" 2>/dev/null || true
   sudo -n rm -f "/run/systemd/system/${name:?}@.service"; sudo -n systemctl daemon-reload
   sudo -n systemctl reset-failed "$name@*" 2>/dev/null || true
   sudo -n rm -rf "/run/${name:?}"
@@ -24,7 +25,8 @@ case \$1 in
     rm -f alive.\$me; [ -e alive.\$other ] && alive=yes || alive=no; job=\$(systemctl show -P Job $name@\$me)
     echo "\$me \$SERVICE_RESULT \$EXIT_CODE/\$EXIT_STATUS other=\$alive job=\$job" >>log
     # A job means somebody asked for the stop: an operator, or a shutdown. An exit before READY is a "protocol" failure to systemd.
-    if [ "\$target" = \$me ] && [ "\$EXIT_CODE/\$EXIT_STATUS" = exited/0 ] && [ \$alive = yes ] &&
+    # Lack of memory stops a service by SIGTERM, so its status can be 0 too: the result tells.
+    if [ "\$target" = \$me ] && [ "\$EXIT_CODE/\$EXIT_STATUS" = exited/0 ] && [[ \$SERVICE_RESULT = success || \$SERVICE_RESULT = protocol ]] && [ \$alive = yes ] &&
       { [ -z "\$job" ] || [ "\$SERVICE_RESULT" = protocol ]; }; then echo \$other >target; rm -f candidate; fi ;;
 esac
 EOF
@@ -32,6 +34,7 @@ sudo -n tee "$dir/app" >/dev/null <<EOF
 export PATH=$bin; cd $dir; trap 'exit 0' TERM
 while :; do
   if [ -e \$1.ready ]; then rm \$1.ready; systemd-notify --ready; fi
+  if [ -e \$1.oom ]; then rm \$1.oom; (echo 1000 >/proc/self/oom_score_adj; exec tail /dev/zero) & fi
   if [ -e \$1.exit ]; then code=\$(cat \$1.exit); rm \$1.exit; exit \$code; fi
   sleep 0.1
 done
@@ -46,6 +49,8 @@ ExecStart=$bin/bash $dir/app %i
 ExecStartPost=$bin/bash $dir/hook ready %i
 ExecStopPost=$bin/bash $dir/hook stopped %i
 Restart=always
+MemoryMax=40M
+MemorySwapMax=0
 RestartSec=300ms
 EOF
 sudo -n systemctl daemon-reload
@@ -59,6 +64,7 @@ is() { # WHAT TARGET BLUE GREEN
 put target blue; run blue; put blue.ready; sleep .5;   is "first start" blue active inactive
 candidate green;                                       is "candidate catches up" blue active activating
 put blue.exit 1; sleep 1; put blue.ready; sleep .5;    is "target crashed meanwhile and came back" blue active activating
+put blue.oom; sleep 1.5; put blue.ready; sleep .5;     is "target out of memory: it comes back" blue active activating
 put green.ready; sleep .6;                             is "candidate READY: it is the target" green active active
 put blue.exit 1; sleep 1;                              is "old one crashed while watching: stays down" green inactive active
 candidate blue; put blue.exit 1; sleep 1;              is "candidate crashed: stays down" green inactive active
