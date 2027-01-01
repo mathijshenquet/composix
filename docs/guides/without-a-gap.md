@@ -126,7 +126,7 @@ long `cix up` waits for the new version.
 
 ```console
 $ cix build . --namespace weather -t v1 > /dev/null
-$ cix up compose.json > /dev/null
+$ cix up compose.json > /dev/null 2>&1
 $ systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 active
 inactive
@@ -137,7 +137,7 @@ inactive
 
 ```console
 $ jq '.children.alerts.env.VERSION = "two"' compose.json > next.json && mv next.json compose.json
-$ cix up compose.json > /dev/null
+$ cix up compose.json > /dev/null 2>&1
 $ sleep 1; systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 inactive
 active
@@ -148,7 +148,7 @@ The log shows who was active, in order. There is one change, and no moment with
 two:
 
 ```console
-$ sort -n /var/lib/cix-weather-alerts/alerts/log | grep -v sends | cut -d' ' -f2-
+$ sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | cut -d' ' -f2-
 one active
 one passive
 two active
@@ -158,7 +158,7 @@ The new version took three seconds to warm up. The old one went on sending
 meanwhile, so the longest silence is far shorter than that:
 
 ```console
-$ sort -n /var/lib/cix-weather-alerts/alerts/log | awk 'p && $1 - p > m { m = $1 - p } { p = $1 } END { print (m < 1 ? "under 1 s" : m " s") }'
+$ sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | awk 'p && $1 - p > m { m = $1 - p } { p = $1 } END { print (m < 1 ? "under 1 s" : m " s") }'
 under 1 s
 ```
 
@@ -170,7 +170,7 @@ The old version does not notice. `cix up` reports the failure:
 $ jq '.children.alerts.env.VERSION = "broken"' compose.json > broken.json
 $ cix up broken.json > /tmp/up.log 2>&1
 [exit 1]
-$ systemctl is-active cix-weather-alerts@green; tail -1 /var/lib/cix-weather-alerts/alerts/log | cut -d' ' -f2-
+$ systemctl is-active cix-weather-alerts@green; tail -1 /var/lib/cix-weather-alerts/var/lib/alerts/log | cut -d' ' -f2-
 active
 two sends
 ```
@@ -192,7 +192,7 @@ $ sleep 5; systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 inactive
 active
 [exit 3]
-$ tail -1 /var/lib/cix-weather-alerts/alerts/log | cut -d' ' -f2-
+$ tail -1 /var/lib/cix-weather-alerts/var/lib/alerts/log | cut -d' ' -f2-
 two sends
 ```
 
@@ -202,7 +202,7 @@ A rollback is a handover too, in the other direction:
 
 ```console
 $ cix rollback weather > /dev/null
-$ sleep 1; sort -n /var/lib/cix-weather-alerts/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
+$ sleep 1; sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
 two passive
 one active
 ```
