@@ -292,7 +292,37 @@ pub(crate) fn register_generation_gc_roots(
             Path::new(&entry.store_path),
         )?;
     }
+    for path in unit_store_paths(generation)? {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.context("a store path in a unit has no name")?;
+        add_gc_root(&directory.join(format!("{name}.root")), &path)?;
+    }
     Ok(())
+}
+
+/// The store paths that the units of `generation` name, such as the cix that runs
+/// their helpers. Nix does not know them: `nix store add-path` records no references.
+fn unit_store_paths(generation: &Path) -> Result<BTreeSet<PathBuf>> {
+    let units = generation.join("units");
+    let mut paths = BTreeSet::new();
+    for entry in fs::read_dir(&units).with_context(|| format!("reading {}", units.display()))? {
+        let path = entry?.path();
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        paths.extend(store_paths(&text).filter(|path| path.exists()));
+    }
+    Ok(paths)
+}
+
+fn store_paths(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    text.split("/nix/store/").skip(1).filter_map(|rest| {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && !"+-._?=".contains(c))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        let (hash, label) = name.split_once('-')?;
+        (hash.len() == 32 && !label.is_empty()).then(|| Path::new("/nix/store").join(name))
+    })
 }
 
 /// Drops the GC roots of a generation that neither the history, `active`, nor
@@ -580,6 +610,21 @@ pub(crate) fn command(program: &str, arguments: &[&str]) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_paths_are_found_in_unit_text() {
+        let hash = "a".repeat(32);
+        let text = format!(
+            "ExecStartPre=+\"/nix/store/{hash}-cix-0.1.0/bin/cix\" x\nBindReadOnlyPaths=/nix/store /nix/store/{hash}-b+c:/etc/b\n"
+        );
+        assert_eq!(
+            store_paths(&text).collect::<Vec<_>>(),
+            [
+                PathBuf::from(format!("/nix/store/{hash}-cix-0.1.0")),
+                PathBuf::from(format!("/nix/store/{hash}-b+c")),
+            ]
+        );
+    }
 
     #[test]
     fn rollback_goes_to_the_version_that_was_active_before() {
