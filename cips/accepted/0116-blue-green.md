@@ -135,6 +135,8 @@ from that.
   running. The operator waits longer, or runs `cix rollback`, which stops the
   candidate ([CIP-117](0117-fewer-new-commands.md)). If the candidate has become
   the target by then, it is an ordinary handover back.
+  Only the first version of a service, with nothing running before it, is
+  stopped when it misses `within`, as a service without `handover` would be.
 - **`cix up` fails at once** when the candidate exits before `READY`.
 - **`retire`** is optional. That long after `READY`, an old instance that still
   runs gets its stop signal. This serves a program that does not leave by
