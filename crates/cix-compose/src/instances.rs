@@ -488,11 +488,17 @@ pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Resul
         &env_file(composite, service, instance),
         format!("CIX_ROLE={role}\n").as_bytes(),
     )?;
+    let unit = unit_name(
+        &crate::activation::service_unit_name(composite, service),
+        instance,
+    );
     let mut runs = runs(composite, service)?;
     runs.insert(
         instance.to_owned(),
         Run {
-            invocation: std::env::var("INVOCATION_ID").unwrap_or_default(),
+            invocation: properties(&unit, &["InvocationID"])?
+                .remove("InvocationID")
+                .unwrap_or_default(),
             ..Run::default()
         },
     );
@@ -625,12 +631,21 @@ pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<
         write_runs(composite, service, &runs)?;
         let mut place = read_record(composite, service)?
             .with_context(|| format!("no record of the instances of {service}"))?;
-        let variable = |name: &str| std::env::var(name).unwrap_or_default();
-        let result = variable("SERVICE_RESULT");
+        // The item's ENV can set SERVICE_RESULT and EXIT_STATUS too, so systemd tells.
+        let main = properties(
+            &unit_name(
+                &crate::activation::service_unit_name(composite, service),
+                instance,
+            ),
+            &["Result", "ExecMainCode", "ExecMainStatus"],
+        )?;
+        let property = |name: &str| main.get(name).map_or("", String::as_str);
+        let result = property("Result");
         // Lack of memory stops a service with SIGTERM, so its status can be 0 too: the
-        // result tells. An exit before READY is a "protocol" failure to systemd.
-        let voluntary = variable("EXIT_CODE") == "exited"
-            && variable("EXIT_STATUS") == "0"
+        // result tells. An exit before READY is a "protocol" failure to systemd. Code 1
+        // is CLD_EXITED.
+        let voluntary = property("ExecMainCode") == "1"
+            && property("ExecMainStatus") == "0"
             && (result == "success" || result == "protocol");
         let other = Place::other(instance);
         if place.candidate.as_deref() == Some(instance) {
@@ -1031,6 +1046,22 @@ pub(crate) fn role(
         _ => None,
     };
     Ok(Some((role, warning)))
+}
+
+/// `names` of `unit`, as systemd has them now.
+fn properties(unit: &str, names: &[&str]) -> Result<BTreeMap<String, String>> {
+    let mut arguments = vec!["show"];
+    for name in names {
+        arguments.extend(["-p", name]);
+    }
+    arguments.push(unit);
+    let output = host::command("systemctl", &arguments)?;
+    // systemctl prints properties in its own order, not in the order asked for.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect())
 }
 
 fn monotonic(unit: &str, property: &str) -> Result<std::time::Duration> {
