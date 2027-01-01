@@ -1,0 +1,219 @@
+//! Host tests: the real functions of handover, as root in a throwaway namespace or VM, against
+//! the fake `systemctl`, `sync`, `nix-env` and `nix-store` of `nix/host-tests`. They write to
+//! `/run`, `/var/lib/cix-compose` and `/nix/store`, so a plain `cargo test` skips them;
+//! `scripts/host-tests.sh` and the check `scenario-host-tests` run them, one at a time.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crate::host::{self, Lock};
+use crate::instances::{self, Place};
+
+const COMPOSITE: &str = "w";
+const SERVICE: &str = "alerts";
+const BLUE: &str = "cix-w-alerts@blue.service";
+const GREEN: &str = "cix-w-alerts@green.service";
+const FAKE: &str = "/run/cix-compose/fake";
+
+/// A generation `n` of composite `w` with `units`: (name, kind, service, text).
+fn generation(n: u32, units: &[(&str, &str, &str, &str)]) -> PathBuf {
+    let path = PathBuf::from(format!("/nix/store/{n:032}-cix-compose-w-generation"));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(path.join("units")).unwrap();
+    let mut entries = serde_json::Map::new();
+    for (unit, kind, service, text) in units {
+        fs::write(path.join("units").join(unit), text).unwrap();
+        let mut entry = serde_json::json!({ "kind": kind });
+        if !service.is_empty() {
+            entry["service"] = (*service).into();
+        }
+        entries.insert((*unit).into(), entry);
+    }
+    let manifest = serde_json::json!({
+        "name": COMPOSITE,
+        "units": entries,
+        "services": { SERVICE: {
+            "itemService": "alerts", "storePath": "/x", "narHash": "x",
+            "handover": { "within": "3s" }
+        }},
+    });
+    fs::write(path.join("manifest.json"), manifest.to_string()).unwrap();
+    path
+}
+
+/// Generations 1, 2 and 3 in which only the instances of `alerts` differ.
+fn three() -> (PathBuf, PathBuf, PathBuf) {
+    let version = |n: u32, text: &str| {
+        generation(
+            n,
+            &[
+                (BLUE, "instance", SERVICE, text),
+                (GREEN, "instance", SERVICE, text),
+            ],
+        )
+    };
+    (version(1, "one"), version(2, "two"), version(3, "three"))
+}
+
+fn reset() {
+    for directory in [
+        "/run/cix-compose",
+        "/var/lib/cix-compose",
+        "/run/systemd/system",
+    ] {
+        fs::create_dir_all(directory).unwrap();
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() && !path.is_symlink() {
+                fs::remove_dir_all(path).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    let _ = fs::remove_file("/run/cix-compose.lock");
+    fs::create_dir_all(FAKE).unwrap();
+}
+
+/// What the fake systemctl says about `unit`.
+fn unit_state(unit: &str, properties: &str) {
+    fs::write(format!("{FAKE}/{unit}"), properties).unwrap();
+}
+
+fn active_state(unit: &str) -> String {
+    fs::read_to_string(format!("{FAKE}/{unit}"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))
+        .unwrap_or("inactive")
+        .to_owned()
+}
+
+/// `colours` run, as the condition hook and systemd would have it; `ready` of each.
+fn running(colours: &[(&str, bool)]) {
+    let mut runs = serde_json::Map::new();
+    for (colour, ready) in colours {
+        let unit = instances::unit_name("cix-w-alerts.service", colour);
+        unit_state(
+            &unit,
+            &format!("ActiveState=active\nSubState=running\nInvocationID=i-{colour}\n"),
+        );
+        runs.insert(
+            (*colour).into(),
+            serde_json::json!({ "invocation": format!("i-{colour}"), "ready": ready }),
+        );
+    }
+    fs::create_dir_all("/run/cix-compose/w/instances").unwrap();
+    fs::write(
+        "/run/cix-compose/w/instances/alerts.runs",
+        serde_json::to_vec(&runs).unwrap(),
+    )
+    .unwrap();
+}
+
+fn place(target: &str, candidate: Option<&str>, generations: &[(&str, &Path)]) -> Place {
+    Place {
+        target: target.into(),
+        candidate: candidate.map(Into::into),
+        generation: generations
+            .iter()
+            .map(|(colour, path)| ((*colour).to_owned(), path.to_path_buf()))
+            .collect(),
+    }
+}
+
+fn record() -> Place {
+    instances::read_record(COMPOSITE, SERVICE).unwrap().unwrap()
+}
+
+/// `generation` is active, after `history`.
+fn active(generation: &Path, history: &[&Path]) {
+    fs::create_dir_all("/var/lib/cix-compose/w").unwrap();
+    let link = Path::new("/var/lib/cix-compose/w/active");
+    let _ = fs::remove_file(link);
+    std::os::unix::fs::symlink(generation, link).unwrap();
+    let history = history
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect::<String>();
+    fs::write("/var/lib/cix-compose/w/generations", history).unwrap();
+}
+
+/// `units` of `generation` are linked.
+fn linked(generation: &Path, units: &[&str]) {
+    for unit in units {
+        let link = Path::new("/run/systemd/system").join(unit);
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(generation.join("units").join(unit), link).unwrap();
+    }
+}
+
+/// The open change: `generations` linked, and `pending` waiting for its handovers.
+fn journal(generations: &[&Path], pending: Option<(&Path, &[&Path])>) {
+    let mut journal = serde_json::json!({ "generations": generations, "stopped": [] });
+    if let Some((generation, history)) = pending {
+        journal["pending"] = serde_json::json!({ "generation": generation, "history": history });
+    }
+    fs::write("/run/cix-compose/w.json", journal.to_string()).unwrap();
+}
+
+fn calls(program: &str) -> usize {
+    fs::read_to_string("/run/cix-compose/calls")
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.split(' ').next() == Some(program))
+        .count()
+}
+
+fn host_lock() -> Lock {
+    Lock::host().unwrap()
+}
+
+/// What `instance` does when it starts and says READY, as the hooks would.
+fn say_ready(instance: &str) {
+    let mut runs: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read("/run/cix-compose/w/instances/alerts.runs").unwrap())
+            .unwrap();
+    runs.insert(
+        instance.into(),
+        serde_json::json!({ "invocation": format!("i-{instance}"), "ready": false }),
+    );
+    fs::write(
+        "/run/cix-compose/w/instances/alerts.runs",
+        serde_json::to_vec(&runs).unwrap(),
+    )
+    .unwrap();
+    unit_state(
+        &instances::unit_name("cix-w-alerts.service", instance),
+        &format!("ActiveState=active\nSubState=running\nInvocationID=i-{instance}\n"),
+    );
+    instances::ready(COMPOSITE, SERVICE, instance).unwrap();
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn ready_completes_the_pending_change() {
+    reset();
+    let (one, two, _) = three();
+    active(&one, &[&one]);
+    linked(&one, &[BLUE]);
+    linked(&two, &[GREEN]);
+    running(&[("blue", true)]);
+    instances::write_record(COMPOSITE, SERVICE, &place("blue", None, &[("blue", &one)])).unwrap();
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    instances::begin(COMPOSITE, &two, &BTreeSet::from([SERVICE.to_owned()])).unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        say_ready("green");
+        done.send(()).unwrap();
+    });
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(record().target, "green");
+    assert_eq!(active_state(GREEN), "active");
+    assert!(calls("sync") >= 1);
+    drop(host_lock());
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+echo sync >> /run/cix-compose/calls
+[ ! -e /run/cix-compose/fail-sync ] || { echo "No space left on device" >&2; exit 1; }

@@ -174,7 +174,7 @@ pub fn up(
 /// Waits without a lock until the `READY` hooks complete the handovers, for
 /// the longest `within` of them (CIP-116 §3.4). A candidate that exits
 /// before `READY` fails it at once, and the composite returns to `active`.
-fn watch_handovers(
+pub(crate) fn watch_handovers(
     name: &str,
     goal: &Path,
     manifest: &crate::generation::Manifest,

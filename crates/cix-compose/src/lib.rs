@@ -7,6 +7,7 @@
 //! - `directories`: owns declared-directory materialization and unit projection.
 //! - `generation`: conducts deterministic unit ordering and rendering.
 //! - `host`: owns the host lock, active generations, profiles, and GC roots.
+//! - `host_tests`: owns the host tests of handover, which `scripts/host-tests.sh` runs.
 //! - `instances`: owns handover instances, their records, and their hooks.
 //! - `model`: owns strict persisted compose and lock shapes.
 //! - `names`: refuses names and old data that two composites could share.
@@ -25,6 +26,8 @@ pub mod cli;
 mod directories;
 mod generation;
 mod host;
+#[cfg(test)]
+mod host_tests;
 mod instances;
 mod model;
 mod names;

@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "systemd-run $*" >> /run/cix-compose/calls
