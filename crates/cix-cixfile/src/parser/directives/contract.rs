@@ -542,7 +542,7 @@ impl Parser<'_> {
         )?;
         let fields = arguments.split_whitespace().collect::<Vec<_>>();
         let claim = match fields.as_slice() {
-            ["jit" | "egress" | "gpu"] => Claim::Named(fields[0].to_owned()),
+            ["jit" | "egress" | "loopback" | "gpu"] => Claim::Named(fields[0].to_owned()),
             ["device", device] => {
                 Self::validate_device_path(device, line, source)?;
                 Claim::Device((*device).to_owned())
@@ -551,7 +551,7 @@ impl Parser<'_> {
                 return Err(ParseError::new(
                     line,
                     source,
-                    "CLAIM requires one of: jit, egress, gpu, or device /dev/<node>",
+                    "CLAIM requires one of: jit, egress, loopback, gpu, or device /dev/<node>",
                 ))
             }
         };

@@ -448,3 +448,20 @@ fn secret_declares_a_credential_name_and_optional_file_environment() {
     .unwrap_err();
     assert!(error.message.contains("_FILE"), "{error}");
 }
+
+#[test]
+fn claim_loopback_is_a_named_claim() {
+    let parsed = parse(
+        "FROM github:NixOS/nixpkgs/nixos-unstable AS pkgs\nSERVICE web\nSTART /bin/true\nCLAIM egress\nCLAIM loopback\n",
+    )
+    .unwrap();
+    assert!(parsed.artifacts["web"]
+        .service
+        .claims
+        .contains(&Claim::Named("loopback".into())));
+    let error = parse(
+        "FROM github:NixOS/nixpkgs/nixos-unstable AS pkgs\nSERVICE web\nSTART /bin/true\nCLAIM localhost\n",
+    )
+    .unwrap_err();
+    assert!(error.message.contains("loopback"), "{error}");
+}
