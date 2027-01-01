@@ -20,7 +20,7 @@ use crate::{
         self, active_generation, composite_directory, require_root, systemctl,
         validate_composite_name, Lock,
     },
-    load_and_check,
+    load_and_check, names,
     network::PodLease,
     Compose, UpdateRequest,
 };
@@ -76,33 +76,6 @@ pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) ->
     Ok(())
 }
 
-/// cix used to name the directory of `my-api` with the `\x2d` of its unit, which systemd read as
-/// a hyphen. Such a service would now start without its data.
-fn refuse_state_under_an_old_name(checked: &crate::CheckResult) -> Result<()> {
-    let composite = &checked.compose.name;
-    for service in checked.services.keys().filter(|name| name.contains('-')) {
-        let name = |segment: &str| format!("cix-{composite}-{segment}");
-        let (old, new) = (
-            name(&service.replace('/', "-")),
-            name(&crate::directory_segment(service)),
-        );
-        let other = checked
-            .services
-            .keys()
-            .any(|other| name(&crate::directory_segment(other)) == old);
-        for root in ["/var/lib/private", "/var/lib"] {
-            let (old, new) = (Path::new(root).join(&old), Path::new(root).join(&new));
-            if !other && old.is_dir() && !new.exists() {
-                bail!(
-                    "services.{service}: its data is in {}, the name that an older cix used; stop the service and move it with: mv {} {}",
-                    old.display(), old.display(), new.display()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn up(
     store: &cix_index::Store,
     compose_path: &Path,
@@ -116,7 +89,9 @@ pub fn up(
     let checked = load_and_check(store, compose_path, update)?;
     warn_check_warnings(&checked);
     validate_host_backing_exists(&checked)?;
-    refuse_state_under_an_old_name(&checked)?;
+    let taken = names::taken(&name)?;
+    names::refuse_taken(&name, checked.services.keys(), &taken)?;
+    names::refuse_data_under_an_old_name(Path::new("/"), &name, checked.services.keys(), &taken)?;
     let (secret_state, rotated) = secret_state(&checked)?;
     let lock_path = Compose::lock_path(compose_path);
     checked.lock.write(&lock_path)?;

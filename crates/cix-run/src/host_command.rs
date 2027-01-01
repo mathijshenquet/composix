@@ -47,11 +47,19 @@ mod tests {
     #[test]
     fn no_other_code_writes_a_plus_command() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for directory in ["cix-run/src", "cix-compose/src"] {
-            for entry in std::fs::read_dir(crates.join(directory)).unwrap() {
+        let mut directories = ["cix-run/src", "cix-compose/src"]
+            .map(|directory| crates.join(directory))
+            .to_vec();
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
                 if path.extension().is_none_or(|extension| extension != "rs")
                     || path.ends_with("host_command.rs")
+                    || path.ends_with("tests.rs")
                 {
                     continue;
                 }

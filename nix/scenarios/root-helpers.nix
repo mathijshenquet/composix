@@ -43,6 +43,7 @@ let
   });
 in
 scenario.node ''
+  import re
   env = "CIX_STATE_DIR=/var/lib/cix-index "
   machine.succeed(env + "cix tag $(nix store add-path ${item}) scenario-hostile:v1")
   machine.succeed("cp ${compose} /tmp/scenario/hostile.json")
@@ -50,8 +51,8 @@ scenario.node ''
   def check(unit, helper):
       text = machine.succeed(f"systemctl cat {unit}")
       assert helper in text, text
-      commands = [line for line in text.splitlines() if line.startswith("Exec") and "=+" in line]
-      assert commands and all("=+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
+      commands = [line for line in text.splitlines() if re.match(r"Exec\w+=[-@:!|]*\+", line)]
+      assert commands and all("+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
       log = machine.succeed(f"journalctl --no-pager -o cat -u {unit}")
       # The spy does load into the service itself, so the check can see it.
       assert "SPY uid" in log, log
@@ -77,8 +78,8 @@ scenario.node ''
           machine.succeed(env + "cix run --detach " + flag + "scenario-hostile:v1")
           unit = machine.succeed("systemctl list-units --plain --no-legend 'cix-run-*.service' | cut -d' ' -f1").strip()
           text = machine.succeed(f"systemctl cat {unit}")
-          commands = [line for line in text.splitlines() if line.startswith("Exec") and "=+" in line]
-          assert commands and all("=+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
+          commands = [line for line in text.splitlines() if re.match(r"Exec\w+=[-@:!|]*\+", line)]
+          assert commands and all("+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
           kept = machine.succeed(f"readlink /run/cix/gcroots/{unit}.units/*").split()
           assert "${cix}" in kept, kept
           machine.succeed(f"systemctl stop {unit}")

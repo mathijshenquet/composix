@@ -8,6 +8,7 @@
 //! - `generation`: conducts deterministic unit ordering and rendering.
 //! - `host`: owns the host lock, active generations, profiles, and GC roots.
 //! - `model`: owns strict persisted compose and lock shapes.
+//! - `names`: refuses names and old data that two composites could share.
 //! - `network`: owns pod/publication types, validation, leases, and projections.
 //! - `observability`: owns logs and stats command projections.
 //! - `ps`: owns compose process-status projections.
@@ -24,6 +25,7 @@ mod directories;
 mod generation;
 mod host;
 mod model;
+mod names;
 mod network;
 mod observability;
 mod ps;
