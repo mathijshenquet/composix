@@ -18,6 +18,7 @@ let
     cat > "$out/opt/lease/lease.py" <<'PY'
     import fcntl
     import os
+    import signal
     import socket
     import sys
     import time
@@ -53,6 +54,12 @@ let
             time.sleep(0.05)
 
 
+    def stop(*_):
+        log("stops")
+        sys.exit(0)
+
+
+    signal.signal(signal.SIGTERM, stop)
     log("starts " + role)
     lease = open(f"{STATE}/lease", "a")
     asked = f"{STATE}/asked"
@@ -247,7 +254,7 @@ scenario.nodeWith {
           elif event == "active":
               assert holder in (None, who), f"{who} active while {holder} is: " + "\n".join(lines)
               holder = who
-          elif event == "passive" or event.startswith("starts"):
+          elif event in ("passive", "stops") or event.startswith("starts"):
               if holder == who:
                   holder = None
 
