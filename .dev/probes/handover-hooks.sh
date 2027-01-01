@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prototype of the target rules in cips/draft/blue-green.md: can systemd hooks keep them without a daemon?
-# Runs throwaway units on this host (needs sudo, about 15 s), asserts each step, and removes everything it made.
+# Runs throwaway units on this host (needs sudo, about 35 s), asserts each step, and removes everything it made.
 set -euo pipefail
 name=cixhook$$; dir=/run/$name; bin=/run/current-system/sw/bin; fail=0
 cleanup() {
@@ -16,14 +16,15 @@ export PATH=$bin; cd $dir; exec 9>lock; flock 9
 me=\$2; [ \$me = blue ] && other=green || other=blue
 target=\$(cat target); candidate=\$(cat candidate 2>/dev/null)
 case \$1 in
-  condition) [ "\$target" = \$me ] || [ "\$candidate" = \$me ] ;;
+  condition) { [ "\$target" = \$me ] || [ "\$candidate" = \$me ]; } && touch alive.\$me ;;
   ready) [ "\$target" = \$me ] || { echo \$me >target; rm -f candidate; } ;;
   stopped)
     [ "\$candidate" = \$me ] && rm -f candidate
-    alive=\$(systemctl show -P ActiveState $name@\$other); job=\$(systemctl show -P Job $name@\$me)
+    # Not ActiveState of the other: that can lag behind what its own hooks just decided.
+    rm -f alive.\$me; [ -e alive.\$other ] && alive=yes || alive=no; job=\$(systemctl show -P Job $name@\$me)
     echo "\$me \$SERVICE_RESULT \$EXIT_CODE/\$EXIT_STATUS other=\$alive job=\$job" >>log
     # A job means somebody asked for the stop: an operator, or a shutdown. An exit before READY is a "protocol" failure to systemd.
-    if [ "\$target" = \$me ] && [ "\$EXIT_CODE/\$EXIT_STATUS" = exited/0 ] && [[ \$alive = activ* ]] &&
+    if [ "\$target" = \$me ] && [ "\$EXIT_CODE/\$EXIT_STATUS" = exited/0 ] && [ \$alive = yes ] &&
       { [ -z "\$job" ] || [ "\$SERVICE_RESULT" = protocol ]; }; then echo \$other >target; rm -f candidate; fi ;;
 esac
 EOF
@@ -44,7 +45,7 @@ ExecCondition=$bin/bash $dir/hook condition %i
 ExecStart=$bin/bash $dir/app %i
 ExecStartPost=$bin/bash $dir/hook ready %i
 ExecStopPost=$bin/bash $dir/hook stopped %i
-Restart=on-failure
+Restart=always
 RestartSec=300ms
 EOF
 sudo -n systemctl daemon-reload
@@ -63,7 +64,22 @@ put blue.exit 1; sleep 1;                              is "old one crashed while
 candidate blue; put blue.exit 1; sleep 1;              is "candidate crashed: stays down" green inactive active
 candidate blue; put blue.ready; sleep .6;              is "next handover" blue active active
 put blue.exit 1; sleep .9; put blue.exit 0; sleep 1;   is "new one crashed, came back, lease was taken, exit 0" green inactive active
-candidate blue; put green.exit 0; sleep .6;            is "old one gone just before READY" blue activating inactive
+candidate blue; put green.exit 0; sleep 1.2;           is "old one gone just before READY" blue activating inactive
 put blue.ready; sleep .5; candidate green; put green.ready; sleep .6
 sudo -n systemctl stop "$name@green"; sleep .4;        is "operator stops the target: it stays the target" green active inactive
+# Here green is the target and down, blue is transient and up.
+sudo -n systemctl stop "$name@blue"; run green; put green.ready; sleep .5
+put green.exit 0; sleep 1;                             is "target exits 0 and nobody else lives: it restarts" green inactive activating
+put green.ready; sleep .5; candidate blue; put blue.ready; sleep .6
+# A race, so many times: both leave within the same 0.1 s.
+bad=0; rounds=${ROUNDS:-10}
+for _ in $(seq "$rounds"); do
+  target=$(cat "$dir/target"); [ "$target" = blue ] && other=green || other=blue
+  put "$target.ready"; candidate "$other"; put "$other.ready"; sleep .4
+  put blue.exit 0; put green.exit 0; sleep 1.1
+  target=$(cat "$dir/target"); [ "$target" = blue ] && other=green || other=blue
+  state="$(systemctl is-active "$name@$target" || true) $(systemctl is-active "$name@$other" || true)"
+  if [ "$state" != "activating inactive" ]; then bad=$((bad + 1)); echo "      target $target: $state"; sudo -n systemctl start --no-block "$name@$target"; sleep .5; fi
+done
+if [ $bad = 0 ]; then echo "ok    both exit 0 at once, $rounds times: the target comes back"; else echo "WRONG both exit 0 at once: $bad of $rounds"; fail=1; fi
 cat "$dir/log"; exit $fail

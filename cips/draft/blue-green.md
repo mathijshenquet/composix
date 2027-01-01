@@ -71,11 +71,16 @@ Only these events change anything:
 | --- | --- |
 | the candidate says `READY` | it becomes the target |
 | the target exits with status 0 and the other one lives | the other becomes the target |
-| the target crashes | it restarts, and stays the target |
+| the target crashes, or exits with status 0 while no other lives | it restarts, and stays the target |
 | an instance that is not the target exits or crashes | it stays down |
 | an operator stops it, or the host shuts down | the target does not change |
 
 After a reboot only the target starts.
+
+So one instance always runs, or is being restarted, until an operator stops
+it. When restarts use up their burst limit (host-lifecycle §3.3) the unit ends
+as failed, which `cix ps` shows and an `OnFailure=` can report. An ordinary
+service without `handover` still stays down after status 0.
 
 ### 3.3 The contract
 
@@ -96,8 +101,9 @@ After a reboot only the target starts.
 
 1. It starts at most one candidate beside the target.
 2. It never stops an instance during a deploy, unless `retire` is set.
-3. It sets no start timeout on a candidate. A timeout that kills could hit the
-   moment in which it takes the lease.
+3. It sets no start timeout on any instance, so warming up may take as long as
+   it needs. A timeout that kills could hit the moment in which it takes the
+   lease. `cix ps` shows since when an instance has been starting.
 4. It restarts nothing but the target.
 
 Rule 3 of the program matters most. Without it, an old instance that restarts
@@ -132,14 +138,18 @@ from that.
 
 ### 3.5 How it works without a daemon
 
-Each instance is a `Type=notify` unit with three hooks: `ExecCondition=` (may I
+Each instance is a `Type=notify` unit with `Restart=always` and three hooks: `ExecCondition=` (may I
 start?), `ExecStartPost=` (runs after `READY`) and `ExecStopPost=` (runs after
 any exit, with its status). `.dev/probes/handover-hooks.sh` is a prototype; it
-passes all ten steps on systemd 262. Two things it taught:
+passes every step on systemd 262, including both instances leaving at the same
+moment. What it taught:
 
 - An exit with status 0 *before* `READY` counts as a failure for systemd
-  (`protocol`), which then restarts the unit. `ExecCondition=` catches that,
-  because by then the other one is the target.
+  (`protocol`). `Restart=always` restarts the unit in every case, and
+  `ExecCondition=` refuses it when the other one is the target by then.
+- The hooks keep their own record of who lives, under one lock. Asking systemd
+  for the state of the other instance can give an answer that is just out of
+  date.
 - A requested stop can be told from an exit by itself through the unit's
   pending job. So an operator's stop leaves the target alone. A real shutdown
   should look the same, but is not tested yet.
