@@ -54,11 +54,20 @@ while True:
 ```python
 #!/usr/bin/env python3
 import os
+import socket
 import time
+
+
+def ready():
+    address = os.environ["NOTIFY_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
+
 
 token = open(os.environ["TOKEN_FILE"]).read().strip()
 limit = float(os.environ["LIMIT"])
 print(f"alerts started, limit {limit:g}", flush=True)
+ready()
 while True:
     try:
         wind = float(open("/dev/shm/wind").read())
@@ -94,7 +103,12 @@ START alerts
 ENV LIMIT=20
 STATEDIR /var/lib/alerts
 SECRET token AS TOKEN_FILE
+READINESS notify IN 30s
 ```
+
+`READINESS` tells cix when `alerts` really works: here the program says so itself.
+Give every service one. Without it, a service counts as started when it has run
+for a second, and an update that breaks it later is not undone.
 
 The compose file holds what depends on this host: addresses, secrets, limits,
 and who shares memory with whom.
@@ -219,8 +233,8 @@ alerts started, limit 20
 
 ## An update that fails
 
-This version cannot start, because its limit is not a number. `cix up` says so
-and puts the old version back:
+This version cannot start, because its limit is not a number. It never gets
+ready, so `cix up` fails and puts the old version back:
 
 ```console
 $ jq '.children.alerts.env.LIMIT = "strong"' compose.json > broken.json
