@@ -597,12 +597,12 @@ fn add_closed_root(
     }
     properties.push((
         "ExecStartPre".into(),
-        format!(
-            "+{} closed-root-nss {} {}",
+        crate::host_command::host_command(&format!(
+            "{} closed-root-nss {} {}",
             quote_exec_word(&binary.to_string_lossy()),
             quote_exec_word(&identity),
             quote_exec_word(&format!("/run/{identity_directory}"))
-        ),
+        ))?,
     ));
     Ok(())
 }
