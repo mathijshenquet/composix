@@ -115,7 +115,9 @@ lease. An HTTP or TCP probe would not do, since both versions share the
 network and the old one answers it too; cix refuses `handover` with one.
 
 `handover` in the compose file turns this way of updating on. `within` is how
-long `cix up` waits for the new version. Turning it on for a service that runs
+long `cix up` waits for the new version. The first `cix up` of a service waits
+as long, but nothing runs before it to keep: a first version that is not ready
+in time stops, as a service without `handover` would. Turning it on for a service that runs
 already has a gap, once: cix stops the service and then starts it as blue.
 `cix up` and `cix compose diff` say so.
 
@@ -203,6 +205,10 @@ active
 $ tail -1 /var/lib/cix-weather-alerts/var/lib/alerts/log | cut -d' ' -f2-
 two sends
 ```
+
+`systemctl start cix-weather.target` starts it too. Like any target it waits
+until its services are ready, also for a new version that is still getting
+ready; `systemctl start --no-block` returns at once.
 
 ## Back to the version before
 
