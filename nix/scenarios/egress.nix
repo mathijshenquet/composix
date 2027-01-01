@@ -191,7 +191,9 @@ scenario.nodeWith {
   machine.succeed(env + "cix down egress")
 
   with subtest("cix run --detach gives egress the same network"):
-      unit = machine.succeed("cix run ${closed} --detach").strip()
+      closed_item = machine.succeed("nix-store --add ${closed}").strip()
+      open_item = machine.succeed("nix-store --add ${open}").strip()
+      unit = machine.succeed(f"cix run {closed_item} --detach").strip()
       ran = probe_lines(unit)
       assert ran["tcp-out"] == "ok tcp-pong", ran
       assert ran["dns"] == "ok 10.99.0.1 10.99.0.1", ran
@@ -202,10 +204,10 @@ scenario.nodeWith {
   with subtest("a resolver only on loopback makes cix ask for CLAIM loopback"):
       machine.succeed("echo 'nameserver 127.0.0.1' > /tmp/loopback-resolv.conf")
       machine.succeed("mount --bind /tmp/loopback-resolv.conf /run/systemd/resolve/resolv.conf")
-      refused = machine.fail("cix run ${closed} --detach 2>&1")
+      refused = machine.fail(f"cix run {closed_item} --detach 2>&1")
       print(refused)
       assert "declare CLAIM loopback" in refused, refused
-      unit = machine.succeed("cix run ${open} --detach").strip()
+      unit = machine.succeed(f"cix run {open_item} --detach").strip()
       assert probe_lines(unit)["loopback"] == "open loopback-secret"
       machine.succeed(f"systemctl stop {unit}")
       machine.succeed("umount /run/systemd/resolve/resolv.conf")
