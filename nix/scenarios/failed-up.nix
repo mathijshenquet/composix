@@ -102,12 +102,23 @@ scenario.node ''
   serves(18080, "v2:PONG")
   assert consistent("failedup") == generation_two
 
-  # Killed halfway, a rollback repairs it too.
+  # Killed halfway, a rollback repairs it too, and goes to the version before the active one.
   start_killed_up()
   machine.succeed(env + "cix rollback failedup")
+  serves(18080, "v1:PONG")
+  assert consistent("failedup") == generation_one
+
+  # A kill between the move of the profile and the move of active: active is what counts.
+  machine.succeed("nix-env -p /nix/var/nix/profiles/cix-compose-failedup --switch-generation 3")
+  machine.succeed("test \"$(readlink -f /nix/var/nix/profiles/cix-compose-failedup)\" = " + generation_two)
+  machine.succeed(env + "cix compose diff /tmp/scenario/v1/compose.json | grep -Fx 'no changes'")
+  status, output = machine.execute(env + "cix rollback failedup 2>&1")
+  print(output)
+  assert status != 0 and "has no generation before" in output
+  status, output = up("v1")
+  assert status == 0, output
   repaired = consistent("failedup")
-  machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18080/ | grep -E '^v[12]:PONG$'")
-  print("rollback after a killed up went to " + repaired)
+  assert repaired == generation_one
 
   # Prune never drops the active generation, and the GC keeps it.
   machine.succeed(env + "cix prune failedup --keep 1")
