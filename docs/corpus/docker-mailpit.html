@@ -59,9 +59,9 @@
   <p class="status"><strong>docs/corpus.md ribbon:</strong> 🔶 Supported system-manager native readiness is blocked by workspace-local probe execution under ProtectHome · <strong>Evidence:</strong> build and runtime receipt</p>
   <p class="status"><strong>Receipt status:</strong> Clean source build and degraded user-manager /livez probe pass · <a href="https://github.com/mathijshenquet/composix/blob/main/corpus/migrate/docker/mailpit/receipt.md">Full migration receipt</a></p>
   <p class="source"><a href="https://github.com/mathijshenquet/composix/blob/main/corpus/migrate/docker/mailpit/SOURCE">Pinned upstream source notes</a></p>
-  <aside class="gap-panel">
+  <aside class="gap-panel stale">
     <h2>Migration gaps</h2>
-    <p class="gap-meta"><strong>Generated:</strong> migrate.md@current · independently rechecked · 2026-08-05 · <strong>Status:</strong> current</p>
+    <p class="gap-meta"><strong>Generated:</strong> migrate.md@current · independently rechecked · 2026-08-05 · <strong>Status:</strong> stale — regenerate with CIP-115 loopback probe refusal (CLAIM egress plus a probe on 127.0.0.1 now needs CLAIM loopback)</p>
     <ul>
       <li>The source build and degraded user-manager <code>/livez</code> check pass. The supported system-manager run starts Mailpit but native readiness fails when <code>ProtectHome</code> prevents the workspace-local cix probe executor from running. → language</li>
       <li>Docker&#39;s Alpine layout, fixed uid/gid, and image labels dissolve into the locked nixpkgs closure and managed identity. → case</li>
