@@ -462,9 +462,12 @@ fn arm_retire(
         &crate::activation::service_unit_name(composite, service),
         instance,
     );
+    // No `@`: systemd would take the name for an instance of a template.
     let timer = format!(
         "{}-retire-{}",
-        unit.strip_suffix(".service").expect("a service unit name"),
+        unit.strip_suffix(".service")
+            .expect("a service unit name")
+            .replace('@', "-"),
         run.invocation
     );
     let mut arguments = vec![
@@ -518,8 +521,9 @@ pub(crate) fn retire(
 }
 
 /// `ExecStopPost=`: a candidate that stops is no longer one. A target that leaves by
-/// itself while the other one lives hands over to it; an operator's stop or a shutdown
-/// (a pending job) changes nothing.
+/// itself while its candidate lives hands over to it; an operator's stop or a shutdown
+/// (a pending job) changes nothing, and so does an instance that is no candidate: a
+/// rollback may have withdrawn it.
 pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<()> {
     {
         let _lock = lock(composite, service)?;
@@ -539,7 +543,11 @@ pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<
         if place.candidate.as_deref() == Some(instance) {
             place.candidate = None;
             write_record(composite, service, &place)?;
-        } else if place.target == instance && voluntary && runs.contains_key(other) {
+        } else if place.target == instance
+            && voluntary
+            && place.candidate.as_deref() == Some(other)
+            && runs.contains_key(other)
+        {
             let unit = unit_name(
                 &crate::activation::service_unit_name(composite, service),
                 instance,
@@ -548,9 +556,7 @@ pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<
             let job = String::from_utf8_lossy(&job.stdout);
             if job.trim().is_empty() || result == "protocol" {
                 place.target = other.to_owned();
-                if place.candidate.as_deref() == Some(other) {
-                    place.candidate = None;
-                }
+                place.candidate = None;
                 write_record(composite, service, &place)?;
             }
         }
@@ -808,6 +814,85 @@ pub(crate) fn stop_first(composite: &str, goal: &Path) -> Result<BTreeSet<String
         write_record(composite, &service, &place)?;
     }
     Ok(units)
+}
+
+/// For `cix compose diff`: the generation each instance unit of `composite` runs from,
+/// the target's from its record, `None` for the other colour.
+pub(crate) fn sources(composite: &str) -> Result<BTreeMap<String, Option<PathBuf>>> {
+    let mut sources = BTreeMap::new();
+    for (service, place) in records(composite)? {
+        let unit = crate::activation::service_unit_name(composite, &service);
+        for instance in INSTANCES {
+            let source = (instance == place.target).then(|| place.generation[instance].clone());
+            sources.insert(unit_name(&unit, instance), source);
+        }
+    }
+    Ok(sources)
+}
+
+/// For `cix ps`: what `instance` of a service is (target, candidate, or leaving after it
+/// handed over), and a warning when an overlap lasts longer than `within` or `retire`.
+pub(crate) fn role(
+    composite: &str,
+    service: &str,
+    instance: &str,
+) -> Result<Option<(&'static str, Option<String>)>> {
+    let Some(place) = read_record(composite, service)? else {
+        return Ok(None);
+    };
+    if place.target == instance {
+        return Ok(Some(("target", None)));
+    }
+    if !runs(composite, service)?.contains_key(instance) {
+        return Ok(None);
+    }
+    let unit = crate::activation::service_unit_name(composite, service);
+    let handover = crate::activation::load_manifest(&place.generation[&place.target])?
+        .services
+        .get(service)
+        .and_then(|service| service.handover.clone());
+    let (role, since, limit) = if place.candidate.as_deref() == Some(instance) {
+        let since = monotonic(
+            &unit_name(&unit, instance),
+            "InactiveExitTimestampMonotonic",
+        )?;
+        (
+            "candidate",
+            since,
+            handover.as_ref().map(|handover| handover.within.clone()),
+        )
+    } else {
+        let since = monotonic(
+            &unit_name(&unit, &place.target),
+            "ActiveEnterTimestampMonotonic",
+        )?;
+        let limit = handover.map(|handover| handover.retire.unwrap_or(handover.within));
+        ("leaving", since, limit)
+    };
+    let uptime = fs::read_to_string("/proc/uptime").context("reading /proc/uptime")?;
+    let now = uptime
+        .split_whitespace()
+        .next()
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+        .context("parsing /proc/uptime")?;
+    let lasted = std::time::Duration::from_secs_f64((now - since.as_secs_f64()).max(0.0));
+    let warning = match limit {
+        Some(limit) if lasted > cix_manifest::parse_duration(&limit)? => Some(format!(
+            "{instance} of {service} in {composite} has been the {role} for {}, longer than {limit}",
+            cix_manifest::format_duration(lasted)
+        )),
+        _ => None,
+    };
+    Ok(Some((role, warning)))
+}
+
+fn monotonic(unit: &str, property: &str) -> Result<std::time::Duration> {
+    let output = host::command("systemctl", &["show", "-P", property, unit])?;
+    let microseconds = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("reading {property} of {unit}"))?;
+    Ok(std::time::Duration::from_micros(microseconds))
 }
 
 /// Every generation a record names: an instance may run from it.

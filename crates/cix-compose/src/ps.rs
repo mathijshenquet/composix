@@ -61,6 +61,30 @@ fn rows() -> Result<Vec<PsRow>> {
             Err(error) => errors.push(format!("{manager}: {error:#}")),
         }
     }
+    for row in &mut rows {
+        if row.manager != "system" {
+            continue;
+        }
+        let Some((_, instance)) = row
+            .unit
+            .strip_suffix(".service")
+            .and_then(|unit| unit.rsplit_once('@'))
+        else {
+            continue;
+        };
+        match crate::instances::role(&row.composite, &row.service, instance) {
+            Ok(Some((role, warning))) => {
+                if let Some(description) = row.description.strip_suffix(')') {
+                    row.description = format!("{description}, {role})");
+                }
+                if let Some(warning) = warning {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("warning: {}: {error:#}", row.unit),
+        }
+    }
     if rows.is_empty() && !errors.is_empty() {
         bail!("could not query systemd managers: {}", errors.join("; "));
     }
