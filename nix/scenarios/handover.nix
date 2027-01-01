@@ -145,7 +145,7 @@ let
     Server(("127.0.0.1", 18300), Handler).serve_forever()
     PY
     cat > "$out/cix-manifest.json" <<EOF
-    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"]},"readiness":{"type":"http","target":"http://127.0.0.1:18300/","timeout":"30s"}}
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"network":"host","env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"]},"readiness":{"type":"http","target":"http://127.0.0.1:18300/","timeout":"30s"}}
     EOF
   '';
 in
