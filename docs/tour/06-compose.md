@@ -373,6 +373,7 @@ Only `cix up compose.json` writes this resolved `cix.lock`; commit it with the c
 
 ```sh
 $ cix compose diff compose.json
+nothing of tour-stack is active
 unit added: cix-tour-stack-consumer.service
 unit added: cix-tour-stack-edge-producer\x2dapi.service
 unit added: cix-tour-stack-producer.service
@@ -408,6 +409,7 @@ $ producer_v2=$(cix build producer | jq -r '.["producer-v2"]'); cix tag "$produc
 
 ```sh
 $ cix compose diff compose.json
+nothing of tour-stack is active
 unit added: cix-tour-stack-consumer.service
 unit added: cix-tour-stack-edge-producer\x2dapi.service
 unit added: cix-tour-stack-producer.service
@@ -422,7 +424,7 @@ service producer: - -> /nix/store/…-cix-item-producer-v2
 
 ## Activation and rollback require root
 
-The supported activation command is `sudo env CIX_STATE_DIR=/var/lib/cix-index cix up compose.json`. It resolves according to update policy, writes `cix.lock`, builds and roots the generation, links its units below `/etc/systemd/system`, reloads the system manager, and starts `cix-tour-stack.target`; success prints `activated tour-stack from /nix/store/<hash>-cix-compose-tour-stack`. This harness stops at check and diff because those host-wide changes require root. The [stack VM scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/lib.nix) executes that exact up → selective change → diff → rollback → down lifecycle, and [the dirs scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/dirs2.nix) asserts both writers see the shared setgid directory.
+The supported activation command is `sudo env CIX_STATE_DIR=/var/lib/cix-index cix up compose.json`. It resolves according to update policy, writes `cix.lock`, builds and roots the generation, links its units below `/run/systemd/system`, reloads the system manager, starts `cix-tour-stack.target`, and only once its services are up records the generation as active in `/var/lib/cix-compose/tour-stack/active`, which `cix-boot.service` starts again after a reboot; success prints `activated tour-stack from /nix/store/<hash>-cix-compose-tour-stack`. This harness stops at check and diff because those host-wide changes require root. The [stack VM scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/lib.nix) executes that exact up → selective change → diff → rollback → down lifecycle, and [the dirs scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/dirs2.nix) asserts both writers see the shared setgid directory.
 
 `sudo cix rollback tour-stack` moves the profile to its preceding generation and activates those earlier unit definitions and resolved item references. It does not rewind shared or private data, secret-file contents, the mutable `producer:current` tag, or `cix.lock`. Activation is ordered but not transactional: if systemd fails partway, cix reports the failure and the selected profile remains available for an explicit rollback.
 
