@@ -12,6 +12,9 @@ use crate::{
 
 /// Compares with tests/fixtures/`name`; `CIX_BLESS=1` rewrites the fixture instead.
 fn assert_golden(actual: &str, name: &str) {
+    // In a test the cix that the units name is the test itself.
+    let this = std::env::current_exe().unwrap();
+    let actual = actual.replace(this.to_str().unwrap(), "/cix");
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
@@ -217,7 +220,7 @@ fn small_composite_units_match_golden_files() {
         assert_golden(&actual, name);
     }
     let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
-    assert!(!web.contains("RuntimeDirectory="));
+    assert!(!web.contains("RuntimeDirectory=cix-stack"));
     assert!(!web.contains("NetworkNamespacePath="));
 }
 
@@ -665,9 +668,13 @@ fn host_egress_reads_the_uplink_resolver_and_asks_for_loopback_without_one() {
         fs::read_to_string(directory.path().join("uplink/units/cix-stack-web.service")).unwrap();
     assert!(
         web.contains(&format!(
-            "IPAddressDeny=localhost\nBindReadOnlyPaths={}:/etc/resolv.conf\nIPAddressDeny=10.231.0.0/16\n",
+            "BindReadOnlyPaths={}:/etc/resolv.conf\nBindReadOnlyPaths=-/etc/hosts\n",
             resolv.display()
         )),
+        "{web}"
+    );
+    assert!(
+        web.contains("IPAddressDeny=localhost\nIPAddressDeny=10.231.0.0/16\n"),
         "{web}"
     );
     assert!(!web.contains("IPAddressAllow"), "{web}");

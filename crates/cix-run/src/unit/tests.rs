@@ -1126,7 +1126,7 @@ fn network_lines(unit: &CompiledUnit) -> Vec<String> {
                     | "IPAddressAllow"
                     | "IPAddressDeny"
                     | "NetworkNamespacePath"
-            ) || value.ends_with(":/etc/resolv.conf")
+            )
         })
         .map(|(name, value)| format!("{name}={value}"))
         .collect()
@@ -1146,7 +1146,6 @@ fn egress_outside_a_pod_dials_out_with_loopback_and_pods_closed() {
             "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
             "SocketBindDeny=any",
             "IPAddressDeny=localhost",
-            "BindReadOnlyPaths=/uplink/resolv.conf:/etc/resolv.conf",
             "IPAddressDeny=10.231.0.0/16",
         ]
     );

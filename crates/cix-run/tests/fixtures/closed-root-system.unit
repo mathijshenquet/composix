@@ -35,6 +35,7 @@ BindPaths=/run/cix/closed-roots/cix-audit-system.service/nss/group:/etc/group
 BindPaths=/run/cix/gcroots:/run/cix/gcroots
 PrivateUsers=yes
 BindReadOnlyPaths=/etc/resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=-/etc/hosts
 RuntimeDirectory=cix-nss-20fd27514087ecfc
 RuntimeDirectoryMode=0700
 ExecStartPre=+"/nix/store/11111111111111111111111111111111-cix/bin/cix" closed-root-nss "operator" "/run/cix-nss-20fd27514087ecfc" "/etc"
