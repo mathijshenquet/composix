@@ -20,7 +20,7 @@ use crate::{
         bind_value, collect_shared_directories, manifest_directory, private_service,
         render_shared_directory_unit, shared_group, DirectoryBacking, DirectoryRole,
     },
-    model::Restart,
+    model::{Restart, DEFAULT_RESTART_WINDOW},
     network::{
         default_leases, filesystem_segment, namespace_name, netns_unit_name, parent_path,
         pod_address, publish_socket_name, render_netns_unit, render_proxy_unit,
@@ -936,7 +936,10 @@ fn restart_policy(service: &CheckedService) -> Option<RestartPolicy> {
     }
     policy.limit = tuning.burst.map(|burst| StartLimit {
         burst,
-        window: tuning.window.clone().unwrap_or_else(|| "5min".into()),
+        window: tuning
+            .window
+            .clone()
+            .unwrap_or_else(|| DEFAULT_RESTART_WINDOW.into()),
     });
     Some(policy)
 }
@@ -1424,7 +1427,7 @@ mod tests {
         .unwrap();
         let unit = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
         assert!(
-            unit.contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=96M"),
+            unit.contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=100663296"),
             "{unit}"
         );
         assert_eq!(manifest.services["web"].shm.as_deref(), Some("96M"));
@@ -1484,17 +1487,21 @@ mod tests {
         .unwrap();
         let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
         for line in [
-            "MemoryMax=512M\n",
-            "MemoryHigh=400M\n",
+            "MemoryMax=536870912\n",
+            "MemoryHigh=419430400\n",
             "CPUQuota=50%\n",
             "AllowedCPUs=0,2-3\n",
             "Nice=5\n",
             "LimitNOFILE=2048\n",
-            "Restart=on-failure\nRestartSec=2s\nRestartSteps=6\nRestartMaxDelaySec=1min\n",
+            "Restart=on-failure\nRestartSec=2s\n",
             "StartLimitIntervalSec=2min\nStartLimitBurst=3\n",
         ] {
             assert!(web.contains(line), "{line}: {web}");
         }
+        assert!(
+            !web.contains("RestartSteps"),
+            "a burst keeps the delay fixed: {web}"
+        );
         let worker = fs::read_to_string(generation.join("units/cix-stack-worker.service")).unwrap();
         assert!(!worker.contains("Restart"), "{worker}");
 

@@ -60,7 +60,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SocketBindDeny=any
 IPAddressDeny=localhost
 IPAddressDeny=10.231.0.0/16
-TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=64M
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=67108864
 PrivateIPC=yes
 Restart=on-failure
 RestartSec=1s

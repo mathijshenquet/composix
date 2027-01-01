@@ -86,7 +86,8 @@ pub struct UnitCompileOptions {
 /// How systemd restarts a service after a crash; an exit with status 0 stays down.
 ///
 /// Without a [`StartLimit`] it never gives up: the delay grows from `delay` to
-/// `max_delay` while the service keeps failing (CIP-115 §3.3).
+/// `max_delay` while the service keeps failing (CIP-115 §3.3). With one, the delay stays
+/// `delay`, so the limit is reached when the check said it would be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartPolicy {
     /// `RestartSec=`: the wait before the first restart.
@@ -392,7 +393,7 @@ pub(crate) fn build_unit_with_options(
         }
     }
     crate::network::add_properties(&mut properties, service, config, options)?;
-    crate::ipc::add_properties(&mut properties, &mut degradations, service, mode, options);
+    crate::ipc::add_properties(&mut properties, &mut degradations, service, mode, options)?;
     if let Some(start_pre) = &service.start_pre {
         let start_pre = resolved_argv(output, "start_pre", start_pre, &item_env)?;
         if options.closed_root.is_some() {
@@ -405,11 +406,13 @@ pub(crate) fn build_unit_with_options(
         properties.extend([
             ("Restart".into(), "on-failure".into()),
             ("RestartSec".into(), restart.delay.clone()),
-            ("RestartSteps".into(), restart.steps.to_string()),
-            ("RestartMaxDelaySec".into(), restart.max_delay.clone()),
         ]);
         match &restart.limit {
-            None => properties.push(("StartLimitIntervalSec".into(), "0".into())),
+            None => properties.extend([
+                ("RestartSteps".into(), restart.steps.to_string()),
+                ("RestartMaxDelaySec".into(), restart.max_delay.clone()),
+                ("StartLimitIntervalSec".into(), "0".into()),
+            ]),
             Some(limit) => properties.extend([
                 ("StartLimitIntervalSec".into(), limit.window.clone()),
                 ("StartLimitBurst".into(), limit.burst.to_string()),
@@ -438,6 +441,12 @@ pub(crate) fn build_unit_with_options(
     }
 
     properties.extend(options.extra_properties.iter().cloned());
+    if options.shm_group.is_some() && capabilities.systemd_version < 248 {
+        bail!(
+            "shm.group needs IPCNamespacePath= (systemd 248) to share System V memory, but this host runs systemd {}; drop the group or upgrade systemd",
+            capabilities.systemd_version
+        );
+    }
     degradations.extend(apply_host_capabilities(&mut properties, mode, capabilities));
     let mut text = render(
         service_name,
@@ -693,19 +702,24 @@ fn apply_host_capabilities(
         }
     }
 
-    if capabilities.systemd_version < 254 {
-        for name in ["RestartSteps", "RestartMaxDelaySec"] {
-            if let Some((_, value)) = properties.iter().find(|(candidate, _)| candidate == name) {
-                degradations.push(UnitDegradation {
-                    property: format!("{name}={value}"),
-                    reason: format!(
-                        "systemd {} predates a growing restart delay (v254); this service restarts at a fixed delay",
-                        capabilities.systemd_version
-                    ),
-                });
-                properties.retain(|(candidate, _)| candidate != name);
-            }
+    for (name, minimum, needs_bpf_framework, consequence) in ISOLATION_DIRECTIVES {
+        let reason = if capabilities.systemd_version < *minimum {
+            format!(
+                "systemd {} predates {name}= (v{minimum}); {consequence}",
+                capabilities.systemd_version
+            )
+        } else if *needs_bpf_framework && !capabilities.bpf_framework {
+            format!("this systemd is built without BPF_FRAMEWORK, so {name}= has no effect; {consequence}")
+        } else {
+            continue;
+        };
+        for (_, value) in properties.iter().filter(|(candidate, _)| candidate == name) {
+            degradations.push(UnitDegradation {
+                property: format!("{name}={value}"),
+                reason: reason.clone(),
+            });
         }
+        properties.retain(|(candidate, _)| candidate != name);
     }
 
     for (name, value) in properties.clone() {
@@ -720,6 +734,60 @@ fn apply_host_capabilities(
 
     degradations
 }
+
+/// Directives this crate relies on for isolation that older or smaller systemd builds lack:
+/// the name, the first version with it, whether it needs systemd's BPF framework, and what the
+/// service loses without it.
+const ISOLATION_DIRECTIVES: &[(&str, u32, bool, &str)] = &[
+    (
+        "IPAddressAllow",
+        235,
+        false,
+        "this service's address filter is not applied",
+    ),
+    (
+        "IPAddressDeny",
+        235,
+        false,
+        "this service's address filter is not applied",
+    ),
+    (
+        "TemporaryFileSystem",
+        238,
+        false,
+        "this service shares the host's /dev/shm",
+    ),
+    (
+        "PrivateIPC",
+        248,
+        false,
+        "this service shares System V IPC with the host",
+    ),
+    (
+        "SocketBindAllow",
+        249,
+        true,
+        "this service can bind any port",
+    ),
+    (
+        "SocketBindDeny",
+        249,
+        true,
+        "this service can bind any port",
+    ),
+    (
+        "RestartSteps",
+        254,
+        false,
+        "this service restarts at a fixed delay",
+    ),
+    (
+        "RestartMaxDelaySec",
+        254,
+        false,
+        "this service restarts at a fixed delay",
+    ),
+];
 
 fn add_mounts(
     properties: &mut Vec<(String, String)>,

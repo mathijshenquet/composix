@@ -40,7 +40,7 @@ let
         "hog": {
           "item": "scenario-limits-hog:v1",
           "restart": false,
-          "limits": { "memory": "64M" }
+          "limits": { "memory": "64m" }
         },
         "idle": {
           "item": "scenario-limits-idle:v1",
@@ -51,7 +51,7 @@ let
   '';
   # memoryHigh sits on the idle service: without swap it throttles the hog so hard
   # that it never reaches its memory limit.
-  good = compose ''{ "memoryHigh": "48M", "cpu": "50%", "cpus": "0,2-3", "nice": 5, "files": 2048 }'';
+  good = compose ''{ "memoryHigh": "48MiB", "cpu": "50%", "cpus": "0,2-3", "nice": 5, "files": 2048 }'';
   bad = compose ''{ "memory": "48M", "memoryHigh": "64M" }'';
 in
 scenario.nodeWith {
@@ -79,6 +79,11 @@ scenario.nodeWith {
       assert "limits-hog holds 8M" in journal, journal
       assert "limits-hog survived" not in journal, journal
       assert "limits-hog holds 80M" not in journal, journal
+
+  with subtest("systemd applies every limit that check accepts"):
+      # Spellings such as 64m used to reach the unit as written, and systemd ignored them.
+      assert machine.succeed("systemctl show cix-limits-hog.service --property=MemoryMax --value").strip() == str(64 * 1024 * 1024)
+      machine.fail("journalctl -b --no-pager -o cat | grep -i 'ignoring' | grep -q 'cix-limits'")
 
   with subtest("memoryHigh, cpu, cpus, nice and files reach the running process"):
       unit = "cix-limits-idle.service"

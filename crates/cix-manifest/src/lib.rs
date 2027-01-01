@@ -618,7 +618,7 @@ impl Service {
             }
         }
         if let Some(shm) = &self.shm {
-            validate_systemd_size(shm)?;
+            parse_size_bytes(shm)?;
         }
         Ok(())
     }
@@ -713,36 +713,38 @@ fn validate_device_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_systemd_size(size: &str) -> Result<()> {
+/// Bytes of a size such as `64M`, `1G` or `512MiB`; units are binary, in either case, with an
+/// optional `B` or `iB`. Zero is refused: a tmpfs of size 0 has no limit at all.
+pub fn parse_size_bytes(size: &str) -> Result<u64> {
     let digits = size.bytes().take_while(u8::is_ascii_digit).count();
-    let suffix = size.get(digits..).unwrap_or_default().to_ascii_uppercase();
-    let valid = digits > 0
-        && matches!(
-            suffix.as_str(),
-            "" | "B"
-                | "K"
-                | "KB"
-                | "KIB"
-                | "M"
-                | "MB"
-                | "MIB"
-                | "G"
-                | "GB"
-                | "GIB"
-                | "T"
-                | "TB"
-                | "TIB"
-                | "P"
-                | "PB"
-                | "PIB"
-                | "E"
-                | "EB"
-                | "EIB"
+    let amount = size[..digits].parse::<u64>().ok();
+    let suffix = size[digits..].to_ascii_uppercase();
+    let unit = suffix
+        .strip_suffix("IB")
+        .or_else(|| suffix.strip_suffix('B'))
+        .unwrap_or(&suffix);
+    let scale = match (unit, suffix.as_str()) {
+        (_, "" | "B") => Some(0),
+        ("K", _) => Some(10),
+        ("M", _) => Some(20),
+        ("G", _) => Some(30),
+        ("T", _) => Some(40),
+        ("P", _) => Some(50),
+        ("E", _) => Some(60),
+        _ => None,
+    };
+    let (Some(amount), Some(scale)) = (amount, scale) else {
+        bail!(
+            "size {size:?} must be a number with an optional K, M, G or T, for example 64M or 1G"
         );
-    if !valid {
-        bail!("size {size:?} must use systemd size syntax, for example 64M or 1G");
+    };
+    if amount == 0 {
+        bail!("size {size:?} is zero; a tmpfs of size 0 has no limit, so give a size such as 64M");
     }
-    Ok(())
+    amount
+        .checked_mul(1 << scale)
+        .filter(|bytes| bytes >> scale == amount)
+        .with_context(|| format!("size {size:?} is too large"))
 }
 
 impl Serialize for Spec {
@@ -1139,6 +1141,32 @@ mod tests {
         .unwrap();
         let service = spec.select_service(None).unwrap().1;
         assert_eq!(service.dirs.state.len(), 2);
+    }
+
+    #[test]
+    fn sizes_are_binary_in_bytes_and_zero_is_refused() {
+        for (size, bytes) in [
+            ("64M", 64 << 20),
+            ("64m", 64 << 20),
+            ("64MiB", 64 << 20),
+            ("64MB", 64 << 20),
+            ("1G", 1 << 30),
+            ("4096", 4096),
+            ("4096B", 4096),
+        ] {
+            assert_eq!(parse_size_bytes(size).unwrap(), bytes, "{size}");
+        }
+        for (size, teaching) in [
+            ("0", "is zero"),
+            ("0M", "is zero"),
+            ("64X", "optional K, M, G or T"),
+            ("M", "optional K, M, G or T"),
+            ("64MIBB", "optional K, M, G or T"),
+            ("20000000E", "too large"),
+        ] {
+            let error = parse_size_bytes(size).unwrap_err().to_string();
+            assert!(error.contains(teaching), "{size}: {error}");
+        }
     }
 
     #[test]

@@ -128,10 +128,17 @@ pub(crate) fn render_shm_holder_unit(
         .expect("namespace has a parent")
         .display();
     let (directory, namespace) = (directory.display(), namespace.display());
-    let size = size.map(|size| format!(",size={size}")).unwrap_or_default();
+    let size = size
+        .map(|size| {
+            let bytes = cix_manifest::parse_size_bytes(size).expect("validated shm size");
+            format!(",size={bytes}")
+        })
+        .unwrap_or_default();
     let unix_group = shm_group_name(composite, group);
+    // 2770, not sticky: with fs.protected_regular=2 the kernel refuses O_CREAT on another
+    // member's segment in a sticky group-writable directory.
     format!(
-        "[Unit]\nDescription=cix compose shared memory: {group}\nPartOf={target}\nBefore={}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nSlice={}.slice\nExecStart=/bin/sh -ec '{BIN}/mkdir -p {directory} {parent}; {BIN}/mountpoint -q {directory} || {BIN}/mount -t tmpfs -o mode=3770,nosuid,nodev{size} cix-shm {directory}; {BIN}/chgrp {unix_group} {directory}; {BIN}/chmod 3770 {directory}; {BIN}/touch {namespace}; {BIN}/mountpoint -q {namespace} || {BIN}/unshare --ipc={namespace} {BIN}/true'\nExecStop=/bin/sh -c '{BIN}/umount {namespace}; {BIN}/rm -f {namespace}; {BIN}/umount {directory}; {BIN}/rmdir {directory}; true'\n",
+        "[Unit]\nDescription=cix compose shared memory: {group}\nPartOf={target}\nBefore={}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nSlice={}.slice\nExecStart=/bin/sh -ec '{BIN}/mkdir -p {directory} {parent}; {BIN}/mountpoint -q {directory} || {BIN}/mount -t tmpfs -o mode=2770,nosuid,nodev{size} cix-shm {directory}; {BIN}/chgrp {unix_group} {directory}; {BIN}/chmod 2770 {directory}; {BIN}/touch {namespace}; {BIN}/mountpoint -q {namespace} || {BIN}/unshare --ipc={namespace} {BIN}/true'\nExecStop=/bin/sh -c '{BIN}/umount {namespace}; {BIN}/rm -f {namespace}; {BIN}/umount {directory}; {BIN}/rmdir {directory}; true'\n",
         members.join(" "),
         target.trim_end_matches(".target")
     )

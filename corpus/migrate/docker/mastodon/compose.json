@@ -10,6 +10,7 @@
     },
     "web": {
       "item": "corpus-mastodon-web:checked",
+      "loopback": true,
       "dirs": {
         "/mastodon/public/system": {
           "shared": "public-system"
@@ -18,6 +19,7 @@
     },
     "sidekiq": {
       "item": "corpus-mastodon-sidekiq:checked",
+      "loopback": true,
       "dirs": {
         "/mastodon/public/system": {
           "shared": "public-system"

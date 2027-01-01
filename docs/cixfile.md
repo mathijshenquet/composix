@@ -549,11 +549,17 @@ host loopback (`127.0.0.0/8` and `::1`) and the address range of cix's pods (`10
 are closed. DNS goes to the uplink resolver, as in a pod: cix mounts systemd-resolved's
 `/run/systemd/resolve/resolv.conf`, or the host's `/etc/resolv.conf` when resolved does not run.
 When that file names only resolvers on loopback, cix refuses the service and asks for
-`CLAIM loopback` in the item or `"loopback": true` on the service in compose: systemd filters addresses, not ports, so an exception for the resolver would
-open every service on its address. Two things stay open, because systemd has no setting for
+`CLAIM loopback` in the item or `"loopback": true` on the service in compose: systemd filters
+addresses, not ports, so an exception for the resolver would open every service on its
+address. A probe runs in the service's own cgroup, so a `READINESS` or `LIVENESS` target on
+loopback could never reach such a service; `cix compose check` and `cix run` refuse it and name
+the same two ways to open loopback. Two things stay open, because systemd has no setting for
 them: the host's other addresses, and abstract unix sockets. A service that must be kept from
-them belongs in a pod. Every service with a network binds only its declared ports, with or
-without `egress`.
+them belongs in a pod without `egress`: a pod member with `egress` reaches the host and the
+other pods with `egress` through cix's bridge. Every service with a network binds only its
+declared ports, with or without `egress`. A service with ports and no claim is not filtered by
+address beyond the pods' range: it reaches all of host loopback and can dial out, because
+systemd cannot deny outbound traffic without also dropping the replies to its own clients.
 An explicit UDP `bind` to port 0, which some QUIC libraries do, is refused too: declare a UDP
 `PORT` for such a service. `CLAIM loopback` opens host loopback, all of it; with `egress` it
 lifts the loopback rule, and without `egress` it gives a service that needs a local database or
@@ -634,7 +640,8 @@ user manager or kernel cannot realize mount namespaces.
 ### Restart after a crash
 
 Every `SERVICE` gets `Restart=on-failure`: after a crash, a kill or a watchdog timeout systemd
-starts it again after 1s, at most 5 starts in 5min, after which the unit stays failed. An exit
+starts it again. It never gives up: the first wait is 1s, and it grows to 1min while the
+service keeps failing, so an outage at boot does not leave a service down for good. An exit
 with status 0 stays down. An `APP` runs to completion and is never restarted. Compose tunes or
 disables it per member, and has no Cixfile syntax for it:
 
@@ -642,7 +649,10 @@ disables it per member, and has no Cixfile syntax for it:
 "restart": { "delay": "1s", "burst": 4, "window": "2min" }
 ```
 
-`"restart": false` leaves a crashed service down; fields left out keep their defaults.
+`delay` is the first wait. `burst` is the opt-in to giving up: after `burst` starts within
+`window` (5min when left out) the unit stays failed, and the wait stays `delay` instead of
+growing. `cix compose check` refuses a burst that could never fit its window, such as 10 starts
+1min apart in 5min. `"restart": false` leaves a crashed service down.
 
 <a id="limits"></a>
 
@@ -665,7 +675,10 @@ and no manifest field. Each maps one to one onto systemd:
 | `nice` | `Nice=` | -20 to 19 |
 | `files` | `LimitNOFILE=` | open files, soft and hard |
 
-Memory accepts a size, a percentage of RAM or `infinity`. `memory` limits RAM only; swap stays
+Memory accepts a size in binary units (`512M`, `512m`, `512MiB` and `512MB` are all 512 MiB),
+a percentage of RAM or `infinity`; cix writes a size to the unit in bytes, because systemd
+ignores some of those spellings and would then apply no limit. `cpu` runs from `1%` to
+`819200%`, and `cpus` names CPUs 0 to 8191, the range systemd accepts. `memory` limits RAM only; swap stays
 as the host sets it. `cix compose check` refuses a bad value and names the field.
 
 <a id="health"></a>

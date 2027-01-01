@@ -209,11 +209,20 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The systemd unit properties, in a fixed order.
+    /// The systemd unit properties of validated limits, in a fixed order. Sizes are written in
+    /// bytes, because systemd ignores spellings such as `512m` and then applies no limit.
     pub fn properties(&self) -> Vec<(String, String)> {
+        let memory = |value: &Option<String>| {
+            value.as_deref().map(|value| {
+                match parse_memory("limits", value).expect("validated memory limit") {
+                    Some(bytes) => bytes.to_string(),
+                    None => value.to_owned(),
+                }
+            })
+        };
         [
-            ("MemoryMax", self.memory.clone()),
-            ("MemoryHigh", self.memory_high.clone()),
+            ("MemoryMax", memory(&self.memory)),
+            ("MemoryHigh", memory(&self.memory_high)),
             ("CPUQuota", self.cpu.clone()),
             ("AllowedCPUs", self.cpus.clone()),
             ("Nice", self.nice.map(|nice| nice.to_string())),
@@ -703,7 +712,7 @@ fn validate_shm(service_path: &str, shm: &Shm) -> Result<()> {
         } else {
             format!("{service_path}.shm")
         };
-        cix_manifest::validate_systemd_size(size).with_context(|| field)?;
+        cix_manifest::parse_size_bytes(size).with_context(|| field)?;
     }
     match &shm.group {
         Some(group) => validate_name(&format!("{service_path}.shm.group"), group),
@@ -713,6 +722,9 @@ fn validate_shm(service_path: &str, shm: &Shm) -> Result<()> {
         None => Ok(()),
     }
 }
+
+/// The window `burst` counts starts in when the operator gives none.
+pub const DEFAULT_RESTART_WINDOW: &str = "5min";
 
 fn validate_restart(service_path: &str, tuning: &RestartTuning) -> Result<()> {
     if let Some(delay) = &tuning.delay {
@@ -734,6 +746,18 @@ fn validate_restart(service_path: &str, tuning: &RestartTuning) -> Result<()> {
         bail!(
             "{service_path}.restart.burst: 0 would refuse even the first start; use at least 1, or \"restart\": false to never restart"
         );
+    }
+    if let Some(burst) = tuning.burst {
+        let default = cix_run::unit::RestartPolicy::default();
+        let delay = tuning.delay.as_deref().unwrap_or(&default.delay);
+        let window = tuning.window.as_deref().unwrap_or(DEFAULT_RESTART_WINDOW);
+        let span = cix_manifest::parse_duration(delay)?.saturating_mul(burst);
+        if span >= cix_manifest::parse_duration(window)? {
+            bail!(
+                "{service_path}.restart.burst: {burst} starts {delay} apart take at least {}, which does not fit in the window {window}, so a crashing service would never reach the limit and never give up; give a longer window, or a smaller burst or delay",
+                cix_manifest::format_duration(span)
+            );
+        }
     }
     Ok(())
 }
@@ -762,11 +786,13 @@ fn validate_limits(path: &str, limits: &Limits) -> Result<()> {
         let valid = cpu.strip_suffix('%').is_some_and(|percent| {
             !percent.is_empty()
                 && percent.bytes().all(|byte| byte.is_ascii_digit())
-                && percent.parse::<u32>().is_ok_and(|percent| percent > 0)
+                && percent
+                    .parse::<u32>()
+                    .is_ok_and(|percent| (1..=MAX_CPU_PERCENT).contains(&percent))
         });
         if !valid {
             bail!(
-                r#"{path}.cpu: {cpu:?} must be a percentage of one CPU, for example "50%", or "150%" for one and a half CPUs"#
+                r#"{path}.cpu: {cpu:?} must be a percentage of one CPU from 1% to {MAX_CPU_PERCENT}%, for example "50%", or "150%" for one and a half CPUs"#
             );
         }
     }
@@ -796,30 +822,22 @@ fn parse_memory(path: &str, value: &str) -> Result<Option<u64>> {
             _ => bail!("{path}: {value:?} is not a percentage from 1% to 100%; {TEACH}"),
         };
     }
-    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
-    let amount = value[..digits].parse::<u64>().ok();
-    let scale = match value[digits..].to_ascii_uppercase().as_str() {
-        "" | "B" => Some(1u64),
-        "K" | "KB" | "KIB" => Some(1 << 10),
-        "M" | "MB" | "MIB" => Some(1 << 20),
-        "G" | "GB" | "GIB" => Some(1 << 30),
-        "T" | "TB" | "TIB" => Some(1 << 40),
-        _ => None,
-    };
-    match (amount, scale) {
-        (Some(amount), Some(scale)) if amount > 0 => amount
-            .checked_mul(scale)
-            .map(Some)
-            .with_context(|| format!("{path}: {value:?} is too large; {TEACH}")),
-        _ => bail!("{path}: {value:?} is not a memory size; {TEACH}"),
-    }
+    cix_manifest::parse_size_bytes(value)
+        .map(Some)
+        .with_context(|| format!("{path}: {value:?} is not a memory size; {TEACH}"))
 }
+
+/// systemd ignores `AllowedCPUs=` with a CPU above 8191, and then applies no CPU set.
+const MAX_CPU: u32 = 8191;
+/// 100% for each of the CPUs `AllowedCPUs=` can name; systemd itself stops at 21474836%.
+const MAX_CPU_PERCENT: u32 = (MAX_CPU + 1) * 100;
 
 fn validate_cpu_list(path: &str, list: &str) -> Result<()> {
     let number = |part: &str| {
         (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| part.parse::<u32>().ok())
             .flatten()
+            .filter(|cpu| *cpu <= MAX_CPU)
     };
     let valid = list.split(',').all(|range| match range.split_once('-') {
         Some((first, last)) => {
@@ -829,7 +847,7 @@ fn validate_cpu_list(path: &str, list: &str) -> Result<()> {
     });
     if !valid {
         bail!(
-            r#"{path}: {list:?} is not a CPU list; name CPUs and ranges by number, for example "0-3" or "0,2-3""#
+            r#"{path}: {list:?} is not a CPU list; name CPUs from 0 to {MAX_CPU} and ranges by number, for example "0-3" or "0,2-3""#
         );
     }
     Ok(())
@@ -1223,6 +1241,14 @@ mod tests {
                 "\"restart\": false to never restart",
             ),
             (r#""restart":{"tries":3}"#, "unknown field `tries`"),
+            (
+                r#""restart":{"burst":10,"delay":"1min"}"#,
+                "restart.burst: 10 starts 1min apart take at least 600s, which does not fit in the window 5min",
+            ),
+            (
+                r#""restart":{"burst":3,"delay":"2min","window":"6min"}"#,
+                "does not fit in the window 6min",
+            ),
         ] {
             let error = format!("{:#}", load_item(fields).unwrap_err());
             assert!(error.contains(teaching), "{fields}: {error}");
@@ -1232,14 +1258,14 @@ mod tests {
     #[test]
     fn limits_map_one_to_one_and_bad_values_teach() {
         let compose = load_item(
-            r#""limits":{"memory":"512M","memoryHigh":"400M","cpu":"50%","cpus":"0,2-3","nice":5,"files":2048}"#,
+            r#""limits":{"memory":"512m","memoryHigh":"400MiB","cpu":"50%","cpus":"0,2-3","nice":5,"files":2048}"#,
         )
         .unwrap();
         assert_eq!(
             item(&compose, "api").limits.as_ref().unwrap().properties(),
             [
-                ("MemoryMax", "512M"),
-                ("MemoryHigh", "400M"),
+                ("MemoryMax", "536870912"),
+                ("MemoryHigh", "419430400"),
                 ("CPUQuota", "50%"),
                 ("AllowedCPUs", "0,2-3"),
                 ("Nice", "5"),
@@ -1247,7 +1273,17 @@ mod tests {
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
         );
-        load_item(r#""limits":{"memory":"50%","memoryHigh":"infinity"}"#).unwrap();
+        let compose = load_item(
+            r#""limits":{"memory":"50%","memoryHigh":"infinity","cpu":"819200%","cpus":"8191"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            item(&compose, "api").limits.as_ref().unwrap().properties()[..2],
+            [
+                ("MemoryMax".to_owned(), "50%".to_owned()),
+                ("MemoryHigh".to_owned(), "infinity".to_owned())
+            ]
+        );
         for (fields, teaching) in [
             (
                 r#""limits":{"memory":"lots"}"#,
@@ -1259,6 +1295,9 @@ mod tests {
             ),
             (r#""limits":{"cpu":"0.5"}"#, "percentage of one CPU"),
             (r#""limits":{"cpus":"3-1"}"#, "is not a CPU list"),
+            (r#""limits":{"cpus":"0-9000"}"#, "name CPUs from 0 to 8191"),
+            (r#""limits":{"cpu":"819201%"}"#, "from 1% to 819200%"),
+            (r#""limits":{"memory":"0"}"#, "is zero"),
             (r#""limits":{"nice":25}"#, "outside -20"),
             (r#""limits":{"files":0}"#, "no open files"),
             (
@@ -1289,6 +1328,7 @@ mod tests {
             (r#""shm":{}"#, "name a group, a size, or both"),
             (r#""shm":{"group":"Bus"}"#, "shm.group"),
             (r#""shm":{"group":"bus","size":"big"}"#, "shm.size"),
+            (r#""shm":"0""#, "a tmpfs of size 0 has no limit"),
             (r#""shm":64"#, "shm is a size"),
         ] {
             let error = format!("{:#}", load_item(fields).unwrap_err());

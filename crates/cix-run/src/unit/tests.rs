@@ -361,7 +361,13 @@ fn every_service_restarts_after_a_crash_and_liveness_only_detects_a_hang() {
         assert!(tuned
             .text
             .contains("StartLimitIntervalSec=2min\nStartLimitBurst=2\n"));
+        assert!(
+            !tuned.text.contains("RestartSteps"),
+            "a burst keeps the delay fixed: {}",
+            tuned.text
+        );
 
+        options.restart = Some(RestartPolicy::default());
         let old = compile(&options, &HostCapabilities::for_systemd_version(253));
         assert!(!old.text.contains("RestartSteps"), "{}", old.text);
         assert!(!old.text.contains("RestartMaxDelaySec"), "{}", old.text);
@@ -732,7 +738,7 @@ fn device_claims_replace_private_devices_with_a_closed_allow_list() {
         "DeviceAllow=/dev/dri rwm",
         "DeviceAllow=/dev/null rwm",
         "SupplementaryGroups=render root video",
-        "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=128M",
+        "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=134217728",
     ] {
         assert!(actual.contains(expected), "missing {expected} in {actual}");
     }
@@ -1304,4 +1310,126 @@ fn shared_memory_is_private_by_default_and_a_group_joins_both_kinds() {
     ));
     assert!(!grouped.text.contains("PrivateIPC"));
     assert!(!grouped.text.contains("TemporaryFileSystem=/dev/shm"));
+}
+
+fn host_unit(
+    manifest: &str,
+    options: &UnitCompileOptions,
+    capabilities: &HostCapabilities,
+) -> Result<CompiledUnit> {
+    let spec = Spec::from_slice(manifest.as_bytes()).unwrap();
+    let service = service(&spec);
+    let config = ResolvedConfig::resolve(service, &[], &[]).unwrap();
+    compile_unit_for_host(
+        Path::new("/nix/store/00000000000000000000000000000000-app"),
+        "app",
+        service,
+        &config,
+        UnitMode::System,
+        options,
+        capabilities,
+    )
+}
+
+#[test]
+fn isolation_a_host_cannot_apply_is_a_visible_degradation() {
+    let manifest = r#"{"cixManifest":0,"start":["bin/app"],"claims":["egress"],"ports":{"http":{"value":8080,"protocol":"tcp"}}}"#;
+    let options = UnitCompileOptions::cix_run("app");
+    let dropped = |capabilities: &HostCapabilities| {
+        let unit = host_unit(manifest, &options, capabilities).unwrap();
+        for degradation in &unit.degradations {
+            let name = degradation.property.split('=').next().unwrap();
+            assert!(
+                !unit.text.contains(&format!("\n{name}=")),
+                "{name} still in {}",
+                unit.text
+            );
+        }
+        unit.degradations
+            .iter()
+            .map(|degradation| degradation.property.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        dropped(&HostCapabilities::for_systemd_version(247)),
+        [
+            "PrivateIPC=yes",
+            "SocketBindAllow=tcp:8080",
+            "SocketBindDeny=any",
+            "RestartSteps=6",
+            "RestartMaxDelaySec=1min",
+        ]
+    );
+    let without_bpf = HostCapabilities {
+        bpf_framework: false,
+        ..HostCapabilities::all_supported()
+    };
+    assert_eq!(
+        dropped(&without_bpf),
+        ["SocketBindAllow=tcp:8080", "SocketBindDeny=any"]
+    );
+    let unit = host_unit(manifest, &options, &without_bpf).unwrap();
+    assert!(unit.degradations[0]
+        .reason
+        .contains("without BPF_FRAMEWORK"));
+    assert!(unit.degradations[0].reason.contains("can bind any port"));
+
+    let mut grouped = options.clone();
+    grouped.shm_group = Some(ShmGroup {
+        directory: "/run/cix-compose/stack/shm/bus".into(),
+        ipc_namespace: "/run/cix-compose/stack/ipc/bus".into(),
+    });
+    let error = host_unit(
+        manifest,
+        &grouped,
+        &HostCapabilities::for_systemd_version(247),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("shm.group needs IPCNamespacePath= (systemd 248)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_probe_on_closed_host_loopback_is_refused_and_names_both_ways_to_open_it() {
+    let manifest = |claims: &str| {
+        format!(
+            r#"{{"cixManifest":0,"start":["bin/app"],"claims":[{claims}],"ports":{{"http":{{"value":8080,"protocol":"tcp"}}}},"readiness":{{"type":"http","target":"http://127.0.0.1:8080/healthz","timeout":"10s"}}}}"#
+        )
+    };
+    let mut options = UnitCompileOptions::cix_run("app");
+    options.probe_binary = Some("/nix/store/11111111111111111111111111111111-cix/bin/cix".into());
+    let error = host_unit(
+        &manifest(r#""egress""#),
+        &options,
+        &HostCapabilities::all_supported(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("READINESS probes http://127.0.0.1:8080/healthz on host loopback"),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            r#"declare CLAIM loopback in the item or give the service "loopback": true in compose"#
+        ),
+        "{error}"
+    );
+    host_unit(
+        &manifest(r#""egress","loopback""#),
+        &options,
+        &HostCapabilities::all_supported(),
+    )
+    .unwrap();
+    host_unit(&manifest(""), &options, &HostCapabilities::all_supported()).unwrap();
+    options.network_namespace = Some("/run/netns/pod".into());
+    host_unit(
+        &manifest(r#""egress""#),
+        &options,
+        &HostCapabilities::all_supported(),
+    )
+    .unwrap();
 }

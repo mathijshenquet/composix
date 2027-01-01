@@ -13,7 +13,7 @@ pub(crate) fn add_properties(
     service: &Service,
     mode: UnitMode,
     options: &UnitCompileOptions,
-) {
+) -> anyhow::Result<()> {
     if let Some(group) = &options.shm_group {
         properties.push((
             "BindPaths".into(),
@@ -23,10 +23,11 @@ pub(crate) fn add_properties(
             "IPCNamespacePath".into(),
             group.ipc_namespace.display().to_string(),
         ));
-        return;
+        return Ok(());
     }
-    let shm = match &service.shm {
-        Some(size) => format!("/dev/shm:mode=1777,nosuid,nodev,size={size}"),
+    // Bytes, because tmpfs and systemd read size suffixes differently.
+    let shm = match service.shm.as_deref().map(cix_manifest::parse_size_bytes) {
+        Some(size) => format!("/dev/shm:mode=1777,nosuid,nodev,size={}", size?),
         None => "/dev/shm:mode=1777,nosuid,nodev".into(),
     };
     if mode == UnitMode::UserDegraded {
@@ -37,8 +38,9 @@ pub(crate) fn add_properties(
                 reason: "the degraded user mode has no namespaces; this service shares the host's shared memory".into(),
             });
         }
-        return;
+        return Ok(());
     }
     properties.push(("TemporaryFileSystem".into(), shm));
     properties.push(("PrivateIPC".into(), "yes".into()));
+    Ok(())
 }
