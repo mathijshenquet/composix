@@ -307,7 +307,8 @@ scenario.nodeWith {
       # Its hooks run the launcher and the cix that its generation keeps.
       hook = machine.succeed(f"grep -oP '^ExecCondition=\\+\\K/nix/store/[^/]+' {old}/units/{unit('solo', 'lease', 'blue')}").strip()
       assert "clean-exec" in machine.succeed(f"grep '^ExecCondition=' {old}/units/{unit('solo', 'lease', 'blue')}"), hook
-      machine.succeed(f"for root in /var/lib/cix-compose/gcroots/solo/$(basename {old})/*.root; do readlink -f $root; done | grep -qx {hook}")
+      roots = machine.succeed(f"readlink -f /var/lib/cix-compose/gcroots/solo/$(basename {old})/*.root").split()
+      assert hook in roots, (hook, roots)
       machine.succeed(f"test \"$(readlink -f /run/systemd/system/{unit('solo', 'lease', 'blue')})\" = {old}/units/{unit('solo', 'lease', 'blue')}")
       machine.succeed("systemctl is-active " + unit("solo", "lease", "blue") + " && systemctl is-active " + unit("solo", "lease", "green"))
       assert log_count("solo", "lease", "blue v3 starts") == 1 and log_count("solo", "lease", "green v4 starts") == 1
