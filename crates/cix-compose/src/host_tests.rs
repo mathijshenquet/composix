@@ -210,6 +210,29 @@ fn say_ready(instance: &str) {
     say_ready_of(SERVICE, instance);
 }
 
+/// Waits until a request for the flock on `path` waits in the kernel: the thread that
+/// made it has done all it does before that lock. A fixed sleep is too short on a slow
+/// machine, and the race the test is about then does not happen.
+fn until_blocked_on(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let inode = format!(":{}", fs::metadata(path).unwrap().ino());
+    let started = std::time::Instant::now();
+    while !fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            line.contains("->") && line.split_whitespace().any(|word| word.ends_with(&inode))
+        })
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "nothing waits for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 #[ignore = "a host test: scripts/host-tests.sh"]
 fn ready_completes_the_pending_change() {
@@ -227,7 +250,7 @@ fn ready_completes_the_pending_change() {
         say_ready("green");
         done.send(()).unwrap();
     });
-    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    finished.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(record().target, "green");
     assert_eq!(active_state(GREEN), "active");
     assert!(calls("sync") >= 1);
@@ -286,7 +309,7 @@ fn a_commit_that_fails_at_ready_is_tried_once_by_the_hook() {
         done.send(()).unwrap();
     });
     finished
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(60))
         .expect("the READY hook returns while the commit fails");
     assert!(calls("sync") <= 2, "{} commits", calls("sync"));
     assert_eq!(record().target, "green");
@@ -362,24 +385,22 @@ fn a_rollback_that_meets_ready_goes_back_one_version() {
     // The rollback finds the record under this lock, and READY comes meanwhile.
     let service = instances::lock(COMPOSITE, SERVICE).unwrap();
     let rollback = std::thread::spawn(|| crate::runtime::rollback(COMPOSITE, false));
-    std::thread::sleep(Duration::from_secs(1));
+    until_blocked_on(&instances::directory(COMPOSITE).join(format!("{SERVICE}.lock")));
     let mut flipped = record();
     flipped.target = "green".into();
     flipped.candidate = None;
     instances::write_record(COMPOSITE, SERVICE, &flipped).unwrap();
     running(&[("blue", true), ("green", true)]);
     drop(service);
-    let responder = std::thread::spawn(|| {
-        for _ in 0..50 {
-            if record().candidate.as_deref() == Some("blue") {
-                say_ready("blue");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    // READY of blue as soon as the rollback made it the candidate, however long that takes.
+    while !rollback.is_finished() {
+        if record().candidate.as_deref() == Some("blue") {
+            say_ready("blue");
+            break;
         }
-    });
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let result = rollback.join().unwrap();
-    responder.join().unwrap();
     assert_eq!(record().generation["blue"], two, "{result:?}");
     result.unwrap();
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
@@ -411,7 +432,7 @@ fn an_older_up_does_not_stop_the_candidate_of_a_newer_one() {
             &BTreeSet::from([SERVICE.to_owned()]),
         )
     });
-    std::thread::sleep(Duration::from_millis(600));
+    until_blocked_on(&Path::new("/run/cix-compose").join(format!("{COMPOSITE}.lock")));
     // The up to three took the lock first, and its candidate runs.
     journal(&[&one, &three], Some((&three, &[&one, &three])));
     instances::begin(COMPOSITE, &three, &BTreeSet::from([SERVICE.to_owned()])).unwrap();
@@ -499,7 +520,7 @@ fn a_first_up_that_never_says_ready_ends_after_within() {
         done.send(result.map(|_| ())).unwrap();
     });
     let error = finished
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(Duration::from_secs(60))
         .expect("the up returns after within")
         .unwrap_err();
     assert!(
