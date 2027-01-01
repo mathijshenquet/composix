@@ -203,7 +203,7 @@ RUN chmod +x start
 APP faithful
 IMPORT ${pkgs.bash} ${pkgs.hello}
 COPY ${faithful-build}/start /bin/start
-START start
+START sh /bin/start
 "#,
     )
     .expect("writing faithful Cixfile");

@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -86,6 +87,9 @@ pub fn prepare(options: &ClosedRootOptions) -> Result<()> {
     })?;
     fs::create_dir_all(&etc)
         .with_context(|| format!("creating closed-root directory {}", etc.display()))?;
+    // Where /bin is missing systemd links it to usr/bin, and then the alias of env is a loop.
+    fs::create_dir_all(root.join("bin"))
+        .with_context(|| format!("creating /bin in closed root {}", root.display()))?;
     fs::create_dir_all(&usr_bin)
         .with_context(|| format!("creating closed-root directory {}", usr_bin.display()))?;
     fs::create_dir_all(&nss)
@@ -153,8 +157,36 @@ pub fn remove(options: &ClosedRootOptions) -> Result<()> {
     }
 }
 
+/// Writes the user files before the start: under a user manager the user is known, and a `+`
+/// command next to a mount namespace fails.
+pub(crate) fn prepare_for_user(options: &ClosedRootOptions) -> Result<()> {
+    prepare(options)?;
+    let identity = match options.identity_override() {
+        Some(identity) => identity.to_owned(),
+        None => current_user()?,
+    };
+    validate_identity(&identity)?;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (passwd, group) = synthetic_nss(&identity, uid, gid);
+    let nss = options.root_directory.join("nss");
+    write_nss_file(&nss.join("passwd"), &passwd)?;
+    write_nss_file(&nss.join("group"), &group)
+}
+
+pub(crate) fn current_user() -> Result<String> {
+    let uid = unsafe { libc::geteuid() };
+    let passwd = unsafe { libc::getpwuid(uid) };
+    if passwd.is_null() {
+        bail!("current uid {uid} has no passwd identity for closed-root --user mode");
+    }
+    unsafe { CStr::from_ptr((*passwd).pw_name) }
+        .to_str()
+        .context("current passwd identity is not valid UTF-8")
+        .map(str::to_owned)
+}
+
 /// `nss` holds the two files that the unit mounts at `/etc`, or is `/etc` itself where this
-/// runs on the mounts of the unit: under a user manager, and in a debug build.
+/// runs on the mounts of the unit, in a debug build.
 pub fn write_nss_for_directory(identity: &str, directory: &Path, nss: &Path) -> Result<()> {
     validate_identity(identity)?;
     let metadata = fs::metadata(directory).with_context(|| {

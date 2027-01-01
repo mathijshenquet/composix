@@ -46,7 +46,7 @@ pub enum Command {
         #[arg(long = "update-lock", alias = "update", num_args = 0..=1, default_missing_value = "*", value_name = "PATH")]
         update_lock: Option<String>,
         /// Audit generated services in sealed filesystem roots (CIP-84 phase 1).
-        #[arg(long)]
+        #[arg(long, default_value_t = true)]
         closed_root: bool,
     },
     /// Stop and unlink a composite while retaining its profile.
@@ -155,7 +155,7 @@ pub enum ComposeCommand {
         #[arg(default_value = "compose.json")]
         file: PathBuf,
         /// Compare a sealed-root generation (CIP-84 phase 1).
-        #[arg(long)]
+        #[arg(long, default_value_t = true)]
         closed_root: bool,
     },
 }

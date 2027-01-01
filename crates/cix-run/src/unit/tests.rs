@@ -159,7 +159,7 @@ fn closed_root_teaches_explicit_shell_and_env_dependencies() {
 }
 
 #[test]
-fn closed_root_refuses_host_dependent_low_port_capabilities() {
+fn a_low_port_in_a_closed_root_keeps_the_user_namespace_of_the_host() {
     let spec = Spec::from_slice(
         br#"{"cixManifest":0,"start":["bin/app"],"ports":{"http":{"value":80,"protocol":"tcp"}}}"#,
     )
@@ -169,7 +169,7 @@ fn closed_root_refuses_host_dependent_low_port_capabilities() {
     let mut options = UnitCompileOptions::cix_run("low-port");
     options.closed_root =
         Some(crate::closed_root::options_for_unit("cix-low-port.service", false).unwrap());
-    let error = build_unit_with_options(
+    let unit = build_unit_with_options(
         Path::new("/nix/store/00000000000000000000000000000000-app"),
         "app",
         service,
@@ -178,12 +178,9 @@ fn closed_root_refuses_host_dependent_low_port_capabilities() {
         &options,
         &HostCapabilities::all_supported(),
     )
-    .unwrap_err();
-
-    assert_eq!(
-            error.to_string(),
-            "closed root cannot grant http port 80: PrivateUsers isolates capabilities from the host network namespace; use a port >= 1024 or a named LISTENER for systemd socket activation"
-        );
+    .unwrap();
+    let has = |name: &str| unit.properties.iter().any(|(property, _)| property == name);
+    assert!(has("RootDirectory") && has("AmbientCapabilities") && !has("PrivateUsers"));
 }
 
 #[test]

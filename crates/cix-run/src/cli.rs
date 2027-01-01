@@ -34,7 +34,7 @@ pub enum Command {
         #[arg(long, value_name = "ON_CALENDAR")]
         schedule: Option<String>,
         /// Audit the service in a sealed filesystem root (CIP-84 phase 1).
-        #[arg(long)]
+        #[arg(long, default_value_t = true)]
         closed_root: bool,
         /// Degraded dev mode against the user manager (no DynamicUser).
         #[arg(long)]

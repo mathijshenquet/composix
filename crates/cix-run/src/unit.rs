@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::CStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -299,13 +298,13 @@ pub(crate) fn build_unit_with_options(
 
     let item_env = config.item_environment(output)?;
     let argv = resolved_argv(output, "start", &service.start, &item_env)?;
-    if options.closed_root.is_some() {
+    // The degraded unit of a user manager has no mount namespace, and so no root of its own.
+    let closed_root = options
+        .closed_root
+        .as_ref()
+        .filter(|_| mode != UnitMode::UserDegraded);
+    if closed_root.is_some() {
         validate_closed_root_executable(output, &argv[0])?;
-        if let Some((name, port)) = config.ports.iter().find(|(_, port)| **port < 1024) {
-            bail!(
-                "closed root cannot grant {name} port {port}: PrivateUsers isolates capabilities from the host network namespace; use a port >= 1024 or a named LISTENER for systemd socket activation"
-            );
-        }
     }
     let mut properties = Vec::new();
     properties.push(("Type".into(), "exec".into()));
@@ -323,7 +322,7 @@ pub(crate) fn build_unit_with_options(
         .join(" ");
     properties.push(("LogExtraFields".into(), log_fields));
 
-    if mode == UnitMode::System || options.closed_root.is_some() {
+    if mode == UnitMode::System || closed_root.is_some() {
         add_mounts(&mut properties, output, service)?;
     }
 
@@ -341,13 +340,11 @@ pub(crate) fn build_unit_with_options(
         properties.push(("PrivateUsers".into(), "yes".into()));
     }
 
-    if let Some(closed_root) = &options.closed_root {
-        if mode == UnitMode::UserDegraded {
-            bail!("closed root requires mount-namespace support");
-        }
+    if let Some(closed_root) = closed_root {
         add_closed_root(
             &mut properties,
             service,
+            config,
             mode,
             options,
             closed_root,
@@ -401,7 +398,7 @@ pub(crate) fn build_unit_with_options(
     crate::ipc::add_properties(&mut properties, &mut degradations, service, mode, options)?;
     if let Some(start_pre) = &service.start_pre {
         let start_pre = resolved_argv(output, "start_pre", start_pre, &item_env)?;
-        if options.closed_root.is_some() {
+        if closed_root.is_some() {
             validate_closed_root_executable(output, &start_pre[0])?;
         }
         properties.push(("ExecStartPre".into(), exec_command(&start_pre)));
@@ -520,6 +517,7 @@ fn validate_stop_signal(signal: &str) -> Result<()> {
 fn add_closed_root(
     properties: &mut Vec<(String, String)>,
     service: &Service,
+    config: &ResolvedConfig,
     mode: UnitMode,
     options: &UnitCompileOptions,
     closed_root: &ClosedRootOptions,
@@ -544,9 +542,6 @@ fn add_closed_root(
         ("BindPaths".into(), format!("{gc_roots}:{gc_roots}")),
     ]);
     let identity = closed_root_identity(mode, options, closed_root)?;
-    let identity_directory = format!("cix-nss-{:016x}", identity_hash(&options.naming.unit));
-    properties.push(("RuntimeDirectory".into(), identity_directory.clone()));
-    properties.push(("RuntimeDirectoryMode".into(), "0700".into()));
     if mode == UnitMode::System
         && !options
             .extra_properties
@@ -555,7 +550,9 @@ fn add_closed_root(
     {
         properties.push(("User".into(), identity.clone()));
     }
-    if !properties.iter().any(|(name, _)| name == "PrivateUsers") {
+    // In a user namespace CAP_NET_BIND_SERVICE does not count for the network of the host.
+    let low_port = config.ports.values().any(|port| *port < 1024);
+    if !low_port && !properties.iter().any(|(name, _)| name == "PrivateUsers") {
         properties.push(("PrivateUsers".into(), "yes".into()));
     }
     if service.has_claim("egress") {
@@ -583,6 +580,13 @@ fn add_closed_root(
             properties.push(("BindReadOnlyPaths".into(), socket.into()));
         }
     }
+    if mode != UnitMode::System {
+        // `prepare_for_user` wrote the user files before the start.
+        return Ok(());
+    }
+    let identity_directory = format!("cix-nss-{:016x}", identity_hash(&options.naming.unit));
+    properties.push(("RuntimeDirectory".into(), identity_directory.clone()));
+    properties.push(("RuntimeDirectoryMode".into(), "0700".into()));
     let binary = options
         .probe_binary
         .clone()
@@ -595,7 +599,7 @@ fn add_closed_root(
             binary.display()
         );
     }
-    let nss = if mode == UnitMode::System && crate::host_command::on_host_mounts()? {
+    let nss = if crate::host_command::on_host_mounts()? {
         closed_root.root_directory().join("nss")
     } else {
         PathBuf::from("/etc")
@@ -632,15 +636,7 @@ fn closed_root_identity(
     if mode == UnitMode::System {
         return Ok(dynamic_user(&options.naming.unit));
     }
-    let uid = unsafe { libc::geteuid() };
-    let passwd = unsafe { libc::getpwuid(uid) };
-    if passwd.is_null() {
-        bail!("current uid {uid} has no passwd identity for closed-root --user mode");
-    }
-    unsafe { CStr::from_ptr((*passwd).pw_name) }
-        .to_str()
-        .context("current passwd identity is not valid UTF-8")
-        .map(str::to_owned)
+    crate::closed_root::current_user()
 }
 
 /// The name systemd gives the dynamic user of `unit` when nothing names one
@@ -899,7 +895,7 @@ fn validate_closed_root_executable(output: &Path, executable: &str) -> Result<()
         .unwrap_or_default();
     if first_line == b"#!/bin/sh" || first_line.starts_with(b"#!/bin/sh ") {
         bail!(
-            "closed-root executable {executable} names /bin/sh, which is never injected; the shell is a named dependency (CIP-80)"
+            "closed-root executable {executable} names /bin/sh, which does not exist in the root of a service; IMPORT ${{pkgs.bash}} and start the script with `START sh <path>`"
         );
     }
     if (first_line == b"#!/usr/bin/env" || first_line.starts_with(b"#!/usr/bin/env "))

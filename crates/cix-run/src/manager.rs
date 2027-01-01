@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 
 use crate::capabilities::HostCapabilities;
-use crate::closed_root::{options_for_unit, prepare};
+use crate::closed_root::{options_for_unit, prepare, prepare_for_user, ClosedRootOptions};
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
 use crate::runtime::RunOptions;
@@ -147,9 +147,7 @@ fn start_service_with_options(
     let name = format!("cix-run-{service_name}-{}.service", nonce());
     let mut unit_options = unit_options.clone();
     if closed_root {
-        let root = options_for_unit(&name, user)?;
-        prepare(&root)?;
-        unit_options.closed_root = Some(root);
+        unit_options.closed_root = Some(prepared_root(&name, user)?);
     }
     let mode = if user {
         UnitMode::UserFull
@@ -189,6 +187,25 @@ fn start_service_with_options(
     })
 }
 
+fn prepared_root(unit: &str, user: bool) -> Result<ClosedRootOptions> {
+    let root = options_for_unit(unit, user)?;
+    if user {
+        prepare_for_user(&root)?;
+    } else {
+        prepare(&root)?;
+    }
+    // A root can be older than this start, which the sweep of another `cix run` must not take.
+    fs::File::open(root.root_directory())
+        .and_then(|directory| directory.set_modified(SystemTime::now()))
+        .with_context(|| format!("marking {} as in use", root.root_directory().display()))?;
+    if let Some(roots) = root.root_directory().parent() {
+        for left in without_unit(roots, "", user) {
+            let _ = fs::remove_dir_all(left);
+        }
+    }
+    Ok(root)
+}
+
 /// The options of an app's unit: it runs to completion, is never restarted, and resolves names
 /// through the uplink resolver.
 pub(crate) fn app_unit_options(service_name: &str) -> UnitCompileOptions {
@@ -221,9 +238,7 @@ pub(crate) fn build_app_unit(
 ) -> Result<UnitDefinition> {
     let mut options = app_unit_options(service_name);
     if closed_root {
-        let root = options_for_unit(unit_name, mode != UnitMode::System)?;
-        prepare(&root)?;
-        options.closed_root = Some(root);
+        options.closed_root = Some(prepared_root(unit_name, mode != UnitMode::System)?);
     }
     let build = |capabilities: &HostCapabilities| {
         build_unit_with_options(
@@ -386,13 +401,21 @@ fn register_unit_gc_roots(link: &Path, text: &str) -> Result<()> {
 }
 
 /// A user link whose unit systemd no longer knows outlived a run that cix could not clean up
-/// after. A link younger than a minute may belong to a start whose unit is not loaded yet.
+/// after.
 fn sweep_user_gc_roots(own: &Path) {
     let Some(directory) = own.parent() else {
         return;
     };
+    for link in without_unit(directory, ".root", true) {
+        let _ = fs::remove_file(link);
+    }
+}
+
+/// The entries of `directory` named after a unit of `cix run` that systemd no longer knows. One
+/// younger than a minute may belong to a start whose unit is not loaded yet.
+fn without_unit(directory: &Path, suffix: &str, user: bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(directory) else {
-        return;
+        return Vec::new();
     };
     let young = |path: &Path| {
         fs::symlink_metadata(path)
@@ -404,26 +427,27 @@ fn sweep_user_gc_roots(own: &Path) {
     let stale = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
-            let unit = entry
-                .file_name()
-                .to_str()?
-                .strip_suffix(".root")?
-                .to_owned();
-            (unit.ends_with(".service") && !young(&entry.path())).then_some((unit, entry.path()))
+            let unit = entry.file_name().to_str()?.strip_suffix(suffix)?.to_owned();
+            (unit.starts_with("cix-run-") && unit.ends_with(".service") && !young(&entry.path()))
+                .then_some((unit, entry.path()))
         })
         .collect::<Vec<_>>();
     if stale.is_empty() {
-        return;
+        return Vec::new();
     }
-    let Ok(output) = Command::new("systemctl")
-        .args(["--user", "show", "--property=Id,LoadState", "--"])
+    let mut command = Command::new("systemctl");
+    if user {
+        command.arg("--user");
+    }
+    let Ok(output) = command
+        .args(["show", "--property=Id,LoadState", "--"])
         .args(stale.iter().map(|(unit, _)| unit))
         .output()
     else {
-        return;
+        return Vec::new();
     };
     if !output.status.success() {
-        return;
+        return Vec::new();
     }
     let shown = String::from_utf8_lossy(&output.stdout);
     let gone = shown
@@ -431,11 +455,11 @@ fn sweep_user_gc_roots(own: &Path) {
         .filter(|block| block.lines().any(|line| line == "LoadState=not-found"))
         .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("Id=")))
         .collect::<Vec<_>>();
-    for (unit, link) in &stale {
-        if gone.contains(&unit.as_str()) {
-            let _ = fs::remove_file(link);
-        }
-    }
+    stale
+        .into_iter()
+        .filter(|(unit, _)| gone.contains(&unit.as_str()))
+        .map(|(_, path)| path)
+        .collect()
 }
 
 fn gc_root_link(name: &str, user: bool) -> Result<PathBuf> {

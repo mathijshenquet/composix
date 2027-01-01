@@ -95,7 +95,7 @@ START true
 SERVICE observer
 IMPORT ${pkgs.bash} ${pkgs.coreutils}
 COPY observer.sh /bin/runtime-observer
-START runtime-observer
+START sh /bin/runtime-observer
 "#,
     )
     .expect("writing runtime Cixfile");
@@ -131,7 +131,7 @@ START runtime-observer
     assert!(source.contains("LIVENESS http://127.0.0.1:8420/livez EVERY 2s"));
     assert!(source.contains("APP cleanup"));
     assert!(source.contains("SERVICE observer"));
-    assert!(source.contains("START runtime-observer"));
+    assert!(source.contains("START sh /bin/runtime-observer"));
     let built = doc.sh("cix build . --namespace runtime -t v1", true);
     assert!(built.contains("\"web\""));
     assert!(built.contains("\"cleanup\""));
