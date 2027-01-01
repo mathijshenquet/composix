@@ -542,18 +542,39 @@ empty private directory.
 
 <a id="claims"></a>
 
-`CLAIM jit` drops `MemoryDenyWriteExecute=`; `CLAIM egress` declares
-outward network access and retains compose's usage-override semantics. `CLAIM gpu` replaces the
+`CLAIM jit` drops `MemoryDenyWriteExecute=`. `CLAIM egress` declares outward network access
+and retains compose's usage-override semantics. Outside a pod it uses the host's network: TCP,
+UDP and DNS out work, the service may bind only its declared ports (`SocketBindDeny=any`), and
+host loopback (`127.0.0.0/8` and `::1`) and the address range of cix's pods (`10.231.0.0/16`)
+are closed. DNS goes to the uplink resolver, as in a pod: cix mounts systemd-resolved's
+`/run/systemd/resolve/resolv.conf`, or the host's `/etc/resolv.conf` when resolved does not run.
+When that file names only resolvers on loopback, cix refuses the service and asks for
+`CLAIM loopback`: systemd filters addresses, not ports, so an exception for the resolver would
+open every service on its address. Two things stay open, because systemd has no setting for
+them: the host's other addresses, and abstract unix sockets. A service that must be kept from
+them belongs in a pod. Every service with a network binds only its declared ports, with or
+without `egress`.
+An explicit UDP `bind` to port 0, which some QUIC libraries do, is refused too: declare a UDP
+`PORT` for such a service. `CLAIM loopback` opens host loopback, all of it; with `egress` it
+lifts the loopback rule, and without `egress` it gives a service that needs a local database or
+cache loopback and nothing else. Inside a pod loopback is the pod's own, so the claim adds
+nothing there. `CLAIM gpu` replaces the
 ordinary `PrivateDevices=` sandbox with `DevicePolicy=closed`, allows the `/dev/dri` class, and
 adds `video` and `render`. `CLAIM device /dev/<node>` adds exactly that node and resolves its
 owning group while generating the unit. If the node is absent at generation time cix warns and
 leaves activation to fail when the hardware is still absent. Device claims never broaden into
-`--privileged` access. The claim vocabulary is closed to `jit`, `egress`, `gpu`, and
+`--privileged` access. The claim vocabulary is closed to `jit`, `egress`, `loopback`, `gpu`, and
 `device /dev/<node>`, one claim per line.
 
-`SHM <size>` mounts a private `/dev/shm` with systemd size syntax, for example `SHM 64M` or
-`SHM 1G`. In compose, a service `shm: "<size>"` is an operator override and wins over the item;
-`cix compose diff` reports an effective SHM change. `grants:` is reserved for the future explicit
+Shared memory is private to every service, with or without `SHM`: each gets its own tmpfs on
+`/dev/shm` (`mode=1777`, so a service under its own user can write it) and its own System V IPC
+namespace (`PrivateIPC=yes`). `SHM <size>` only sizes that tmpfs, with systemd size syntax, for
+example `SHM 64M` or `SHM 1G`. In compose, a service `shm: "<size>"` is an operator override and
+wins over the item; `cix compose diff` reports an effective SHM change. Services that should
+share memory name one group in compose, `shm: {"group": "bus", "size": "256M"}`: they share
+both kinds, through one tmpfs and one IPC namespace that a holder unit keeps, and nothing else,
+not `/tmp`, the network or process ids. The group's `size` replaces the items' `SHM`, and
+members that give a size must agree. `grants:` is reserved for the future explicit
 compose-side loosening field; it is deliberately not accepted yet, so compose cannot silently
 widen device access.
 
@@ -604,11 +625,52 @@ through their declared directory/materialization/claim channels. `--user --close
 the same filesystem world for dev/prod parity and uses the existing loud D13 degradation when a
 user manager or kernel cannot realize mount namespaces.
 
+<a id="restart"></a>
+
+### Restart after a crash
+
+Every `SERVICE` gets `Restart=on-failure`: after a crash, a kill or a watchdog timeout systemd
+starts it again after 1s, at most 5 starts in 5min, after which the unit stays failed. An exit
+with status 0 stays down. An `APP` runs to completion and is never restarted. Compose tunes or
+disables it per member, and has no Cixfile syntax for it:
+
+```json
+"restart": { "delay": "1s", "burst": 4, "window": "2min" }
+```
+
+`"restart": false` leaves a crashed service down; fields left out keep their defaults.
+
+<a id="limits"></a>
+
+### Limits
+
+Limits depend on the host, so they are operator policy in compose, with no Cixfile directive
+and no manifest field. Each maps one to one onto systemd:
+
+```json
+"limits": { "memory": "512M", "memoryHigh": "400M", "cpu": "50%",
+            "cpus": "0,2-3", "nice": 5, "files": 2048 }
+```
+
+| field | systemd | meaning |
+| --- | --- | --- |
+| `memory` | `MemoryMax=` | above it the kernel kills the service (`Result=oom-kill`, then the ordinary restart) |
+| `memoryHigh` | `MemoryHigh=` | above it the kernel throttles and reclaims; must be below `memory` |
+| `cpu` | `CPUQuota=` | a percentage of one CPU; `150%` is one and a half |
+| `cpus` | `AllowedCPUs=` | a CPU list |
+| `nice` | `Nice=` | -20 to 19 |
+| `files` | `LimitNOFILE=` | open files, soft and hard |
+
+Memory accepts a size, a percentage of RAM or `infinity`. `memory` limits RAM only; swap stays
+as the host sets it. `cix compose check` refuses a bad value and names the field.
+
 <a id="health"></a>
 
 ### Readiness and liveness
 
-`READINESS` gates successful startup; `LIVENESS` opts the unit into watchdog restart. Both are
+`READINESS` gates successful startup; `LIVENESS` detects a hang, and systemd's watchdog then
+kills the process. Every `SERVICE` restarts after a crash, whether it declares a probe or not;
+see [restart](#restart). Both are
 valid in `SERVICE` and `APP` blocks and accept only `http`, `tcp`, or `notify` probes:
 
 ```dockerfile
@@ -634,8 +696,8 @@ URL rewrite. Durations are positive integers followed by `ms`, `s`, `m`/`min`, `
 For adapter probes, cix emits its own native HTTP/TCP prober—no `curl` or shell enters the item
 closure. Readiness blocks the systemd start job until the first success and `IN` is its
 `TimeoutStartSec=` budget, so `cix up` waits and fails when readiness times out. Liveness feeds
-systemd's watchdog on success; the watchdog window is fixed at three times `EVERY`, and declaring
-it emits a bounded `Restart=on-failure` policy. Structural compose edges wait for the producer's
+systemd's watchdog on success; the watchdog window is fixed at three times `EVERY`. A process
+that misses it is killed for a hang, and the ordinary restart brings it back. Structural compose edges wait for the producer's
 start job and therefore its readiness. A separate `condition: service_healthy` graph is rejected.
 
 The generated manifest fields are typed objects such as
