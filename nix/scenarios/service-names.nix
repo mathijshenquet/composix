@@ -75,6 +75,11 @@ scenario.node ''
       output = machine.fail(env + "cix up /tmp/scenario/clash.json 2>&1")
       assert "which composite names uses" in output, output
       machine.succeed(env + "cix down names --purge --yes; cix prune names --keep 0")
-      machine.succeed(env + "cix up /tmp/scenario/clash.json")
+
+      # A composite that this cix cannot read gives a warning, and does not stop the others.
+      machine.succeed("mkdir -p /tmp/odd /var/lib/cix-compose/odd; echo '{}' > /tmp/odd/manifest.json")
+      machine.succeed("nix store add-path --name cix-compose-odd-generation /tmp/odd > /var/lib/cix-compose/odd/generations")
+      output = machine.succeed(env + "cix up /tmp/scenario/clash.json 2>&1")
+      assert "not comparing names with composite odd" in output, output
       machine.wait_until_succeeds("grep -cx nested /var/lib/private/cix-names-my-api/var/lib/data/name | grep -Fx 1", timeout=30)
 ''
