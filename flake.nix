@@ -107,6 +107,10 @@
         type = "app";
         program = "${progressiveVmCheck}/bin/cix-progressive-vm-check";
       };
+      nixosModules.refusals = { lib, ... }: {
+        imports = [ ./nix/refusals-module.nix ];
+        services.cix.refusals.package = lib.mkDefault cix;
+      };
       lib = composixLib // cixfileLib;
       checks.${system} = {
         source-size = pkgs.runCommand "composix-source-size" { } ''
