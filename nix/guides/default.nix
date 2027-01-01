@@ -28,7 +28,7 @@ let
       nix.settings.experimental-features = [ "nix-command" "flakes" ];
       system.extraDependencies = [ pkgs.bash pkgs.coreutils pkgs.jq.bin pkgs.jq.dev pkgs.python3 pkgs.stdenvNoCC ];
       # Without the last one the store forgets its new paths at a reboot.
-      virtualisation = { cores = 4; memorySize = 3072; writableStoreUseTmpfs = false; };
+      virtualisation = { cores = 4; memorySize = 3072; diskSize = 6144; writableStoreUseTmpfs = false; };
       system.stateVersion = "24.11";
     };
     nodes.feed = {
