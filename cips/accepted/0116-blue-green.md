@@ -129,6 +129,8 @@ from that.
 ```
 
 - **`within`** is how long `cix up` waits for `READY`. It has no upper limit.
+  Without it, `cix up` waits for the time that the item's `READINESS` names. An
+  item without `READINESS` cannot have `handover`.
   When it passes, `cix up` fails and names the target; both instances keep
   running. The operator waits longer, or runs `cix rollback`, which stops the
   candidate ([CIP-117](0117-fewer-new-commands.md)). If the candidate has become
@@ -212,4 +214,5 @@ off by default.
   `READY` hook completes the deploy; lack of memory is a crash; no burst limit;
   failing hooks; `rollback --stop-first`.
 - 2027-01-01: amended by CIP-117: `cix rollback` replaces `cix handover abort`.
-- 2027-01-01: §3.4 says what happens with a listener and with several services.
+- 2027-01-01: §3.4 says what happens with a listener, with several services
+  and without `within`.
