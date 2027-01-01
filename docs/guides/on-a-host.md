@@ -125,17 +125,23 @@ and who shares memory with whom.
 $ install -m 600 /dev/null token && echo example-token > token
 $ cix build . --namespace weather -t v1 > /dev/null
 $ cix up compose.json > /dev/null
+warning: children.station: egress outside a pod dials out over the host network; …
+…
 $ systemctl is-active cix-weather-station cix-weather-alerts
 active
 active
 ```
 
+cix warns about what it cannot close: `station` uses the network of the host. It
+can listen nowhere and cannot reach loopback, but it can still reach the host's
+other addresses. A pod closes those too.
+
 The wind is 12, under the limit, so nothing is sent yet. The history grows:
 
 ```console
-$ sleep 3; sort -u /var/lib/cix-weather-station/station/history
+$ sleep 3; sort -u /var/lib/cix-weather-station/var/lib/station/history
 12
-$ cat /var/lib/cix-weather-alerts/alerts/sent
+$ cat /var/lib/cix-weather-alerts/var/lib/alerts/sent
 cat: …: No such file or directory
 [exit 1]
 ```
@@ -169,7 +175,8 @@ cat: /dev/shm/wind: No such file or directory
 
 ## A crash
 
-A service that dies comes back. It keeps its data.
+A service that dies comes back, and keeps its data. An exit with status 0 is not
+a crash: then it stays down.
 
 ```console
 $ systemctl show -P MainPID cix-weather-station > /tmp/station.pid
@@ -186,12 +193,12 @@ Change one setting. Only the service that changed restarts:
 ```console
 $ systemctl show -P MainPID cix-weather-station > /tmp/station.pid
 $ jq '.children.alerts.env.LIMIT = "10"' compose.json > next.json && mv next.json compose.json
-$ cix up compose.json > /dev/null
+$ cix up compose.json > /dev/null 2>&1
 $ systemctl is-active cix-weather-station; \
   [ $(cat /tmp/station.pid) = $(systemctl show -P MainPID cix-weather-station) ] && echo "the same process"
 active
 the same process
-$ sleep 2; sort -u /var/lib/cix-weather-alerts/alerts/sent
+$ sleep 2; sort -u /var/lib/cix-weather-alerts/var/lib/alerts/sent
 wind 12 is over 10
 ```
 
@@ -220,7 +227,7 @@ alerts started, limit 20
 Nothing is stuck. The next good update just works:
 
 ```console
-$ cix up compose.json > /dev/null
+$ cix up compose.json > /dev/null 2>&1
 $ journalctl -u cix-weather-alerts -o cat | grep 'alerts started' | tail -1
 alerts started, limit 10
 ```
@@ -249,6 +256,6 @@ inactive
 Its data is still there for the next `cix up`:
 
 ```console
-$ sort -u /var/lib/cix-weather-station/station/history
+$ sort -u /var/lib/cix-weather-station/var/lib/station/history
 12
 ```
