@@ -1406,3 +1406,20 @@ fn a_probe_on_closed_host_loopback_is_refused_and_names_both_ways_to_open_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_closed_root_names_its_dynamic_user_as_systemd_does() {
+    assert_eq!(
+        dynamic_user("cix-weather-alerts.service"),
+        "cix-weather-alerts"
+    );
+    assert_eq!(
+        dynamic_user("cix-weather-alerts@green.service"),
+        "cix-weather-alerts"
+    );
+    // What `id -un` prints in such a unit on systemd 262.
+    assert_eq!(
+        dynamic_user("cix-a-name-that-is-longer-than-thirty-one.service"),
+        "_du3342dba09f9cffcb"
+    );
+}

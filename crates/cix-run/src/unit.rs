@@ -360,6 +360,10 @@ pub(crate) fn build_unit_with_options(
         properties.push(("ProtectHome".into(), "yes".into()));
         properties.push(("PrivateTmp".into(), "yes".into()));
         properties.push(("PrivatePIDs".into(), "yes".into()));
+        if mode == UnitMode::System {
+            // Still hides the processes of others where PrivatePIDs must be dropped.
+            properties.push(("ProtectProc".into(), "invisible".into()));
+        }
         crate::devices::add_policy(&mut properties, service)?;
     }
     properties.extend([
@@ -620,7 +624,7 @@ fn closed_root_identity(
         return Ok(identity.clone());
     }
     if mode == UnitMode::System {
-        return Ok(format!("cixr-{:016x}", identity_hash(&options.naming.unit)));
+        return Ok(dynamic_user(&options.naming.unit));
     }
     let uid = unsafe { libc::geteuid() };
     let passwd = unsafe { libc::getpwuid(uid) };
@@ -631,6 +635,29 @@ fn closed_root_identity(
         .to_str()
         .context("current passwd identity is not valid UTF-8")
         .map(str::to_owned)
+}
+
+/// The name systemd gives the dynamic user of `unit` when nothing names one
+/// (`user_from_unit_name` in its unit.c). A closed root must write the name into its
+/// passwd, and with another name a service that moves into a closed root would lose
+/// its files.
+fn dynamic_user(unit: &str) -> String {
+    let name = unit.strip_suffix(".service").unwrap_or(unit);
+    let prefix = name.split_once('@').map_or(name, |(prefix, _)| prefix);
+    let valid = prefix.len() <= 31
+        && prefix.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if valid {
+        return prefix.to_owned();
+    }
+    // Deprecated for hash maps, but it is the SipHash-2-4 that systemd uses.
+    #[allow(deprecated)]
+    let mut hasher =
+        std::hash::SipHasher::new_with_keys(0x964e_5828_e6af_1a58, 0xec07_928c_3bf5_4eb4);
+    std::hash::Hasher::write(&mut hasher, prefix.as_bytes());
+    format!("_du{:016x}", std::hash::Hasher::finish(&hasher))
 }
 
 fn identity_hash(value: &str) -> u64 {
@@ -743,6 +770,12 @@ const ISOLATION_DIRECTIVES: &[(&str, u32, bool, &str)] = &[
         238,
         false,
         "this service shares the host's /dev/shm",
+    ),
+    (
+        "ProtectProc",
+        247,
+        false,
+        "without PrivatePIDs this service sees the host's process list",
     ),
     (
         "PrivateIPC",

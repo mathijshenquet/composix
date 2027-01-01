@@ -42,6 +42,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivatePIDs=yes
+ProtectProc=invisible
 DevicePolicy=closed
 DeviceAllow=/dev/dri rwm
 DeviceAllow=/dev/cix-device rwm
