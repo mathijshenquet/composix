@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use cix_cixfile::{build, build_with_stats, parse, BuildOptions, BuildStats, BuiltItem, LockFile};
@@ -19,8 +20,19 @@ const PROJECT_FILES: &[&str] = &[
     "rust/worker/src/main.rs",
 ];
 
+// The count of Nix subprocesses in BuildStats is one for the whole process, and a build of the
+// other test would add to it, so the tests run one at a time.
+static COUNTER: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    COUNTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn proj1_multi_item_cache_selectivity_and_clean_rebuild() {
+    let _counter = one_at_a_time();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = root.join("examples/build/proj1");
     let temporary = tempfile::tempdir().unwrap();
@@ -85,6 +97,7 @@ fn proj1_multi_item_cache_selectivity_and_clean_rebuild() {
 
 #[test]
 fn local_fetch_fixture_has_read_set_early_cutoff_and_cold_convergence() {
+    let _counter = one_at_a_time();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
