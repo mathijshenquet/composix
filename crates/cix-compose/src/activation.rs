@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     generation::{Manifest, UnitKind},
-    host::{command, jobs_of, parse_time_span, systemctl, systemctl_is_active, unit_properties},
+    host::{
+        command, jobs_of, parse_time_span, systemctl, systemctl_is_active, unit_properties, Lock,
+    },
     unit_path, Compose,
 };
 
@@ -33,6 +35,7 @@ use crate::{
 /// at least this long, without failing or restarting.
 const SETTLE_MINIMUM: Duration = Duration::from_secs(1);
 const SETTLE_POLL: Duration = Duration::from_millis(250);
+const WAIT_NOTICE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Layout {
     pub(crate) units: PathBuf,
@@ -268,6 +271,7 @@ struct Progress {
 /// [`Mode::Transaction`] a failure in either returns to the links found before.
 pub(crate) fn transition(
     layout: &Layout,
+    host: &Lock,
     name: &str,
     new: &Path,
     rotated: &BTreeSet<String>,
@@ -294,7 +298,7 @@ pub(crate) fn transition(
         mode,
         unfinished,
     };
-    let result = forward(layout, &plan, &mut progress).and_then(|()| commit());
+    let result = forward(layout, host, &plan, &mut progress).and_then(|()| commit());
     let Err(error) = result else {
         return clear_journal(layout, name);
     };
@@ -329,7 +333,9 @@ struct Plan<'a> {
     unfinished: bool,
 }
 
-fn forward(layout: &Layout, plan: &Plan, progress: &mut Progress) -> Result<()> {
+/// Holds the host lock while links change, and lets go of it while it waits
+/// for the units to start.
+fn forward(layout: &Layout, host: &Lock, plan: &Plan, progress: &mut Progress) -> Result<()> {
     let Plan {
         name,
         new,
@@ -383,47 +389,49 @@ fn forward(layout: &Layout, plan: &Plan, progress: &mut Progress) -> Result<()> 
         !manifest.network_files.is_empty(),
         !before.links.network.is_empty() || !now.network.is_empty(),
     )?;
-    let block = if mode == Mode::Activate {
-        "--no-block"
-    } else {
-        "--job-mode=replace"
-    };
-    systemctl(&["start", block, &target])?;
-
-    let mut started = changes
-        .added
-        .iter()
-        .filter(|unit| is_long_running(manifest, unit))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    if !was_active {
-        started.extend(
-            manifest
-                .units
-                .keys()
-                .filter(|unit| is_long_running(manifest, unit))
-                .cloned(),
-        );
-    }
-    if was_active {
-        let (infrastructure, services) = restart_plan(name, manifest, &changes.changed, rotated);
-        touched.extend(infrastructure.iter().cloned());
-        touched.extend(services.iter().cloned());
-        restart(&infrastructure, block)?;
-        restart(&services, block)?;
-        started.extend(services);
-    }
-    if mode == Mode::Activate {
-        return Ok(());
-    }
-    let failed = settle_failures(manifest, &started)?;
-    if !failed.is_empty() {
-        bail!(
-            "these units failed during activation: {}",
-            failed.into_iter().collect::<Vec<_>>().join(" ")
-        );
-    }
-    Ok(())
+    // Jobs are queued without waiting, so that a unit a killed run left
+    // activating cannot hold up the restart that replaces it; a transaction
+    // then waits for the queue below.
+    let waited = host.released(|| -> Result<()> {
+        systemctl(&["start", "--no-block", &target])?;
+        let mut started = changes
+            .added
+            .iter()
+            .filter(|unit| is_long_running(manifest, unit))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !was_active {
+            started.extend(
+                manifest
+                    .units
+                    .keys()
+                    .filter(|unit| is_long_running(manifest, unit))
+                    .cloned(),
+            );
+        }
+        if was_active {
+            let (infrastructure, services) =
+                restart_plan(name, manifest, &changes.changed, rotated);
+            touched.extend(infrastructure.iter().cloned());
+            touched.extend(services.iter().cloned());
+            restart(&infrastructure)?;
+            restart(&services)?;
+            started.extend(services);
+        }
+        if mode == Mode::Activate {
+            return Ok(());
+        }
+        wait_for_jobs(manifest)?;
+        let failed = settle_failures(manifest, &started)?;
+        if !failed.is_empty() {
+            bail!(
+                "these units failed during activation: {}",
+                failed.into_iter().collect::<Vec<_>>().join(" ")
+            );
+        }
+        Ok(())
+    })?;
+    waited
 }
 
 fn is_long_running(manifest: &Manifest, unit: &str) -> bool {
@@ -433,11 +441,11 @@ fn is_long_running(manifest: &Manifest, unit: &str) -> bool {
         .is_some_and(|entry| entry.kind == UnitKind::Service && !entry.scheduled)
 }
 
-fn restart(units: &BTreeSet<String>, block: &str) -> Result<()> {
+fn restart(units: &BTreeSet<String>) -> Result<()> {
     if units.is_empty() {
         return Ok(());
     }
-    let mut arguments = vec!["restart", block];
+    let mut arguments = vec!["restart", "--no-block"];
     arguments.extend(units.iter().map(String::as_str));
     systemctl(&arguments)
 }
@@ -496,6 +504,30 @@ fn restart_plan(
         }
     }
     (infrastructure, services)
+}
+
+/// Waits until no unit of `manifest` has a job left: with `READINESS`, a
+/// start job ends when the probe passed. There is no time limit here; each
+/// unit's own start timeout bounds it.
+fn wait_for_jobs(manifest: &Manifest) -> Result<()> {
+    let units = manifest.units.keys().cloned().collect::<BTreeSet<_>>();
+    let started = Instant::now();
+    let mut announced = false;
+    loop {
+        let jobs = jobs_of(&units)?;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if !announced && started.elapsed() > WAIT_NOTICE {
+            eprintln!(
+                "waiting for {} start jobs of {} to finish",
+                jobs.len(),
+                manifest.name
+            );
+            announced = true;
+        }
+        thread::sleep(SETTLE_POLL);
+    }
 }
 
 /// Long-running services that failed or wait for an automatic restart. Those
@@ -634,8 +666,8 @@ fn restore(
     let (services, infrastructure): (BTreeSet<_>, BTreeSet<_>) = again
         .into_iter()
         .partition(|unit| unit.ends_with(".service"));
-    restart(&infrastructure, "--job-mode=replace")?;
-    restart(&services, "--job-mode=replace")?;
+    restart(&infrastructure)?;
+    restart(&services)?;
     Ok(())
 }
 

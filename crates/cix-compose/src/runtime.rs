@@ -18,7 +18,7 @@ use crate::{
     generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
     host::{
         self, active_generation, active_or_current_generation, composite_directory, require_root,
-        systemctl, validate_composite_name, HostLock,
+        systemctl, validate_composite_name, Lock,
     },
     load_and_check,
     network::PodLease,
@@ -83,16 +83,20 @@ pub fn up(
     closed_root: bool,
 ) -> Result<()> {
     require_root("cix up")?;
-    let _lock = HostLock::acquire()?;
+    let name = Compose::load(compose_path)?.name;
+    validate_composite_name(&name)?;
+    let _composite = Lock::composite(&name)?;
     let checked = load_and_check(store, compose_path, update)?;
     warn_check_warnings(&checked);
     validate_host_backing_exists(&checked)?;
-    let name = checked.compose.name.clone();
     let (secret_state, rotated) = secret_state(&checked)?;
     let lock_path = Compose::lock_path(compose_path);
     checked.lock.write(&lock_path)?;
     let capabilities = HostCapabilities::probe()?;
-    let (leases, new_leases) = allocate_ipam(&checked)?;
+    let (leases, new_leases) = {
+        let _host = Lock::host()?;
+        allocate_ipam(&checked)?
+    };
     let resolver_source = pod_resolver_source();
     let built = build_generation_with_leases(
         &checked,
@@ -102,6 +106,7 @@ pub fn up(
         &leases,
         &resolver_source,
     );
+    let host = Lock::host()?;
     let built = match built {
         Ok(built) => built,
         Err(error) => {
@@ -115,6 +120,7 @@ pub fn up(
         host::register_generation_gc_roots(&name, &generation, &built.manifest).and_then(|()| {
             activation::transition(
                 &Layout::system(),
+                &host,
                 &name,
                 &generation,
                 &rotated,
@@ -370,7 +376,8 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
 pub fn rollback(name: &str) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
-    let _lock = HostLock::acquire()?;
+    let _composite = Lock::composite(name)?;
+    let host = Lock::host()?;
     let generations = host::profile_generations(name)?;
     let reference = match active_generation(name)? {
         Some(active) => active,
@@ -390,6 +397,7 @@ pub fn rollback(name: &str) -> Result<()> {
     let current = generations.current;
     activation::transition(
         &Layout::system(),
+        &host,
         name,
         &previous,
         &BTreeSet::new(),
@@ -411,7 +419,8 @@ pub fn rollback(name: &str) -> Result<()> {
 pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
     require_root("cix down")?;
     validate_composite_name(name)?;
-    let _lock = HostLock::acquire()?;
+    let _composite = Lock::composite(name)?;
+    let _host = Lock::host()?;
     let layout = Layout::system();
     let generation = active_or_current_generation(name)?;
     let links = activation::linked(&layout, name)?;
@@ -443,7 +452,6 @@ pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
 /// without building or fetching. One that fails does not stop the others.
 pub fn activate(names: &[String], all: bool) -> Result<()> {
     require_root("cix activate")?;
-    let _lock = HostLock::acquire()?;
     let names = if all {
         host::active_composites()?
     } else {
@@ -455,19 +463,22 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
     let layout = Layout::system();
     let mut failed = Vec::new();
     for name in &names {
-        let result = active_generation(name).and_then(|generation| {
-            let generation = generation
+        let result = (|| {
+            let _composite = Lock::composite(name)?;
+            let host = Lock::host()?;
+            let generation = active_generation(name)?
                 .with_context(|| format!("composite {name:?} has no active generation"))?;
             activation::transition(
                 &layout,
+                &host,
                 name,
                 &generation,
                 &BTreeSet::new(),
                 Mode::Activate,
                 || Ok(()),
             )?;
-            Ok(generation)
-        });
+            Ok::<_, anyhow::Error>(generation)
+        })();
         match result {
             Ok(generation) => println!("activated {name} from {}", generation.display()),
             Err(error) => {
@@ -489,7 +500,6 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
 /// active one, together with their GC roots.
 pub fn prune(name: Option<&str>, keep: usize) -> Result<()> {
     require_root("cix prune")?;
-    let _lock = HostLock::acquire()?;
     let names = match name {
         Some(name) => {
             validate_composite_name(name)?;
@@ -498,6 +508,8 @@ pub fn prune(name: Option<&str>, keep: usize) -> Result<()> {
         None => host::known_composites()?,
     };
     for name in names {
+        let _composite = Lock::composite(&name)?;
+        let _host = Lock::host()?;
         let pruned = host::prune_composite(&name, keep)?;
         println!(
             "pruned {name}: {} profile generations, {} GC-root sets",

@@ -20,6 +20,7 @@ let
   '') composeFiles);
 in
 scenario.node ''
+  import time
   env = "CIX_STATE_DIR=/var/lib/cix-index "
   machine.succeed(env + "cix tag $(nix store add-path ${scenario.db}) scenario-db:v1")
   machine.succeed(env + "cix tag $(nix store add-path ${scenario.api "v1"}) scenario-api:v1")
@@ -47,6 +48,8 @@ scenario.node ''
       machine.succeed("pkill -9 -f '[u]p /tmp/scenario/slow/compose.json'")
       machine.succeed("test -e /run/cix-compose/failedup.json")
       machine.succeed("readlink /run/systemd/system/cix-failedup-api.service | grep -F cix-compose-failedup-generation")
+      print("jobs left by the killed up :: " + machine.succeed("systemctl list-jobs --no-legend --plain").strip().replace("\n", " | "))
+      return time.monotonic()
 
   status, output = up("v1")
   print(output)
@@ -93,18 +96,21 @@ scenario.node ''
   machine.succeed("test ! -e /run/cix-fresh-edge-database")
   machine.fail("curl --max-time 2 --silent http://127.0.0.1:18081/")
 
-  # Killed halfway, the next up repairs it.
-  start_killed_up()
+  # Killed halfway, the next up repairs it, without waiting for the jobs the killed one left.
+  killed = start_killed_up()
   status, output = up("v2")
   print(output)
+  print("repair took " + str(round(time.monotonic() - killed)) + " s")
   assert status == 0
+  assert time.monotonic() - killed < 60
   assert "did not finish" in output
   serves(18080, "v2:PONG")
   assert consistent("failedup") == generation_two
 
   # Killed halfway, a rollback repairs it too, and goes to the version before the active one.
-  start_killed_up()
+  killed = start_killed_up()
   machine.succeed(env + "cix rollback failedup")
+  assert time.monotonic() - killed < 60
   serves(18080, "v1:PONG")
   assert consistent("failedup") == generation_one
 
@@ -129,13 +135,14 @@ scenario.node ''
   machine.succeed("systemctl restart cix-failedup-api.service")
   machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18080/ | grep -E '^v[12]:PONG$'")
 
-  # Two up runs at once take turns under the host lock.
-  for name in ["alpha", "beta"]:
-      machine.succeed("(" + env + "cix up /tmp/scenario/" + name + "/compose.json > /tmp/" + name + ".log 2>&1; echo $? > /tmp/" + name + ".rc) > /dev/null 2>&1 &")
-  machine.wait_until_succeeds("test -e /tmp/alpha.rc && test -e /tmp/beta.rc", timeout=180)
-  print(machine.succeed("cat /tmp/alpha.log /tmp/beta.log"))
-  machine.succeed("test $(cat /tmp/alpha.rc) = 0 && test $(cat /tmp/beta.rc) = 0")
-  machine.succeed("grep -F 'waiting for another cix operation' /tmp/alpha.log /tmp/beta.log")
+  # Three up runs at once: two of one composite take turns, and all succeed.
+  runs = [("alpha", "alpha-1"), ("alpha", "alpha-2"), ("beta", "beta")]
+  for name, run in runs:
+      machine.succeed("(" + env + "cix up /tmp/scenario/" + name + "/compose.json > /tmp/" + run + ".log 2>&1; echo $? > /tmp/" + run + ".rc) > /dev/null 2>&1 &")
+  machine.wait_until_succeeds("test -e /tmp/alpha-1.rc && test -e /tmp/alpha-2.rc && test -e /tmp/beta.rc", timeout=180)
+  print(machine.succeed("tail -n 3 /tmp/alpha-1.log /tmp/alpha-2.log /tmp/beta.log"))
+  machine.succeed("test $(cat /tmp/alpha-1.rc) = 0 && test $(cat /tmp/alpha-2.rc) = 0 && test $(cat /tmp/beta.rc) = 0")
+  machine.succeed("grep -F 'waiting for another cix operation on alpha' /tmp/alpha-1.log /tmp/alpha-2.log")
   serves(18082, "v1:PONG")
   serves(18083, "v1:PONG")
 
