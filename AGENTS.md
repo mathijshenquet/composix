@@ -51,5 +51,8 @@ Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numb
   unit's mount namespace, although its man page says the file-system namespacing is
   not applied: such a command sees the unit's `/var/lib` tmpfs, not the host's. The
   instance hooks of CIP-116 therefore join PID 1's mount namespace first. It also has
-  the unit's PATH, which does not hold `systemctl` on NixOS.
+  the unit's PATH, which does not hold `systemctl` on NixOS. Its user and PID namespaces
+  are the host's, also with PrivateUsers= or PrivatePIDs=, but its `/proc` can hide
+  `/proc/1` and even `/proc/self` (a closed root, ProtectProc=): reach PID 1 with
+  `pidfd_open(1)`, not by a path (`.dev/probes/pidfd-setns.nix`).
 - `systemctl is-active a b` exits 0 when at least one of the units is active.
