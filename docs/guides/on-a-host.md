@@ -229,7 +229,8 @@ $ systemctl is-active cix-weather-station; \
   [ $(cat /tmp/station.pid) = $(systemctl show -P MainPID cix-weather-station) ] && echo "the same process"
 active
 the same process
-$ sleep 2; sort -u /var/lib/cix-weather-alerts/var/lib/alerts/sent
+$ until [ -s /var/lib/cix-weather-alerts/var/lib/alerts/sent ]; do sleep 1; done; \
+  sort -u /var/lib/cix-weather-alerts/var/lib/alerts/sent
 wind 12 is over 10
 ```
 
@@ -267,7 +268,8 @@ alerts started, limit 10
 
 ```console
 $ sudo reboot
-$ sleep 5; systemctl is-active cix-weather-station cix-weather-alerts
+$ until systemctl is-active --quiet cix-weather-alerts; do sleep 1; done; \
+  systemctl is-active cix-weather-station cix-weather-alerts
 active
 active
 $ journalctl -b -u cix-weather-alerts -o cat | grep 'alerts started' | tail -1
