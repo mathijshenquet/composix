@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::activation::{self, Layout};
+use crate::activation::{self, Layout, Mode};
 use crate::host::{self, Lock};
 use crate::instances::{self, Place};
 
@@ -281,4 +281,52 @@ fn a_commit_that_fails_at_ready_is_tried_once_by_the_hook() {
     fs::remove_file("/run/cix-compose/fail-sync").unwrap();
     activation::complete(&Layout::system(), COMPOSITE).unwrap();
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn an_up_whose_commit_fails_stays_at_active() {
+    reset();
+    let version = |n: u32, text: &str| {
+        generation(
+            n,
+            &[
+                (BLUE, "instance", SERVICE, "same"),
+                (GREEN, "instance", SERVICE, "same"),
+                ("cix-w-x.service", "service", "x", text),
+            ],
+        )
+    };
+    let (one, two) = (version(1, "one"), version(2, "two"));
+    active(&one, &[&one]);
+    linked(&one, &[BLUE, "cix-w-x.service"]);
+    running(&[("blue", true)]);
+    unit_state("cix-w-x.service", "ActiveState=active\n");
+    instances::write_record(COMPOSITE, SERVICE, &place("blue", None, &[("blue", &one)])).unwrap();
+    {
+        let _composite = Lock::composite(COMPOSITE).unwrap();
+        let host = host_lock();
+        fs::write("/run/cix-compose/fail-sync", "").unwrap();
+        activation::transition(
+            &Layout::system(),
+            &host,
+            COMPOSITE,
+            &two,
+            &BTreeSet::new(),
+            Mode::Transaction,
+            &[one.clone(), two.clone()],
+            || Ok(()),
+        )
+        .unwrap_err();
+        fs::remove_file("/run/cix-compose/fail-sync").unwrap();
+    }
+    assert_eq!(
+        host::active_generation(COMPOSITE).unwrap(),
+        Some(one.clone())
+    );
+    assert_eq!(record().generation["blue"], one);
+    assert_eq!(
+        fs::read_link("/run/systemd/system/cix-w-x.service").unwrap(),
+        one.join("units/cix-w-x.service")
+    );
 }
