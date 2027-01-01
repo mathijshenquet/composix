@@ -210,6 +210,7 @@ scenario.nodeWith {
       assert status == 0, output
       assert record("solo", "lease")["target"] == "blue"
       print("PrivatePIDs of blue :: " + machine.succeed("systemctl show -P PrivatePIDs " + unit("solo", "lease", "blue")))
+      wait_for_log("solo", "lease", "blue v1 host mounts EPERM")
       settled("solo", "lease")
 
   with subtest("steady: a crash brings back the target, a reboot starts only it"):
@@ -424,6 +425,8 @@ scenario.nodeWith {
       assert status == 0, output
       settled(sealed, "lease")
       wait_for_log(sealed, "lease", "blue c1 active")
+      wait_for_log(sealed, "lease", "blue c1 host mounts EPERM")
+      assert log_count(sealed, "lease", "joins the host") == 0
       user = owner("blue")
       assert user[1].startswith("_du"), user
       machine.succeed(f"systemctl show -P RootDirectory {unit(sealed, 'lease', 'blue')} | grep -Fx /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')}")

@@ -70,7 +70,12 @@ let
         if file.startswith(f"cix-{name}-") or file.startswith(f"cix-{name}."):
             linked.add(file)
             target = os.readlink(f"/run/systemd/system/{file}")
-            if not target.startswith(f"{active}/units/"):
+            # An instance links the generation that its record names for it.
+            home = active
+            if units.get(file, {}).get("kind") == "instance":
+                place = json.load(open(f"/var/lib/cix-compose/{name}/instances/{units[file]['service']}.json"))["main"]
+                home = place["generation"].get(file.rsplit("@", 1)[1].removesuffix(".service"), active)
+            if not target.startswith(f"{home}/units/"):
                 problems.append(f"{file} links {target}")
     if linked != set(units):
         problems.append(f"linked and active differ in {sorted(linked ^ set(units))}")
