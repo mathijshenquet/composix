@@ -560,8 +560,10 @@ scenario.nodeWith {
       assert status != 0 and "lease did not say READY within 3s" in output, output
       assert record("start", "lease")["candidate"] == "green"
       # A target is ordered after what it wants, so a blocking start would wait for READY.
+      green = machine.succeed(f"systemctl show -P MainPID {unit('start', 'lease', 'green')}").strip()
       machine.succeed("systemctl start --no-block cix-start.target")
-      time.sleep(2)
+      machine.wait_until_succeeds("systemctl list-jobs --no-legend | grep -q 'cix-start.target *start *waiting'", timeout=30)
+      assert machine.succeed(f"systemctl show -P MainPID {unit('start', 'lease', 'green')}").strip() == green
       assert log_count("start", "lease", "green s2 starts candidate") == 1
       assert record("start", "lease")["candidate"] == "green"
       # The change that this cix up left open still completes at READY.
