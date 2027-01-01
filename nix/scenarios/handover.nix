@@ -182,8 +182,20 @@ scenario.nodeWith {
   def up_in_background(file):
       machine.succeed(f"rm -f /tmp/{file}.rc; (" + env + f"cix up /tmp/scenario/{file}.json > /tmp/{file}.log 2>&1; echo $? > /tmp/{file}.rc) > /dev/null 2>&1 &")
 
+  def diagnose(file=None):
+      print("DIAGNOSIS :: " + machine.execute(
+          "head -50 /var/lib/cix-compose/*/instances/*.json /run/cix-compose/*/instances/*.runs /run/cix-compose/*.json "
+          + (f"/tmp/{file}.log " if file else "")
+          + "; tail -20 /var/lib/cix-*/var/lib/lease/log; ps -ef | grep '[c]ix '; systemctl list-jobs --no-pager"
+          + "; journalctl --no-pager -n 60 -u 'cix-*@*' -t cix"
+      )[1])
+
   def background_result(file):
-      machine.wait_until_succeeds(f"test -e /tmp/{file}.rc", timeout=120)
+      try:
+          machine.wait_until_succeeds(f"test -e /tmp/{file}.rc", timeout=120)
+      except Exception:
+          diagnose(file)
+          raise
       return int(machine.succeed(f"cat /tmp/{file}.rc")), machine.succeed(f"cat /tmp/{file}.log")
 
   def state(composite, service):
@@ -205,7 +217,11 @@ scenario.nodeWith {
       return machine.succeed(f"readlink -f /var/lib/cix-compose/{composite}/active").strip()
 
   def wait_for_log(composite, service, pattern, count=1):
-      machine.wait_until_succeeds(f"test $(grep -cE '{pattern}' {state(composite, service)}/log) -ge {count}", timeout=90)
+      try:
+          machine.wait_until_succeeds(f"test $(grep -cE '{pattern}' {state(composite, service)}/log) -ge {count}", timeout=90)
+      except Exception:
+          diagnose()
+          raise
 
   def log_count(composite, service, pattern):
       return int(machine.succeed(f"grep -cE '{pattern}' {state(composite, service)}/log || true").strip() or 0)
