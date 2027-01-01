@@ -183,12 +183,19 @@ scenario.nodeWith {
       machine.succeed(f"rm -f /tmp/{file}.rc; (" + env + f"cix up /tmp/scenario/{file}.json > /tmp/{file}.log 2>&1; echo $? > /tmp/{file}.rc) > /dev/null 2>&1 &")
 
   def diagnose(file=None):
-      print("DIAGNOSIS :: " + machine.execute(
-          "head -50 /var/lib/cix-compose/*/instances/*.json /run/cix-compose/*/instances/*.runs /run/cix-compose/*.json "
-          + (f"/tmp/{file}.log " if file else "")
-          + "; tail -20 /var/lib/cix-*/var/lib/lease/log; ps -ef | grep '[c]ix '; systemctl list-jobs --no-pager"
-          + "; for u in $(systemctl list-units --all --no-legend --plain 'cix-*@*' | awk '{ print $1 }'); do systemctl cat $u | grep -E '^(Exec|User|Dynamic)'; journalctl --no-pager -n 40 -u $u; done"
-      )[1])
+      commands = [
+          "ps -ef | grep -v ' \\[' | tail -40",
+          "ls -la /tmp",
+          "head -50 /var/lib/cix-compose/*/instances/*.json /run/cix-compose/*/instances/*.runs",
+          "cat /run/cix-compose/*.json",
+          "tail -20 /var/lib/cix-*/var/lib/lease/log",
+          "systemctl list-jobs --no-pager",
+      ]
+      if file:
+          commands.append(f"cat /tmp/{file}.log")
+      for command in commands:
+          status, output = machine.execute(command + " 2>&1", timeout=20)
+          print(f"DIAGNOSIS {command} :: [{status}]\n{output}")
 
   def background_result(file):
       try:
