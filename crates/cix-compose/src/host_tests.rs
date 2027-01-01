@@ -411,6 +411,59 @@ fn an_up_whose_commit_fails_after_active_moved_commits_nothing_older() {
 
 #[test]
 #[ignore = "a host test: scripts/host-tests.sh"]
+fn an_up_whose_services_took_over_waits_for_the_commit_at_most_within() {
+    reset();
+    let pair = |n: u32, a: &str| {
+        let mut entries = Vec::new();
+        for colour in ["blue", "green"] {
+            entries.push((format!("cix-w-a@{colour}.service"), "a", a.to_owned()));
+            entries.push((format!("cix-w-b@{colour}.service"), "b", "same".to_owned()));
+        }
+        let entries = entries
+            .iter()
+            .map(|(name, service, text)| (name.as_str(), "instance", *service, text.as_str()))
+            .collect::<Vec<_>>();
+        generation(n, &entries)
+    };
+    let (one, two) = (pair(1, "one"), pair(2, "two"));
+    active(&one, &[&one]);
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    running_of("a", &[("blue", true), ("green", false)]);
+    // b did not change; its target runs but has not said READY again, as after a crash.
+    running_of("b", &[("blue", false)]);
+    let candidate = place("blue", Some("green"), &[("blue", &one), ("green", &two)]);
+    instances::write_record(COMPOSITE, "a", &candidate).unwrap();
+    instances::write_record(COMPOSITE, "b", &place("blue", None, &[("blue", &two)])).unwrap();
+    let manifest = activation::load_manifest(&two).unwrap();
+    let goal = two.clone();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = crate::runtime::watch_handovers(
+            COMPOSITE,
+            &goal,
+            &manifest,
+            &BTreeSet::from(["a".to_owned()]),
+        );
+        done.send(result).unwrap();
+    });
+    say_ready_of("a", "green");
+    let said = finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the up ends once within has passed after the last took over")
+        .unwrap_err();
+    assert!(
+        format!("{said:#}").contains(
+            "a took over, and the commit of w waits for blue of b to say READY; the change stays open"
+        ),
+        "{said:#}"
+    );
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(one));
+    say_ready_of("b", "blue");
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
 fn a_rollback_that_meets_ready_goes_back_one_version() {
     reset();
     let (one, two, three) = three();

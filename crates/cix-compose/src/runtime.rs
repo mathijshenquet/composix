@@ -197,6 +197,7 @@ pub(crate) fn watch_handovers(
     }
     let started = std::time::Instant::now();
     let mut announced = false;
+    let mut all_took_over = None;
     loop {
         let mut waiting = Vec::new();
         let mut exited = Vec::new();
@@ -220,12 +221,28 @@ pub(crate) fn watch_handovers(
             if active_generation(name)?.as_deref() == Some(goal) {
                 return Ok(());
             }
+            // The commit also waits for the targets that this up did not change.
+            let since = *all_took_over.get_or_insert_with(std::time::Instant::now);
+            let longest = limits.values().max().copied().unwrap_or_default();
+            if since.elapsed() > longest {
+                let took_over = took_over.join(", ");
+                let targets = not_ready(name)?;
+                if targets.is_empty() {
+                    bail!(
+                        "{took_over} took over, but the commit of {name} did not come within {}; the change stays open, and the next cix up commits it",
+                        cix_manifest::format_duration(longest)
+                    );
+                }
+                bail!(
+                    "{took_over} took over, and the commit of {name} waits for {} to say READY; the change stays open, so that READY still commits it",
+                    targets.join(", ")
+                );
+            }
             // The hook of the last READY commits, or whoever holds the lock does as it
             // lets go; a commit that failed in the hook is tried here once more.
             if let Some(_composite) = Lock::try_composite(name)? {
                 let _host = Lock::host()?;
                 activation::complete(&Layout::system(), name)?;
-                continue;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
@@ -290,6 +307,20 @@ pub(crate) fn watch_handovers(
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+/// The targets whose current run has not said READY, as `blue of b`.
+fn not_ready(name: &str) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    for (service, place) in instances::records(name)? {
+        let ready = instances::runs(name, &service)?
+            .get(&place.target)
+            .is_some_and(|run| run.ready);
+        if !ready {
+            targets.push(format!("{} of {service}", place.target));
+        }
+    }
+    Ok(targets)
 }
 
 fn names(services: &[(&String, String)]) -> String {
