@@ -17,6 +17,11 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
     systemd.packages = [ cfg.package ];
-    systemd.services.cix-boot.wantedBy = [ "multi-user.target" ];
+    systemd.services.cix-boot = {
+      wantedBy = [ "multi-user.target" ];
+      # A switch that updates cix would otherwise start again what an operator
+      # stopped, or what exited.
+      restartIfChanged = false;
+    };
   };
 }

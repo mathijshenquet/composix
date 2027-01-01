@@ -58,11 +58,11 @@ scenario.node ''
   generation_one = consistent("failedup")
   machine.succeed("test -z \"$(find /etc/systemd/system -name 'cix-failedup*')\"")
 
-  # A failed up returns to the units that ran before; profile and active stay.
+  # A failed up returns to the active generation, which stays.
   status, output = up("broken")
   print(output)
   assert status != 0
-  assert "returned to the units that ran before" in output
+  assert "returned to the active generation" in output
   assert "cix-failedup-api.service" in output
   serves(18080, "v1:PONG")
   assert consistent("failedup") == generation_one
@@ -114,10 +114,9 @@ scenario.node ''
   serves(18080, "v1:PONG")
   assert consistent("failedup") == generation_one
 
-  # A kill between the move of the profile and the move of active: active is what counts.
-  print(machine.succeed("ls -l /nix/var/nix/profiles/ | grep cix-compose-failedup"))
-  number = machine.succeed("for link in /nix/var/nix/profiles/cix-compose-failedup-*-link; do test \"$(readlink -f $link)\" = " + generation_two + " && echo $link; done | sed 's/.*-\\([0-9]*\\)-link$/\\1/' | sort -n | tail -1").strip()
-  machine.succeed("nix-env -p /nix/var/nix/profiles/cix-compose-failedup --switch-generation " + number)
+  # The Nix profile does not count: diff compares with active, and rollback reads
+  # the history of what was active, in which v1 is the oldest.
+  machine.succeed("nix-env -p /nix/var/nix/profiles/cix-compose-failedup --set " + generation_two)
   machine.succeed("test \"$(readlink -f /nix/var/nix/profiles/cix-compose-failedup)\" = " + generation_two)
   machine.succeed(env + "cix compose diff /tmp/scenario/v1/compose.json | grep -Fx 'no changes'")
   status, output = machine.execute(env + "cix rollback failedup 2>&1")
@@ -128,10 +127,11 @@ scenario.node ''
   repaired = consistent("failedup")
   assert repaired == generation_one
 
-  # Prune never drops the active generation, and the GC keeps it.
+  # Prune keeps the newest generation and the active one, and the GC keeps them.
   machine.succeed(env + "cix prune failedup --keep 1")
   machine.succeed("test -d /var/lib/cix-compose/gcroots/failedup/$(basename " + repaired + ")")
-  machine.succeed("test $(ls /var/lib/cix-compose/gcroots/failedup | wc -l) = 1")
+  machine.succeed("test $(ls /var/lib/cix-compose/gcroots/failedup | wc -l) = 2")
+  assert machine.succeed("cat /var/lib/cix-compose/failedup/generations").split() == [generation_one, generation_two]
   machine.succeed("nix-store --gc > /dev/null")
   machine.succeed("test -e " + repaired)
   machine.succeed("systemctl restart cix-failedup-api.service")

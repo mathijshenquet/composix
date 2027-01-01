@@ -1,10 +1,10 @@
-//! Host-side state of composites: the host-wide lock, the `active` generation,
-//! Nix profiles and GC roots, and the commands cix runs against the host.
+//! Host-side state of composites: the locks, the `active` generation, its
+//! history and GC roots, and the commands cix runs against the host.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Output},
     time::Duration,
@@ -94,15 +94,6 @@ pub(crate) fn active_generation(name: &str) -> Result<Option<PathBuf>> {
     resolve_link(&active_path(name))
 }
 
-/// `active` is itself an indirect GC root; `nix-store --add-root` replaces the
-/// link with a rename, so a reader never sees it missing.
-pub(crate) fn set_active(name: &str, generation: &Path) -> Result<()> {
-    let path = active_path(name);
-    fs::create_dir_all(composite_directory(name))
-        .with_context(|| format!("creating {}", composite_directory(name).display()))?;
-    add_gc_root(&path, generation)
-}
-
 pub(crate) fn clear_active(name: &str) -> Result<()> {
     let path = active_path(name);
     match fs::remove_file(&path) {
@@ -143,123 +134,94 @@ fn resolve_link(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-pub(crate) fn profile_path(name: &str) -> PathBuf {
-    Path::new(PROFILE_DIRECTORY).join(format!("cix-compose-{name}"))
-}
-
 fn profile_text(name: &str) -> String {
-    profile_path(name).to_string_lossy().into_owned()
+    Path::new(PROFILE_DIRECTORY)
+        .join(format!("cix-compose-{name}"))
+        .to_string_lossy()
+        .into_owned()
 }
 
-pub(crate) fn current_generation(name: &str) -> Result<Option<PathBuf>> {
-    resolve_link(&profile_path(name))
+fn history_path(name: &str) -> PathBuf {
+    composite_directory(name).join("generations")
 }
 
-/// The generation to compare with and to manage: what is active, else the
-/// profile's current one (a composite that is down).
-pub(crate) fn active_or_current_generation(name: &str) -> Result<Option<PathBuf>> {
+/// The generations of composite `name` in the order they became active,
+/// oldest first. Rollback reads this, not the Nix profile, which
+/// `nix-collect-garbage -d` trims.
+pub(crate) fn history(name: &str) -> Result<Vec<PathBuf>> {
+    let path = history_path(name);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text.lines().map(PathBuf::from).collect()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn write_history(name: &str, generations: &[PathBuf]) -> Result<()> {
+    let text = generations
+        .iter()
+        .map(|generation| format!("{}\n", generation.display()))
+        .collect::<String>();
+    write_durably(&history_path(name), text.as_bytes())
+}
+
+/// The generation that `active` names, else the newest one: what `down
+/// --purge` and `clean` manage for a composite that is down.
+pub(crate) fn active_or_latest_generation(name: &str) -> Result<Option<PathBuf>> {
     match active_generation(name)? {
         Some(generation) => Ok(Some(generation)),
-        None => current_generation(name),
+        None => Ok(history(name)?.pop()),
     }
 }
 
-pub(crate) struct ProfileGenerations {
-    pub(crate) current: Option<u64>,
-    pub(crate) paths: BTreeMap<u64, PathBuf>,
-}
-
-/// Reads the profile's `cix-compose-<name>-<N>-link` entries directly rather
-/// than parsing `nix-env --list-generations`.
-pub(crate) fn profile_generations(name: &str) -> Result<ProfileGenerations> {
-    profile_generations_in(Path::new(PROFILE_DIRECTORY), name)
-}
-
-fn profile_generations_in(directory: &Path, name: &str) -> Result<ProfileGenerations> {
-    let prefix = format!("cix-compose-{name}-");
-    let mut paths = BTreeMap::new();
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(ProfileGenerations {
-                current: None,
-                paths,
-            })
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("listing {}", directory.display()))
-        }
-    };
-    for entry in entries {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(number) = file_name
-            .to_str()
-            .and_then(|file| generation_number(file, &prefix))
-        else {
-            continue;
-        };
-        if let Some(path) = resolve_link(&entry.path())? {
-            paths.insert(number, path);
-        }
-    }
-    let current = match fs::read_link(directory.join(format!("cix-compose-{name}"))) {
-        Ok(target) => target
-            .file_name()
-            .and_then(|file| file.to_str())
-            .and_then(|file| generation_number(file, &prefix)),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("reading composite profile link"),
-    };
-    Ok(ProfileGenerations { current, paths })
-}
-
-fn generation_number(file: &str, prefix: &str) -> Option<u64> {
-    let digits = file.strip_prefix(prefix)?.strip_suffix("-link")?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
-}
-
-/// The newest profile generation older than the one that names `reference`
-/// (the current one if several do) whose path differs from it.
+/// The newest generation before the last time `reference` became active
+/// whose path differs from it.
 pub(crate) fn generation_before<'a>(
-    generations: &'a ProfileGenerations,
+    generations: &'a [PathBuf],
     reference: &Path,
-) -> Option<(&'a u64, &'a PathBuf)> {
-    let naming = generations
-        .paths
+) -> Option<&'a PathBuf> {
+    let from = generations.iter().rposition(|path| path == reference)?;
+    generations[..from]
         .iter()
-        .filter(|(_, path)| path.as_path() == reference)
-        .map(|(number, _)| *number)
-        .collect::<Vec<_>>();
-    let from = generations
-        .current
-        .filter(|current| naming.contains(current))
-        .or_else(|| naming.last().copied())?;
-    generations
-        .paths
-        .range(..from)
         .rev()
-        .find(|(_, path)| path.as_path() != reference)
+        .find(|path| path.as_path() != reference)
 }
 
-pub(crate) fn set_profile(name: &str, generation: &Path) -> Result<()> {
-    if current_generation(name)?.as_deref() == Some(generation) {
-        return Ok(());
+/// Makes `generation` active, records it in the history unless it is active
+/// already, and points the Nix profile at it for operators who look there.
+/// The store is synced first, so that a power cut cannot leave `active` on
+/// files that never reached the disk.
+pub(crate) fn commit_active(name: &str, generation: &Path, append: bool) -> Result<()> {
+    command("sync", &["-f", "/nix/store"])?;
+    fs::create_dir_all(composite_directory(name))
+        .with_context(|| format!("creating {}", composite_directory(name).display()))?;
+    if append && active_generation(name)?.as_deref() != Some(generation) {
+        let mut generations = history(name)?;
+        generations.push(generation.to_path_buf());
+        write_history(name, &generations)?;
     }
-    let generation = generation.to_string_lossy().into_owned();
+    add_gc_root(&active_path(name), generation)?;
+    command("sync", &["-f", STATE_DIRECTORY])?;
+    let generation = generation.to_string_lossy();
     nix_env(&["-p", &profile_text(name), "--set", &generation])
 }
 
-pub(crate) fn switch_profile(name: &str, number: u64) -> Result<()> {
-    nix_env(&[
-        "-p",
-        &profile_text(name),
-        "--switch-generation",
-        &number.to_string(),
-    ])
+/// Replaces `path` with `contents` so that a power cut leaves either the old
+/// or the new file, never an empty one.
+pub(crate) fn write_durably(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("state file has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating a temporary file in {}", parent.display()))?;
+    temporary.write_all(contents)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("saving {}", path.display()))?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn generation_root_directory(name: &str, generation: &Path) -> Result<PathBuf> {
@@ -289,15 +251,18 @@ pub(crate) fn register_generation_gc_roots(
     Ok(())
 }
 
-/// Drops the GC roots of a generation that neither the profile nor `active`
-/// names, as after a failed `up`.
-pub(crate) fn drop_unreferenced_gc_roots(name: &str, generation: &Path) -> Result<()> {
-    let referenced = profile_generations(name)?
-        .paths
-        .values()
-        .any(|path| path == generation)
-        || active_generation(name)?.as_deref() == Some(generation);
-    if referenced {
+/// Drops the GC roots of a generation that neither the history, `active`, nor
+/// `in_use` (what is linked or an open change names) still needs, as after a
+/// failed first `up`.
+pub(crate) fn drop_unreferenced_gc_roots(
+    name: &str,
+    generation: &Path,
+    in_use: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    if in_use.contains(generation)
+        || history(name)?.iter().any(|path| path == generation)
+        || active_generation(name)?.as_deref() == Some(generation)
+    {
         return Ok(());
     }
     remove_tree(&generation_root_directory(name, generation)?)?;
@@ -334,29 +299,19 @@ fn add_gc_root(link: &Path, store_path: &Path) -> Result<()> {
     nix_store(&["--add-root", link, "--indirect", "--realise", store_path])
 }
 
-/// Which profile generations `prune` deletes: all but the newest `keep`, the
-/// current one, and the one that is active.
-pub(crate) fn generations_to_drop(
-    generations: &ProfileGenerations,
-    active: Option<&Path>,
+/// The history `prune` keeps: the newest `keep` entries, and every entry that
+/// names a generation in `protected`.
+pub(crate) fn pruned_history(
+    generations: &[PathBuf],
+    protected: &BTreeSet<PathBuf>,
     keep: usize,
-) -> Vec<u64> {
-    let newest = generations
-        .paths
-        .keys()
-        .rev()
-        .take(keep)
-        .copied()
-        .collect::<BTreeSet<_>>();
+) -> Vec<PathBuf> {
+    let first_kept = generations.len().saturating_sub(keep);
     generations
-        .paths
         .iter()
-        .filter(|(number, path)| {
-            !newest.contains(number)
-                && generations.current != Some(**number)
-                && active != Some(path.as_path())
-        })
-        .map(|(number, _)| *number)
+        .enumerate()
+        .filter(|(index, path)| *index >= first_kept || protected.contains(*path))
+        .map(|(_, path)| path.clone())
         .collect()
 }
 
@@ -365,66 +320,52 @@ pub(crate) struct Pruned {
     pub(crate) roots: usize,
 }
 
-pub(crate) fn prune_composite(name: &str, keep: usize) -> Result<Pruned> {
-    let generations = profile_generations(name)?;
-    let active = active_generation(name)?;
-    let drop = generations_to_drop(&generations, active.as_deref(), keep);
-    if !drop.is_empty() {
-        let mut arguments = vec![
-            "-p".to_owned(),
-            profile_text(name),
-            "--delete-generations".to_owned(),
-        ];
-        arguments.extend(drop.iter().map(u64::to_string));
-        nix_env(&arguments.iter().map(String::as_str).collect::<Vec<_>>())?;
+/// Shortens the history to the newest `keep` generations and drops the GC
+/// roots of every other one, never of `active` or of one in `in_use`.
+pub(crate) fn prune_composite(
+    name: &str,
+    keep: usize,
+    in_use: &BTreeSet<PathBuf>,
+) -> Result<Pruned> {
+    let generations = history(name)?;
+    let mut protected = in_use.clone();
+    protected.extend(active_generation(name)?);
+    let kept = pruned_history(&generations, &protected, keep);
+    if kept.len() != generations.len() {
+        write_history(name, &kept)?;
     }
-    let kept = generations
-        .paths
+    if Path::new(&profile_text(name)).exists() {
+        nix_env(&["-p", &profile_text(name), "--delete-generations", "old"])?;
+    }
+    let kept_names = kept
         .iter()
-        .filter(|(number, _)| !drop.contains(number))
-        .filter_map(|(_, path)| path.file_name().map(|name| name.to_owned()))
-        .chain(
-            active
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(|name| name.to_owned()),
-        )
+        .chain(&protected)
+        .filter_map(|path| path.file_name().map(ToOwned::to_owned))
         .collect::<BTreeSet<_>>();
     let directory = Path::new(GC_ROOT_DIRECTORY).join(name);
     let mut roots = 0;
     if let Ok(entries) = fs::read_dir(&directory) {
         for entry in entries {
             let entry = entry?;
-            if !kept.contains(&entry.file_name()) {
+            if !kept_names.contains(&entry.file_name()) {
                 remove_tree(&entry.path())?;
                 roots += 1;
             }
         }
     }
     Ok(Pruned {
-        generations: drop.len(),
+        generations: generations.len() - kept.len(),
         roots,
     })
 }
 
-/// Composites with a profile or GC roots, for `prune` without a name.
+/// Composites with GC roots or state, for `prune` without a name.
 pub(crate) fn known_composites() -> Result<Vec<String>> {
     let mut names = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(GC_ROOT_DIRECTORY) {
-        for entry in entries {
-            if let Some(name) = entry?.file_name().to_str() {
-                names.insert(name.to_owned());
-            }
-        }
-    }
-    if let Ok(entries) = fs::read_dir(PROFILE_DIRECTORY) {
-        for entry in entries {
-            let file_name = entry?.file_name();
-            let Some(file) = file_name.to_str() else {
-                continue;
-            };
-            if let Some(name) = file.strip_prefix("cix-compose-") {
-                if !name.ends_with("-link") {
+    for directory in [GC_ROOT_DIRECTORY, STATE_DIRECTORY] {
+        if let Ok(entries) = fs::read_dir(directory) {
+            for entry in entries {
+                if let Some(name) = entry?.file_name().to_str() {
                     names.insert(name.to_owned());
                 }
             }
@@ -432,8 +373,22 @@ pub(crate) fn known_composites() -> Result<Vec<String>> {
     }
     Ok(names
         .into_iter()
-        .filter(|name| validate_composite_name(name).is_ok())
+        .filter(|name| name != "gcroots" && validate_composite_name(name).is_ok())
         .collect())
+}
+
+/// Whether this is NixOS with `users.mutableUsers = false`, read from the
+/// description of users and groups that its activation script applies.
+pub(crate) fn users_are_immutable() -> bool {
+    let Ok(script) = fs::read_to_string("/run/current-system/activate") else {
+        return false;
+    };
+    script
+        .split_whitespace()
+        .find(|word| word.starts_with("/nix/store/") && word.ends_with("-users-groups.json"))
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|value| value["mutableUsers"] == false)
 }
 
 pub(crate) fn validate_composite_name(name: &str) -> Result<()> {
@@ -459,14 +414,6 @@ pub(crate) fn require_root(operation: &str) -> Result<()> {
 
 pub(crate) fn systemctl(arguments: &[&str]) -> Result<()> {
     command("systemctl", arguments).map(|_| ())
-}
-
-pub(crate) fn systemctl_is_active(unit: &str) -> Result<bool> {
-    let output = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .output()
-        .context("invoking systemctl is-active")?;
-    Ok(output.status.success())
 }
 
 /// The named properties of each unit, in one `systemctl show` call.
@@ -541,7 +488,7 @@ pub(crate) fn nix_env(arguments: &[&str]) -> Result<()> {
     with_default_profile_fallback("nix-env", arguments)
 }
 
-fn nix_store(arguments: &[&str]) -> Result<()> {
+pub(crate) fn nix_store(arguments: &[&str]) -> Result<()> {
     with_default_profile_fallback("nix-store", arguments)
 }
 
@@ -586,59 +533,18 @@ pub(crate) fn command(program: &str, arguments: &[&str]) -> Result<Output> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
-
     use super::*;
-
-    #[test]
-    fn profile_generations_ignore_composites_with_a_longer_name() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = directory.path().join("store");
-        for generation in ["one", "two", "other"] {
-            fs::create_dir_all(store.join(generation)).unwrap();
-        }
-        let profiles = directory.path().join("profiles");
-        fs::create_dir(&profiles).unwrap();
-        symlink(store.join("one"), profiles.join("cix-compose-a-1-link")).unwrap();
-        symlink(store.join("two"), profiles.join("cix-compose-a-2-link")).unwrap();
-        symlink(store.join("other"), profiles.join("cix-compose-a-2-3-link")).unwrap();
-        symlink("cix-compose-a-1-link", profiles.join("cix-compose-a")).unwrap();
-
-        let generations = profile_generations_in(&profiles, "a").unwrap();
-        assert_eq!(generations.current, Some(1));
-        assert_eq!(
-            generations.paths.keys().copied().collect::<Vec<_>>(),
-            [1, 2]
-        );
-        assert_eq!(
-            profile_generations_in(&profiles, "a-2").unwrap().current,
-            None
-        );
-    }
 
     #[test]
     fn rollback_goes_to_the_version_before_the_active_one() {
         let path = |name: &str| PathBuf::from(format!("/nix/store/{name}"));
-        let generations = ProfileGenerations {
-            current: Some(4),
-            paths: BTreeMap::from([
-                (1, path("g1")),
-                (2, path("g2")),
-                (3, path("g3")),
-                (4, path("g3")),
-                (5, path("g4")),
-            ]),
-        };
-        assert_eq!(
-            generation_before(&generations, &path("g3")),
-            Some((&2, &path("g2")))
-        );
-        assert_eq!(
-            generation_before(&generations, &path("g4")),
-            Some((&4, &path("g3")))
-        );
-        assert_eq!(generation_before(&generations, &path("g1")), None);
-        assert_eq!(generation_before(&generations, &path("g9")), None);
+        let history = [path("g1"), path("g2"), path("g3"), path("g3"), path("g4")];
+        assert_eq!(generation_before(&history, &path("g3")), Some(&path("g2")));
+        assert_eq!(generation_before(&history, &path("g4")), Some(&path("g3")));
+        assert_eq!(generation_before(&history, &path("g1")), None);
+        assert_eq!(generation_before(&history, &path("g9")), None);
+        let returned = [path("g1"), path("g2"), path("g1")];
+        assert_eq!(generation_before(&returned, &path("g1")), Some(&path("g2")));
     }
 
     #[test]
@@ -650,25 +556,19 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_the_newest_the_current_and_the_active_generation() {
-        let paths = (1..=6)
-            .map(|number| (number, PathBuf::from(format!("/nix/store/g{number}"))))
-            .collect::<BTreeMap<_, _>>();
-        let generations = ProfileGenerations {
-            current: Some(3),
-            paths,
-        };
+    fn prune_keeps_the_newest_and_every_protected_generation() {
+        let history = (1..=6)
+            .map(|number| PathBuf::from(format!("/nix/store/g{number}")))
+            .collect::<Vec<_>>();
+        let protected = BTreeSet::from([history[0].clone(), history[2].clone()]);
         assert_eq!(
-            generations_to_drop(&generations, Some(Path::new("/nix/store/g1")), 2),
-            [2, 4]
+            pruned_history(&history, &protected, 2),
+            [&history[0], &history[2], &history[4], &history[5]].map(Clone::clone)
         );
+        assert_eq!(pruned_history(&history, &BTreeSet::new(), 10), history);
         assert_eq!(
-            generations_to_drop(&generations, None, 10),
-            Vec::<u64>::new()
-        );
-        assert_eq!(
-            generations_to_drop(&generations, Some(Path::new("/nix/store/g6")), 1),
-            [1, 2, 4, 5]
+            pruned_history(&history, &BTreeSet::new(), 0),
+            Vec::<PathBuf>::new()
         );
     }
 }

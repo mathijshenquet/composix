@@ -145,6 +145,33 @@
     }
   ],
   "scenarios": {
+    "scenario-activation-power": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "host-boot",
+      "index-local",
+      "runtime-core",
+      "runtime-directories"
+    ],
+    "scenario-activation-repair": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-activation-restart": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-boot": [
       "compose-core",
       "compose-directories",

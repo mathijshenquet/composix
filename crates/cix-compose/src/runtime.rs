@@ -17,8 +17,8 @@ use crate::{
     cli::CleanWhat,
     generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
     host::{
-        self, active_generation, active_or_current_generation, composite_directory, require_root,
-        systemctl, validate_composite_name, Lock,
+        self, active_generation, composite_directory, require_root, systemctl,
+        validate_composite_name, Lock,
     },
     load_and_check,
     network::PodLease,
@@ -127,18 +127,13 @@ pub fn up(
                 Mode::Transaction,
                 || {
                     save_secret_state(&name, &secret_state)?;
-                    let previous = host::profile_generations(&name)?.current;
-                    host::set_profile(&name, &generation)?;
-                    host::set_active(&name, &generation).inspect_err(|_| {
-                        if let Some(previous) = previous {
-                            let _ = host::switch_profile(&name, previous);
-                        }
-                    })
+                    host::commit_active(&name, &generation, true)
                 },
             )
         });
     if let Err(error) = result {
-        host::drop_unreferenced_gc_roots(&name, &generation)?;
+        let in_use = activation::in_use(&Layout::system(), &name)?;
+        host::drop_unreferenced_gc_roots(&name, &generation, &in_use)?;
         release_ipam(&new_leases)?;
         return Err(error.context(format!("cix up {name} failed")));
     }
@@ -239,13 +234,8 @@ fn secret_state(checked: &crate::CheckResult) -> Result<(SecretState, BTreeSet<S
 }
 
 fn save_secret_state(name: &str, state: &SecretState) -> Result<()> {
-    let path = secret_state_path(name);
-    let parent = path.parent().expect("composite state has parent");
-    fs::create_dir_all(parent).context("creating composite secret state directory")?;
-    let temporary =
-        tempfile::NamedTempFile::new_in(parent).context("creating composite secret state")?;
-    serde_json::to_writer_pretty(temporary.reopen()?, state)?;
-    fs::rename(temporary.path(), path).context("saving composite secret state")
+    host::write_durably(&secret_state_path(name), &serde_json::to_vec_pretty(state)?)
+        .context("saving composite secret state")
 }
 
 fn secret_state_path(name: &str) -> PathBuf {
@@ -270,12 +260,8 @@ fn write_ipam(state: &IpamState) -> Result<()> {
             _ => Ok(()),
         };
     }
-    let parent = path.parent().expect("IPAM path has parent");
-    fs::create_dir_all(parent).context("creating compose IPAM state directory")?;
-    let temporary =
-        tempfile::NamedTempFile::new_in(parent).context("creating temporary compose IPAM state")?;
-    serde_json::to_writer_pretty(temporary.reopen()?, state)?;
-    fs::rename(temporary.path(), path).context("saving compose IPAM state")
+    host::write_durably(path, &serde_json::to_vec_pretty(state)?)
+        .context("saving compose IPAM state")
 }
 
 /// Leases for every egress pod, and the keys of those this run created.
@@ -371,30 +357,29 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
         .unwrap_or_else(HostCapabilities::all_supported)
 }
 
-/// Returns to the generation before the active one; with nothing active, to
-/// the one before the profile's current generation.
+/// Returns to the generation that was active before the active one; with
+/// nothing active, to the one before the newest.
 pub fn rollback(name: &str) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
     let _composite = Lock::composite(name)?;
     let host = Lock::host()?;
-    let generations = host::profile_generations(name)?;
+    let history = host::history(name)?;
     let reference = match active_generation(name)? {
         Some(active) => active,
-        None => generations
-            .current
-            .and_then(|current| generations.paths.get(&current).cloned())
-            .with_context(|| format!("composite {name:?} has no profile to roll back"))?,
+        None => history
+            .last()
+            .cloned()
+            .with_context(|| format!("composite {name:?} has no generation to roll back"))?,
     };
-    let (&number, previous) =
-        host::generation_before(&generations, &reference).with_context(|| {
+    let previous = host::generation_before(&history, &reference)
+        .with_context(|| {
             format!(
                 "composite {name:?} has no generation before {}",
                 reference.display()
             )
-        })?;
-    let previous = previous.clone();
-    let current = generations.current;
+        })?
+        .clone();
     activation::transition(
         &Layout::system(),
         &host,
@@ -402,14 +387,7 @@ pub fn rollback(name: &str) -> Result<()> {
         &previous,
         &BTreeSet::new(),
         Mode::Transaction,
-        || {
-            host::switch_profile(name, number)?;
-            host::set_active(name, &previous).inspect_err(|_| {
-                if let Some(current) = current {
-                    let _ = host::switch_profile(name, current);
-                }
-            })
-        },
+        || host::commit_active(name, &previous, false),
     )
     .with_context(|| format!("cix rollback {name} failed"))?;
     println!("rolled back {name} to {}", previous.display());
@@ -420,12 +398,11 @@ pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
     require_root("cix down")?;
     validate_composite_name(name)?;
     let _composite = Lock::composite(name)?;
-    let _host = Lock::host()?;
     let layout = Layout::system();
-    let generation = active_or_current_generation(name)?;
+    let generation = host::active_or_latest_generation(name)?;
     let links = activation::linked(&layout, name)?;
     if generation.is_none() && links.is_empty() {
-        bail!("composite {name:?} has no profile");
+        bail!("composite {name:?} has no generation");
     }
     let purge_paths = if purge {
         let Some(generation) = &generation else {
@@ -437,13 +414,16 @@ pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
     } else {
         Vec::new()
     };
+    let host = Lock::host()?;
     host::clear_active(name)?;
-    activation::teardown(&layout, name)?;
+    activation::teardown(&layout, &host, name)?;
     if purge {
         remove_owned_paths(&purge_paths)?;
-        println!("stopped {name}; purged cix-owned private and shared role data; profile retained");
+        println!(
+            "stopped {name}; purged cix-owned private and shared role data; generations retained"
+        );
     } else {
-        println!("stopped {name}; profile retained");
+        println!("stopped {name}; generations retained");
     }
     Ok(())
 }
@@ -510,9 +490,10 @@ pub fn prune(name: Option<&str>, keep: usize) -> Result<()> {
     for name in names {
         let _composite = Lock::composite(&name)?;
         let _host = Lock::host()?;
-        let pruned = host::prune_composite(&name, keep)?;
+        let in_use = activation::in_use(&Layout::system(), &name)?;
+        let pruned = host::prune_composite(&name, keep, &in_use)?;
         println!(
-            "pruned {name}: {} profile generations, {} GC-root sets",
+            "pruned {name}: {} generations, {} GC-root sets",
             pruned.generations, pruned.roots
         );
     }
@@ -523,8 +504,9 @@ pub fn prune(name: Option<&str>, keep: usize) -> Result<()> {
 pub fn clean(name: &str, what: CleanWhat) -> Result<()> {
     require_root("cix clean")?;
     validate_composite_name(name)?;
-    let generation = active_or_current_generation(name)?
-        .with_context(|| format!("composite {name:?} has no profile"))?;
+    let _composite = Lock::composite(name)?;
+    let generation = host::active_or_latest_generation(name)?
+        .with_context(|| format!("composite {name:?} has no generation"))?;
     let manifest = load_manifest(&generation)?;
     let (role, systemd_what) = match what {
         CleanWhat::Cache => (Some(crate::directories::DirectoryRole::Cache), "cache"),
