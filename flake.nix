@@ -181,6 +181,7 @@
         scenario-shm = import ./nix/scenarios/shm.nix { inherit pkgs cix; };
         guide-on-a-host = guides.on-a-host;
         guide-without-a-gap = guides.without-a-gap;
+        guide-contract = guides.contract;
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json
           test -L ${withSpecRedis}/etc/redis
