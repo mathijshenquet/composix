@@ -58,4 +58,10 @@ in
 {
   on-a-host = guide "on-a-host" ../../docs/guides/on-a-host.md;
   without-a-gap = guide "without-a-gap" ../../docs/guides/without-a-gap.md;
+  # The program of without-a-gap against the contract of CIP-116, without cix or a VM.
+  contract = pkgs.runCommand "guide-contract" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    install -D -m 644 ${../../docs/guides/without-a-gap.md} docs/guides/without-a-gap.md
+    python3 ${./contract.py}
+    touch "$out"
+  '';
 }
