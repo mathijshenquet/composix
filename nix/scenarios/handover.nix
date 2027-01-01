@@ -180,7 +180,8 @@ scenario.nodeWith {
       return machine.execute(env + "cix up /tmp/scenario/" + file + ".json 2>&1")
 
   def up_in_background(file):
-      machine.succeed(f"rm -f /tmp/{file}.rc; (" + env + f"cix up /tmp/scenario/{file}.json > /tmp/{file}.log 2>&1; echo $? > /tmp/{file}.rc) > /dev/null 2>&1 &")
+      # The driver runs each command with set -e, which the subshell would inherit.
+      machine.succeed(f"rm -f /tmp/{file}.rc; (set +e; " + env + f"cix up /tmp/scenario/{file}.json > /tmp/{file}.log 2>&1; echo $? > /tmp/{file}.rc) > /dev/null 2>&1 &")
 
   def diagnose(file=None):
       commands = [
