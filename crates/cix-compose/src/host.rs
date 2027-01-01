@@ -19,32 +19,65 @@ pub(crate) const STATE_DIRECTORY: &str = "/var/lib/cix-compose";
 const GC_ROOT_DIRECTORY: &str = "/var/lib/cix-compose/gcroots";
 const LOCK_PATH: &str = "/run/cix-compose.lock";
 
-/// Held for the whole of `up`, `down`, `rollback`, `activate` and `prune`; the
-/// kernel drops the lock when the process dies, so a killed run never wedges it.
-pub(crate) struct HostLock {
-    _file: File,
+const COMPOSITE_LOCK_DIRECTORY: &str = "/run/cix-compose";
+
+/// An exclusive `flock`. The kernel drops it when the process dies, so a killed
+/// run never wedges one.
+///
+/// Two kinds, always taken in this order: a composite's lock for the whole of
+/// a command on it, and the host lock only while links, records and shared
+/// state change, so that one composite's wait for its services holds up no
+/// other composite.
+pub(crate) struct Lock {
+    file: File,
+    path: PathBuf,
 }
 
-impl HostLock {
-    pub(crate) fn acquire() -> Result<Self> {
+impl Lock {
+    pub(crate) fn host() -> Result<Self> {
+        Self::acquire(PathBuf::from(LOCK_PATH), "another cix operation")
+    }
+
+    pub(crate) fn composite(name: &str) -> Result<Self> {
+        fs::create_dir_all(COMPOSITE_LOCK_DIRECTORY)
+            .with_context(|| format!("creating {COMPOSITE_LOCK_DIRECTORY}"))?;
+        Self::acquire(
+            Path::new(COMPOSITE_LOCK_DIRECTORY).join(format!("{name}.lock")),
+            &format!("another cix operation on {name}"),
+        )
+    }
+
+    fn acquire(path: PathBuf, holder: &str) -> Result<Self> {
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(LOCK_PATH)
-            .with_context(|| format!("opening host lock {LOCK_PATH}"))?;
+            .open(&path)
+            .with_context(|| format!("opening lock {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                eprintln!("waiting for another cix operation to finish (lock {LOCK_PATH})");
+                eprintln!("waiting for {holder} to finish (lock {})", path.display());
                 file.lock()
-                    .with_context(|| format!("waiting for host lock {LOCK_PATH}"))?;
+                    .with_context(|| format!("waiting for lock {}", path.display()))?;
             }
             Err(fs::TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {LOCK_PATH}"))
+                return Err(error).with_context(|| format!("locking {}", path.display()))
             }
         }
-        Ok(Self { _file: file })
+        Ok(Self { file, path })
+    }
+
+    /// Runs `wait` without holding this lock, and takes it again afterwards.
+    pub(crate) fn released<T>(&self, wait: impl FnOnce() -> T) -> Result<T> {
+        self.file
+            .unlock()
+            .with_context(|| format!("unlocking {}", self.path.display()))?;
+        let result = wait();
+        self.file
+            .lock()
+            .with_context(|| format!("taking lock {} again", self.path.display()))?;
+        Ok(result)
     }
 }
 
