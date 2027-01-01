@@ -153,6 +153,21 @@ pub struct ComposeService {
     pub restart: Option<Restart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<Box<Limits>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Box<Handover>>,
+}
+
+/// `handover`: two instances, `blue` and `green`, of which the program decides which one is
+/// active (CIP-116).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Handover {
+    /// How long `cix up` waits for the new instance's `READY`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// How long after `READY` an old instance that still runs gets its stop signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retire: Option<String>,
 }
 
 /// `shm`: a size, or `{ "group": ..., "size": ... }` (CIP-115 §3.6).
@@ -477,6 +492,7 @@ fn insert_child(
                 loopback: None,
                 restart: None,
                 limits: None,
+                handover: None,
             }),
         );
         return Ok(());
@@ -644,6 +660,19 @@ fn validate_service(parent: &str, name: &str, service: &ComposeService) -> Resul
     if let Some(stop_timeout) = &service.stop_timeout {
         cix_manifest::parse_duration(stop_timeout)
             .with_context(|| format!("{service_path}.stopTimeout"))?;
+    }
+    if let Some(handover) = &service.handover {
+        if service.schedule.is_some() {
+            bail!(
+                "{service_path}.handover: a scheduled job runs and ends; handover is for a service that keeps running"
+            );
+        }
+        for (field, value) in [("within", &handover.within), ("retire", &handover.retire)] {
+            if let Some(value) = value {
+                cix_manifest::parse_duration(value)
+                    .with_context(|| format!("{service_path}.handover.{field}"))?;
+            }
+        }
     }
     if service.identity.as_deref().is_some_and(str::is_empty) {
         bail!("{service_path}.identity: identity must not be empty");
@@ -1116,6 +1145,33 @@ mod tests {
         .unwrap();
         let error = Lock::load_optional(&path).unwrap_err().to_string();
         assert!(error.contains("paths.web.extra"), "{error}");
+    }
+
+    #[test]
+    fn handover_takes_durations_and_no_schedule() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("compose.json");
+        let parse = |children: &str| {
+            fs::write(
+                &path,
+                format!(r#"{{"cixCompose":1,"name":"x","children":{children}}}"#),
+            )
+            .unwrap();
+            Compose::load(&path)
+        };
+        parse(r#"{"api":{"item":"x:v1","handover":{"within":"10min","retire":"2min"}}}"#).unwrap();
+        let error = parse(r#"{"api":{"item":"x:v1","handover":{"within":"soon"}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("children.api.handover.within"), "{error}");
+        let error = parse(r#"{"job":{"item":"x:v1","schedule":"daily","handover":{}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a scheduled job runs and ends"), "{error}");
+        let error = parse(r#"{"api":{"item":"x:v1","handover":{"after":"1s"}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error:#}");
     }
 
     #[test]

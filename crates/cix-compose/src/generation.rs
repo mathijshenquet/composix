@@ -1100,6 +1100,7 @@ mod tests {
             loopback: None,
             restart: None,
             limits: None,
+            handover: None,
         };
         let worker_declaration = ComposeService {
             item: "worker:v1".into(),
@@ -1117,6 +1118,7 @@ mod tests {
             loopback: None,
             restart: None,
             limits: None,
+            handover: None,
         };
         let edges = BTreeMap::from([(
             "shared".into(),
