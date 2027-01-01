@@ -18,8 +18,18 @@ scenario.node ''
   machine.succeed("test -d /run/cix-alpha-edge-database; test -d /run/cix-beta-edge-database")
   machine.succeed("test ! -e /run/cix-alpha-edge-database/.same-as-beta")
   machine.succeed("cp ${scenario.composeFile "collision" "127.0.0.1:18081" "scenario-api:v1" null} /tmp/scenario/collision.json")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/collision.json")
-  machine.succeed("systemctl is-failed cix-collision-api-http.socket")
+  # A composite whose bind is taken fails, names the socket, leaves nothing of
+  # itself behind, and leaves the one that holds the port alone (CIP-115).
+  since = machine.succeed("systemctl show -p ActiveEnterTimestampMonotonic --value cix-alpha-api.service cix-alpha-api-http.socket")
+  status, output = machine.execute("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/collision.json 2>&1")
+  print(output)
+  assert status != 0 and "cix-collision-api-http.socket" in output
+  machine.succeed("test -z \"$(find /run/systemd/system -name 'cix-collision*')\"")
+  machine.succeed("test -z \"$(systemctl list-units --all --no-legend 'cix-collision*' | awk 'NF { print $1 }')\"")
+  machine.succeed("test ! -e /var/lib/cix-compose/collision/active && test ! -e /run/cix-compose/collision.json")
+  machine.succeed("test ! -e /run/cix-collision-edge-database")
+  assert machine.succeed("systemctl show -p ActiveEnterTimestampMonotonic --value cix-alpha-api.service cix-alpha-api-http.socket") == since
+  machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18081/ | grep -Fx side:PONG")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down alpha; CIX_STATE_DIR=/var/lib/cix-index cix down beta")
   machine.succeed("systemctl reset-failed 'cix-*' || true")
 ''

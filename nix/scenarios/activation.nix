@@ -8,6 +8,8 @@
 # - repair: a command after a killed one returns to `active`, prune and the
 #   garbage collector keep what may run, the host lock is not held while a
 #   person answers, and units from the old layout in /etc are refused;
+# - history: rollback follows the versions that were active, whatever the
+#   history file or the Nix profile holds;
 # - power: a power cut after an up does not leave `active` on empty files.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
@@ -62,6 +64,22 @@ let
     j-extra = compose "j" "18110" "scenario-api:v1" { item = "scenario-api:broken"; port = "18120"; };
     k-v1 = compose "k" "18111" "scenario-api:v1" null;
     k-broken = compose "k" "18111" "scenario-api:v2" { item = "scenario-api:broken"; port = "18121"; };
+    q-v1 = compose "q" "18131" "scenario-api:v1" null;
+    q-v2 = compose "q" "18131" "scenario-api:v2" null;
+    q-v3 = compose "q" "28131" "scenario-api:v1" null;
+    r-v1 = compose "r" "18132" "scenario-api:v1" null;
+    r-v2 = compose "r" "18132" "scenario-api:v2" null;
+    r-v3 = compose "r" "28132" "scenario-api:v1" null;
+    p-v1 = compose "p" "18133" "scenario-api:v1" null;
+    p-v2 = compose "p" "18133" "scenario-api:v2" null;
+    p-v3 = compose "p" "28133" "scenario-api:v1" null;
+    t-v1 = compose "t" "18134" "scenario-api:v1" null;
+    t-v2 = compose "t" "18134" "scenario-api:v2" null;
+    t-v3 = compose "t" "28134" "scenario-api:v1" null;
+    u-v1 = compose "u" "18135" "scenario-api:v1" null;
+    u-v2 = compose "u" "18135" "scenario-api:v2" null;
+    u-v3 = compose "u" "28135" "scenario-api:v1" null;
+    r-v0 = compose "r" "18142" "scenario-api:v2" null;
   };
   setup = ''
     env = "CIX_STATE_DIR=/var/lib/cix-index "
@@ -118,7 +136,7 @@ let
         assert up("a-warm")[0] == 0
         machine.succeed("systemctl stop cix-a.target")
         machine.succeed(env + "cix activate a")
-        machine.fail("systemctl is-active cix-a.target")
+        machine.wait_until_succeeds("test \"$(systemctl show cix-a-api.service -p SubState --value)\" = start-post", timeout=60)
         assert up("a-v2")[0] == 0
         serves("18101", "v2:PONG")
         consistent("a")
@@ -237,6 +255,72 @@ let
     run([repair_that_fails_early, killed_after_commit, prune_keeps_linked, rollback_without_profile, prompt_and_host_lock, old_layout])
   '';
 
+  history = ''
+    def active(name):
+        return machine.succeed("readlink -f /var/lib/cix-compose/" + name + "/active").strip()
+
+    def rollback(name):
+        status, output = sh(env + "cix rollback " + name)
+        print("rollback " + name + ": exit " + str(status) + " :: " + output.replace("\n", " | "))
+        return status
+
+    def up_after_rollback():
+        # Rollback goes to the version that was active before, also after an up.
+        assert up("q-v1")[0] == 0
+        one = active("q")
+        assert up("q-v2")[0] == 0
+        assert rollback("q") == 0
+        assert up("q-v3")[0] == 0
+        assert rollback("q") == 0
+        assert active("q") == one
+
+    def repeated_rollback():
+        # Repeated rollback walks back through every version that was active.
+        seen = []
+        for version in ["r-v0", "r-v1", "r-v2", "r-v1"]:
+            assert up(version)[0] == 0
+            seen.append(active("r"))
+        for expected in [seen[2], seen[1], seen[0]]:
+            assert rollback("r") == 0
+            assert active("r") == expected
+        assert rollback("r") != 0
+
+    def history_from_the_profile():
+        # Without a history file, as after an upgrade, it comes from the profile once.
+        assert up("p-v1")[0] == 0
+        one = active("p")
+        assert up("p-v2")[0] == 0
+        machine.succeed("rm /var/lib/cix-compose/p/generations")
+        assert rollback("p") == 0
+        assert active("p") == one
+
+    def damaged_history():
+        # Lines that name no generation are skipped; nothing restarts for them.
+        assert up("u-v1")[0] == 0
+        assert up("u-v2")[0] == 0
+        machine.succeed("printf '\\377\\376\\n/nix/store/x\\n' >> /var/lib/cix-compose/u/generations")
+        since = machine.succeed("systemctl show -p ActiveEnterTimestampMonotonic --value cix-u-api.service")
+        assert up("u-v2")[0] == 0
+        assert machine.succeed("systemctl show -p ActiveEnterTimestampMonotonic --value cix-u-api.service") == since
+        assert up("u-v3")[0] == 0
+        assert rollback("u") == 0
+        two = active("u")
+        assert machine.succeed("grep -c MESSAGE=v2 " + two + "/units/cix-u-api.service").strip() == "1"
+        # After a rollback, prune keeps what a rollback can reach.
+        machine.succeed(env + "cix prune u --keep 1")
+        assert machine.succeed("cat /var/lib/cix-compose/u/generations").split() == [two]
+        assert rollback("u") != 0
+
+    def profile_that_cannot_move():
+        # The Nix profile is only a mirror: an up that cannot move it succeeds.
+        machine.succeed("mkdir -p /nix/var/nix/profiles/cix-compose-t/x")
+        status, output = up("t-v1")
+        assert status == 0 and "could not point the profile" in output
+        serves("18134", "v1:PONG")
+
+    run([up_after_rollback, repeated_rollback, history_from_the_profile, damaged_history, profile_that_cannot_move])
+  '';
+
   power = ''
     import time
     assert up("f-v1")[0] == 0
@@ -256,5 +340,6 @@ in
 {
   restart = scenario.node (setup + restart);
   repair = scenario.node (setup + repair);
+  history = scenario.node (setup + history);
   power = scenario.nodeWith scenario.moduleConfig (setup + power);
 }

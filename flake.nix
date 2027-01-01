@@ -154,6 +154,13 @@
         scenario-activation-restart = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).restart;
         scenario-activation-repair = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).repair;
         scenario-activation-power = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).power;
+        scenario-activation-history = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).history;
+        scenario-steps-up-kill = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).up-kill;
+        scenario-steps-up-fail = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).up-fail;
+        scenario-steps-repair-kill = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).repair-kill;
+        scenario-steps-repair-fail = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).repair-fail;
+        scenario-steps-broken-kill = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).broken-kill;
+        scenario-steps-broken-fail = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).broken-fail;
         scenario-host-switch = import ./nix/scenarios/host-switch.nix { inherit pkgs cix; };
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json

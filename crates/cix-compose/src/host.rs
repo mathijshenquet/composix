@@ -146,15 +146,66 @@ fn history_path(name: &str) -> PathBuf {
 }
 
 /// The generations of composite `name` in the order they became active,
-/// oldest first. Rollback reads this, not the Nix profile, which
-/// `nix-collect-garbage -d` trims.
+/// oldest first, ending at `active` when one is. Rollback reads this, not the
+/// Nix profile, which `nix-collect-garbage -d` trims; without a file it is
+/// filled once from the profile. Lines that name no generation of this
+/// composite are skipped.
 pub(crate) fn history(name: &str) -> Result<Vec<PathBuf>> {
     let path = history_path(name);
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(text.lines().map(PathBuf::from).collect()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    let recorded = match fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(PathBuf::from)
+            .collect(),
+        Err(error) if error.kind() == ErrorKind::NotFound => profile_generations(name)?,
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut generations = recorded
+        .into_iter()
+        .filter(|generation| is_generation_of(name, generation))
+        .collect::<Vec<_>>();
+    if let Some(active) = active_generation(name)? {
+        match generations
+            .iter()
+            .rposition(|generation| *generation == active)
+        {
+            Some(last) => generations.truncate(last + 1),
+            None => generations.push(active),
+        }
     }
+    Ok(generations)
+}
+
+fn is_generation_of(name: &str, generation: &Path) -> bool {
+    generation.parent() == Some(Path::new("/nix/store"))
+        && generation
+            .file_name()
+            .and_then(|file| file.to_str())
+            .is_some_and(|file| file.ends_with(&format!("-cix-compose-{name}-generation")))
+        && generation.is_dir()
+}
+
+/// The generations of the profile `cix-compose-<name>`, oldest first, as an
+/// older cix recorded them.
+fn profile_generations(name: &str) -> Result<Vec<PathBuf>> {
+    let prefix = format!("cix-compose-{name}-");
+    let mut numbered = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(PROFILE_DIRECTORY) else {
+        return Ok(Vec::new());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let number = entry.file_name().to_str().and_then(|file| {
+            file.strip_prefix(&prefix)?
+                .strip_suffix("-link")?
+                .parse::<u64>()
+                .ok()
+        });
+        if let (Some(number), Ok(path)) = (number, fs::canonicalize(entry.path())) {
+            numbered.insert(number, path);
+        }
+    }
+    Ok(numbered.into_values().collect())
 }
 
 fn write_history(name: &str, generations: &[PathBuf]) -> Result<()> {
@@ -168,42 +219,35 @@ fn write_history(name: &str, generations: &[PathBuf]) -> Result<()> {
 /// The generation that `active` names, else the newest one: what `down
 /// --purge` and `clean` manage for a composite that is down.
 pub(crate) fn active_or_latest_generation(name: &str) -> Result<Option<PathBuf>> {
-    match active_generation(name)? {
-        Some(generation) => Ok(Some(generation)),
-        None => Ok(history(name)?.pop()),
-    }
+    Ok(history(name)?.pop())
 }
 
-/// The newest generation before the last time `reference` became active
-/// whose path differs from it.
-pub(crate) fn generation_before<'a>(
-    generations: &'a [PathBuf],
-    reference: &Path,
-) -> Option<&'a PathBuf> {
-    let from = generations.iter().rposition(|path| path == reference)?;
-    generations[..from]
-        .iter()
-        .rev()
-        .find(|path| path.as_path() != reference)
+/// The index of the newest generation before the last one of `generations`
+/// whose path differs from it: where a rollback goes.
+pub(crate) fn rollback_target(generations: &[PathBuf]) -> Option<usize> {
+    let (last, earlier) = generations.split_last()?;
+    earlier.iter().rposition(|path| path != last)
 }
 
-/// Makes `generation` active, records it in the history unless it is active
-/// already, and points the Nix profile at it for operators who look there.
+/// Writes `history`, which ends at `generation`, and makes `generation`
+/// active; then points the Nix profile at it for operators who look there.
 /// The store is synced first, so that a power cut cannot leave `active` on
 /// files that never reached the disk.
-pub(crate) fn commit_active(name: &str, generation: &Path, append: bool) -> Result<()> {
+pub(crate) fn commit_active(name: &str, generation: &Path, history: &[PathBuf]) -> Result<()> {
     command("sync", &["-f", "/nix/store"])?;
     fs::create_dir_all(composite_directory(name))
         .with_context(|| format!("creating {}", composite_directory(name).display()))?;
-    if append && active_generation(name)?.as_deref() != Some(generation) {
-        let mut generations = history(name)?;
-        generations.push(generation.to_path_buf());
-        write_history(name, &generations)?;
-    }
+    write_history(name, history)?;
     add_gc_root(&active_path(name), generation)?;
     command("sync", &["-f", STATE_DIRECTORY])?;
     let generation = generation.to_string_lossy();
-    nix_env(&["-p", &profile_text(name), "--set", &generation])
+    if let Err(error) = nix_env(&["-p", &profile_text(name), "--set", &generation]) {
+        eprintln!(
+            "warning: could not point the profile {} at {generation}: {error:#}",
+            profile_text(name)
+        );
+    }
+    Ok(())
 }
 
 /// Replaces `path` with `contents` so that a power cut leaves either the old
@@ -450,7 +494,8 @@ pub(crate) fn unit_properties(
 }
 
 /// Ids of the queued or running jobs of `units`.
-pub(crate) fn jobs_of(units: &BTreeSet<String>) -> Result<Vec<String>> {
+/// The queued jobs of `units`, as job id and unit.
+pub(crate) fn jobs_of(units: &BTreeSet<String>) -> Result<Vec<(String, String)>> {
     let output = command("systemctl", &["list-jobs", "--no-legend", "--plain"])?;
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -458,7 +503,9 @@ pub(crate) fn jobs_of(units: &BTreeSet<String>) -> Result<Vec<String>> {
             let mut words = line.split_whitespace();
             let id = words.next()?;
             let unit = words.next()?;
-            units.contains(unit).then(|| id.to_owned())
+            units
+                .contains(unit)
+                .then(|| (id.to_owned(), unit.to_owned()))
         })
         .collect())
 }
@@ -536,15 +583,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollback_goes_to_the_version_before_the_active_one() {
+    fn rollback_goes_to_the_version_that_was_active_before() {
         let path = |name: &str| PathBuf::from(format!("/nix/store/{name}"));
-        let history = [path("g1"), path("g2"), path("g3"), path("g3"), path("g4")];
-        assert_eq!(generation_before(&history, &path("g3")), Some(&path("g2")));
-        assert_eq!(generation_before(&history, &path("g4")), Some(&path("g3")));
-        assert_eq!(generation_before(&history, &path("g1")), None);
-        assert_eq!(generation_before(&history, &path("g9")), None);
-        let returned = [path("g1"), path("g2"), path("g1")];
-        assert_eq!(generation_before(&returned, &path("g1")), Some(&path("g2")));
+        assert_eq!(
+            rollback_target(&[path("g1"), path("g2"), path("g2")]),
+            Some(0)
+        );
+        assert_eq!(
+            rollback_target(&[path("g0"), path("g1"), path("g2"), path("g1")]),
+            Some(2)
+        );
+        assert_eq!(rollback_target(&[path("g1")]), None);
+        assert_eq!(rollback_target(&[]), None);
     }
 
     #[test]

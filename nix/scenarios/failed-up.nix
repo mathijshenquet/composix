@@ -127,11 +127,11 @@ scenario.node ''
   repaired = consistent("failedup")
   assert repaired == generation_one
 
-  # Prune keeps the newest generation and the active one, and the GC keeps them.
+  # The history ends at the active generation, so prune keeps it, and the GC too.
   machine.succeed(env + "cix prune failedup --keep 1")
   machine.succeed("test -d /var/lib/cix-compose/gcroots/failedup/$(basename " + repaired + ")")
-  machine.succeed("test $(ls /var/lib/cix-compose/gcroots/failedup | wc -l) = 2")
-  assert machine.succeed("cat /var/lib/cix-compose/failedup/generations").split() == [generation_one, generation_two]
+  machine.succeed("test $(ls /var/lib/cix-compose/gcroots/failedup | wc -l) = 1")
+  assert machine.succeed("cat /var/lib/cix-compose/failedup/generations").split() == [generation_one]
   machine.succeed("nix-store --gc > /dev/null")
   machine.succeed("test -e " + repaired)
   machine.succeed("systemctl restart cix-failedup-api.service")

@@ -83,13 +83,14 @@ impl Links {
     }
 }
 
-/// The last consistent state: what was linked, and which of those units were
-/// active, before the transition that wrote it.
-#[derive(Debug, Default, Deserialize, Serialize)]
+/// What may run since the host last matched `active`: every generation a unit
+/// may have been started from, and the units that were stopped (inactive,
+/// without a job) when the change began. Both only grow until the journal goes.
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Journal {
-    links: Links,
-    active: BTreeSet<String>,
+    generations: BTreeSet<PathBuf>,
+    stopped: BTreeSet<String>,
 }
 
 /// Whether `target` is `<store>/<hash>-cix-compose-<name>-generation/<kind>/<file>`.
@@ -181,33 +182,55 @@ pub(crate) fn clear_journal(layout: &Layout, name: &str) -> Result<()> {
     }
 }
 
-/// The open change of composite `name`, written before its first link
-/// changes if no earlier run left one. It is removed only once the host
-/// matches `active` again, so a killed or failed run always leaves it.
-fn open_change(layout: &Layout, name: &str, now: &Links) -> Result<(Journal, bool)> {
-    if let Some(journal) = read_journal(layout, name)? {
-        eprintln!(
-            "warning: an earlier cix run on {name} did not finish; repairing what it left behind"
-        );
-        return Ok((journal, true));
-    }
-    let journal = Journal {
-        links: now.clone(),
-        active: running(&now.units.keys().cloned().collect())?,
+/// Opens the change of composite `name`, or extends the one an earlier run
+/// left, with the links found now and `goal`, before any link moves.
+fn open_change(layout: &Layout, name: &str, goal: &Path) -> Result<Journal> {
+    let now = linked(layout, name)?;
+    let units = now.units.keys().cloned().collect::<BTreeSet<_>>();
+    let mut journal = match read_journal(layout, name)? {
+        Some(journal) => {
+            eprintln!(
+                "warning: an earlier cix run on {name} did not finish; repairing what it left behind"
+            );
+            cancel_stale_jobs(&units)?;
+            journal
+        }
+        None => Journal {
+            generations: BTreeSet::new(),
+            stopped: stopped(&units)?,
+        },
     };
+    journal.generations.extend(now.generations());
+    journal.generations.insert(goal.to_path_buf());
     write_journal(layout, name, &journal)?;
-    Ok((journal, false))
+    Ok(journal)
 }
 
-fn running(units: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-    let units = units.iter().map(String::as_str).collect::<Vec<_>>();
-    Ok(unit_properties(&units, &["ActiveState"])?
+/// Units that are inactive and have no job: what an operator stopped, or what
+/// finished.
+fn stopped(units: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let pending = jobs_of(units)?
         .into_iter()
-        .zip(&units)
-        .filter(|(properties, _)| {
-            properties.get("ActiveState").map(String::as_str) == Some("active")
+        .map(|(_, unit)| unit)
+        .collect::<BTreeSet<_>>();
+    Ok(active_states(units)?
+        .into_iter()
+        .filter(|(unit, state)| state == "inactive" && !pending.contains(unit))
+        .map(|(unit, _)| unit)
+        .collect())
+}
+
+fn active_states(units: &BTreeSet<String>) -> Result<BTreeMap<String, String>> {
+    let names = units.iter().map(String::as_str).collect::<Vec<_>>();
+    Ok(unit_properties(&names, &["ActiveState"])?
+        .into_iter()
+        .zip(units)
+        .map(|(mut properties, unit)| {
+            (
+                unit.clone(),
+                properties.remove("ActiveState").unwrap_or_default(),
+            )
         })
-        .map(|(_, unit)| (*unit).to_owned())
         .collect())
 }
 
@@ -230,42 +253,26 @@ fn unit_text(generation: &Path, unit: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Changes {
-    pub(crate) removed: BTreeSet<String>,
-    pub(crate) changed: BTreeSet<String>,
-    pub(crate) added: BTreeSet<String>,
-}
-
-/// Compares the units of `goal` with every state that may be loaded: the
-/// links, and the links from before an open change. A unit counts as changed
-/// when any of them differs.
-pub(crate) fn changes(
-    sources: &[&Links],
+/// Units of `goal` whose text differs between any two generations that may
+/// have run them.
+fn differing(
+    generations: &BTreeSet<PathBuf>,
     goal: &Path,
-    goal_manifest: &Manifest,
-) -> Result<Changes> {
-    let mut changes = Changes::default();
-    for unit in sources.iter().flat_map(|links| links.units.keys()) {
-        if !goal_manifest.units.contains_key(unit) {
-            changes.removed.insert(unit.clone());
-        }
-    }
-    for unit in goal_manifest.units.keys() {
+    manifest: &Manifest,
+) -> Result<BTreeSet<String>> {
+    let mut differing = BTreeSet::new();
+    for unit in manifest.units.keys() {
         let wanted = unit_text(goal, unit)?;
-        let mut present = false;
-        let mut differs = false;
-        for generation in sources.iter().filter_map(|links| links.units.get(unit)) {
-            present = true;
-            differs |= unit_text(generation, unit)? != wanted;
-        }
-        if differs {
-            changes.changed.insert(unit.clone());
-        } else if !present {
-            changes.added.insert(unit.clone());
+        for generation in generations {
+            if generation.join("units").join(unit).exists()
+                && unit_text(generation, unit)? != wanted
+            {
+                differing.insert(unit.clone());
+                break;
+            }
         }
     }
-    Ok(changes)
+    Ok(differing)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,16 +280,16 @@ pub(crate) enum Mode {
     /// `up` and `rollback`: wait until the units are up, and on a failure
     /// return to `active`.
     Transaction,
-    /// `activate`: the goal is `active` itself. Start jobs are queued without
-    /// waiting, so that a service that takes long to get ready holds neither
-    /// the host lock nor the boot.
+    /// `activate`: the goal is `active` itself. With nothing to repair, as
+    /// after a boot, start jobs are queued without waiting, so that a service
+    /// that takes long to get ready holds neither the host lock nor the boot.
     Activate,
 }
 
-/// Links, loads and starts generation `goal` of composite `name`, restarting
-/// what differs from what may run and the services in `rotated`, then runs
-/// `commit`, which moves `active` to `goal`. In a [`Mode::Transaction`] a
-/// failure in either returns to `active`.
+/// Brings composite `name` to generation `goal`, restarting also the services
+/// in `rotated`, then runs `commit`, which moves `active` to `goal`. On a
+/// failure in either it returns to `active`. The journal goes only once the
+/// host is at `active`.
 pub(crate) fn transition(
     layout: &Layout,
     host: &Lock,
@@ -302,32 +309,29 @@ pub(crate) fn transition(
             manifest.name
         );
     }
-    let now = linked(layout, name)?;
-    let (journal, unfinished) = open_change(layout, name, &now)?;
-    if unfinished {
-        cancel_stale_jobs(&journal.links, &now)?;
+    if mode == Mode::Activate
+        && read_journal(layout, name)?.is_none()
+        && linked(layout, name)?
+            .generations()
+            .iter()
+            .all(|generation| generation == goal)
+    {
+        let clean = Journal {
+            generations: BTreeSet::from([goal.to_path_buf()]),
+            stopped: BTreeSet::new(),
+        };
+        return converge(layout, host, name, goal, &clean, rotated, false);
     }
-    let mut touched = BTreeSet::new();
-    let plan = Plan {
-        name,
-        goal,
-        manifest: &manifest,
-        sources: [&now, &journal.links],
-        rotated,
-        mode,
-    };
-    let result = forward(layout, host, &plan, &mut touched).and_then(|()| commit());
-    let Err(error) = result else {
-        return clear_journal(layout, name);
-    };
-    if mode == Mode::Activate {
-        return Err(error);
-    }
-    let active = crate::host::active_generation(name)?;
-    match restore(layout, host, name, &journal, &now, goal, active.as_deref(), &touched) {
-        Ok(()) => {
+    let mut journal = open_change(layout, name, goal)?;
+    let error =
+        match converge(layout, host, name, goal, &journal, rotated, true).and_then(|()| commit()) {
+            Ok(()) => return clear_journal(layout, name),
+            Err(error) => error,
+        };
+    match repair(layout, host, name, &mut journal) {
+        Ok(active) => {
             clear_journal(layout, name)?;
-            Err(error.context(match &active {
+            Err(error.context(match active {
                 None => "activation failed; removed what it had linked".to_owned(),
                 Some(active) => format!(
                     "activation failed; returned to the active generation {}",
@@ -335,114 +339,160 @@ pub(crate) fn transition(
                 ),
             }))
         }
-        Err(restore_error) => Err(error.context(format!(
-            "activation failed, and returning to the active generation failed too: {restore_error:#}; run cix up or cix rollback again to repair"
+        Err(repair_error) => Err(error.context(format!(
+            "activation failed, and returning to the active generation failed too: {repair_error:#}; run cix up or cix rollback again to repair"
         ))),
     }
 }
 
-struct Plan<'a> {
-    name: &'a str,
-    goal: &'a Path,
-    manifest: &'a Manifest,
-    sources: [&'a Links; 2],
-    rotated: &'a BTreeSet<String>,
-    mode: Mode,
-}
-
-/// Holds the host lock while links change, and lets go of it while it waits
-/// for units to stop or start.
-fn forward(
+/// Returns composite `name` to `active`, or with nothing active removes it.
+fn repair(
     layout: &Layout,
     host: &Lock,
-    plan: &Plan,
-    touched: &mut BTreeSet<String>,
-) -> Result<()> {
-    let Plan {
-        name,
-        goal,
-        manifest,
-        sources,
-        rotated,
-        mode,
-    } = *plan;
-    let changes = changes(&sources, goal, manifest)?;
-    apply_sysusers(name, goal)?;
-    prepare_closed_roots(manifest)?;
+    name: &str,
+    journal: &mut Journal,
+) -> Result<Option<PathBuf>> {
+    let Some(active) = crate::host::active_generation(name)? else {
+        remove_all(layout, host, name, journal)?;
+        return Ok(None);
+    };
+    journal
+        .generations
+        .extend(linked(layout, name)?.generations());
+    journal.generations.insert(active.clone());
+    write_journal(layout, name, journal)?;
+    converge(layout, host, name, &active, journal, &BTreeSet::new(), true)?;
+    Ok(Some(active))
+}
 
-    touched.extend(changes.removed.iter().cloned());
-    stop(host, &changes.removed)?;
-    for unit in &changes.removed {
+/// Links generation `goal`, restarts every unit of it whose text differs
+/// between any two generations of the journal and the services in `rotated`,
+/// starts the others except those that were stopped, and with `wait` checks
+/// that they are up. Holds the host lock while links change, and lets go of
+/// it while units stop or start.
+fn converge(
+    layout: &Layout,
+    host: &Lock,
+    name: &str,
+    goal: &Path,
+    journal: &Journal,
+    rotated: &BTreeSet<String>,
+    wait: bool,
+) -> Result<()> {
+    let manifest = load_manifest(goal)?;
+    apply_sysusers(name, goal)?;
+    prepare_closed_roots(&manifest)?;
+    let now = linked(layout, name)?;
+    let mut foreign = now.units.keys().cloned().collect::<BTreeSet<_>>();
+    let mut edge_paths = BTreeSet::new();
+    for generation in journal
+        .generations
+        .iter()
+        .filter(|generation| *generation != goal)
+    {
+        foreign.extend(load_manifest(generation)?.units.into_keys());
+        edge_paths.extend(edge_destinations(generation)?);
+    }
+    foreign.retain(|unit| !manifest.units.contains_key(unit));
+    for path in edge_destinations(goal)? {
+        edge_paths.remove(&path);
+    }
+    stop(host, &foreign)?;
+    for unit in &foreign {
         unlink(&layout.units, unit)?;
     }
-    let removed_from = changes
-        .removed
-        .iter()
-        .flat_map(|unit| sources.map(|links| links.units.get(unit)))
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for generation in removed_from {
-        cleanup_edge_destinations(&generation)?;
-    }
+    remove_edge_destinations(&edge_paths)?;
     for unit in manifest.units.keys() {
         link(layout, &layout.units, name, "units", unit, goal)?;
     }
-    let network_before = sources
-        .iter()
-        .flat_map(|links| links.network.keys())
-        .collect::<BTreeSet<_>>();
-    for fragment in &network_before {
-        if !manifest.network_files.contains(*fragment) {
+    for fragment in now.network.keys() {
+        if !manifest.network_files.contains(fragment) {
             unlink(&layout.network, fragment)?;
         }
     }
     for fragment in &manifest.network_files {
         link(layout, &layout.network, name, "network", fragment, goal)?;
     }
-    touched.extend(changes.added.iter().cloned());
     systemctl(&["daemon-reload"])?;
-    reload_network(
-        !manifest.network_files.is_empty(),
-        !network_before.is_empty(),
-    )?;
+    reset_failed(&foreign)?;
+    reload_network(!manifest.network_files.is_empty(), !now.network.is_empty())?;
 
-    let (infrastructure, services) = restart_plan(name, manifest, &changes.changed, rotated);
-    touched.extend(infrastructure.iter().cloned());
-    touched.extend(services.iter().cloned());
-    let services_of_goal = long_running(manifest);
+    let wanted = manifest
+        .units
+        .keys()
+        .filter(|unit| is_started_by_target(&manifest, unit))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let halted = journal
+        .stopped
+        .intersection(&wanted)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let differing = differing(&journal.generations, goal, &manifest)?;
+    let (mut infrastructure, mut services) = restart_plan(name, &manifest, &differing, rotated);
+    infrastructure.retain(|unit| !halted.contains(unit));
+    services.retain(|unit| !halted.contains(unit));
+    let starting = wanted
+        .iter()
+        .filter(|unit| {
+            !halted.contains(*unit) && !infrastructure.contains(*unit) && !services.contains(*unit)
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let long = long_running(&manifest);
     let before = unit_properties(
-        &as_strs(&services_of_goal),
+        &as_strs(&long),
         &["ActiveState", "ExecMainStartTimestampMonotonic"],
     )?;
+    let started = long
+        .iter()
+        .zip(&before)
+        .filter(|(unit, properties)| {
+            !halted.contains(*unit)
+                && (services.contains(*unit)
+                    || properties.get("ActiveState").map(String::as_str) != Some("active"))
+        })
+        .map(|(unit, properties)| {
+            let since = properties
+                .get("ExecMainStartTimestampMonotonic")
+                .cloned()
+                .unwrap_or_default();
+            (unit.clone(), since)
+        })
+        .collect::<BTreeMap<_, _>>();
     let target = format!("cix-{name}.target");
+    stop(host, &halted)?;
+    // A deliberate activation must not hit the start limit that guards
+    // automatic restarts, as a few quick rollbacks would.
+    let mut limited = vec!["reset-failed"];
+    limited.extend(
+        infrastructure
+            .iter()
+            .chain(&services)
+            .chain(&starting)
+            .map(String::as_str),
+    );
+    if limited.len() > 1 {
+        systemctl(&limited)?;
+    }
     // Jobs are queued without waiting, so that a unit a killed run left
-    // activating cannot hold up the restart that replaces it; a transaction
-    // then waits for the queue.
+    // activating cannot hold up the restart that replaces it. The target is
+    // started without its wants, which would start stopped units again.
     host.released(|| -> Result<()> {
-        systemctl(&["start", "--no-block", &target])?;
         restart(&infrastructure)?;
         restart(&services)?;
-        if mode == Mode::Activate {
+        start(&starting)?;
+        systemctl(&[
+            "start",
+            "--no-block",
+            "--job-mode=ignore-dependencies",
+            &target,
+        ])?;
+        if !wait {
             return Ok(());
         }
-        let started = services_of_goal
-            .iter()
-            .zip(&before)
-            .filter(|(unit, properties)| {
-                services.contains(*unit)
-                    || properties.get("ActiveState").map(String::as_str) != Some("active")
-            })
-            .map(|(unit, properties)| {
-                let since = properties
-                    .get("ExecMainStartTimestampMonotonic")
-                    .cloned()
-                    .unwrap_or_default();
-                (unit.clone(), since)
-            })
-            .collect::<BTreeMap<_, _>>();
-        wait_for_jobs(manifest)?;
-        let failed = settle_failures(manifest, &started)?;
+        wait_for_jobs(&manifest)?;
+        let failed = settle_failures(&manifest, &started, &halted)?;
         if !failed.is_empty() {
             bail!(
                 "these units are not up after activation: {}",
@@ -495,19 +545,31 @@ fn restart(units: &BTreeSet<String>) -> Result<()> {
     systemctl(&arguments)
 }
 
-/// Stops `units` without holding the host lock: a long stop timeout must not
-/// hold up other composites.
-fn stop(host: &Lock, units: &BTreeSet<String>) -> Result<()> {
+fn start(units: &BTreeSet<String>) -> Result<()> {
     if units.is_empty() {
         return Ok(());
     }
-    let mut ordered = units.iter().map(String::as_str).collect::<Vec<_>>();
-    ordered.sort_by_key(|unit| stop_order(unit));
+    let mut arguments = vec!["start", "--no-block"];
+    arguments.extend(units.iter().map(String::as_str));
+    systemctl(&arguments)
+}
+
+/// Stops those of `units` that are not inactive, without holding the host
+/// lock: a long stop timeout must not hold up other composites. A stop that
+/// fails fails the run, so that the repair stops the unit again.
+fn stop(host: &Lock, units: &BTreeSet<String>) -> Result<()> {
+    let mut running = active_states(units)?
+        .into_iter()
+        .filter(|(_, state)| state != "inactive")
+        .map(|(unit, _)| unit)
+        .collect::<Vec<_>>();
+    if running.is_empty() {
+        return Ok(());
+    }
+    running.sort_by_key(|unit| stop_order(unit));
     let mut arguments = vec!["stop"];
-    arguments.extend(ordered);
-    host.released(|| {
-        let _ = systemctl(&arguments);
-    })
+    arguments.extend(running.iter().map(String::as_str));
+    host.released(|| systemctl(&arguments))?
 }
 
 fn restart_plan(
@@ -585,18 +647,20 @@ fn wait_for_jobs(manifest: &Manifest) -> Result<()> {
     }
 }
 
-/// Units that are not up. Any unit the target starts must not be failed. A
+/// Units that are not up. Any unit the target starts, except those in
+/// `halted`, must not be failed. A
 /// service in `started` (mapped to its main-process start time before) must
 /// run for one restart delay, at least [`SETTLE_MINIMUM`], without a restart,
 /// and be active at the end, unless it ran and exited with status 0.
 fn settle_failures(
     manifest: &Manifest,
     started: &BTreeMap<String, String>,
+    halted: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     let units = manifest
         .units
         .keys()
-        .filter(|unit| is_started_by_target(manifest, unit))
+        .filter(|unit| is_started_by_target(manifest, unit) && !halted.contains(*unit))
         .cloned()
         .collect::<Vec<_>>();
     let properties = [
@@ -655,121 +719,65 @@ fn settle_failures(
 
 /// Jobs a killed run left queued, such as a start that waits for readiness,
 /// would otherwise hold up the run that repairs it.
-fn cancel_stale_jobs(before: &Links, now: &Links) -> Result<()> {
-    let units = before
-        .units
-        .keys()
-        .chain(now.units.keys())
-        .cloned()
-        .collect();
-    let jobs = jobs_of(&units)?;
+fn cancel_stale_jobs(units: &BTreeSet<String>) -> Result<()> {
+    let jobs = jobs_of(units)?;
     if jobs.is_empty() {
         return Ok(());
     }
     let mut arguments = vec!["cancel"];
-    arguments.extend(jobs.iter().map(String::as_str));
+    arguments.extend(jobs.iter().map(|(id, _)| id.as_str()));
     let _ = systemctl(&arguments);
     Ok(())
 }
 
-/// Returns the host to `active`, or, with nothing active, removes every unit
-/// of the composite. A unit of `active` that is new, that differs from any
-/// state that may have run, or that this run touched, restarts; one that was
-/// linked but not running before the open change is stopped again.
-#[allow(clippy::too_many_arguments)]
-fn restore(
-    layout: &Layout,
-    host: &Lock,
-    name: &str,
-    journal: &Journal,
-    found: &Links,
-    goal: &Path,
-    active: Option<&Path>,
-    touched: &BTreeSet<String>,
-) -> Result<()> {
-    let now = linked(layout, name)?;
-    let sources = [&now, &journal.links, found];
-    let Some(active) = active else {
-        let all = sources
-            .iter()
-            .flat_map(|links| links.units.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let _ = systemctl(&["stop", &format!("cix-{name}.target")]);
-        stop(host, &all)?;
-        for unit in &all {
-            unlink(&layout.units, unit)?;
-        }
-        for fragment in now.network.keys() {
-            unlink(&layout.network, fragment)?;
-        }
-        systemctl(&["daemon-reload"])?;
-        reset_failed(&all);
-        reload_network(false, !now.network.is_empty())?;
-        let mut generations = sources
-            .iter()
-            .flat_map(|links| links.generations())
-            .collect::<BTreeSet<_>>();
-        generations.insert(goal.to_path_buf());
-        for generation in generations {
-            cleanup_edge_destinations(&generation)?;
-            remove_closed_roots(&load_manifest(&generation)?)?;
-        }
-        return Ok(());
-    };
-    let manifest = load_manifest(active)?;
-    let changes = changes(&sources, active, &manifest)?;
-    stop(host, &changes.removed)?;
-    for unit in &changes.removed {
+/// Stops and unlinks every unit and fragment of composite `name`, whichever
+/// generation it came from.
+fn remove_all(layout: &Layout, host: &Lock, name: &str, journal: &Journal) -> Result<Links> {
+    let links = linked(layout, name)?;
+    let mut generations = journal.generations.clone();
+    generations.extend(links.generations());
+    let mut units = links.units.keys().cloned().collect::<BTreeSet<_>>();
+    let mut manifests = Vec::new();
+    let mut edge_paths = BTreeSet::new();
+    for generation in &generations {
+        let manifest = load_manifest(generation)?;
+        units.extend(manifest.units.keys().cloned());
+        edge_paths.extend(edge_destinations(generation)?);
+        manifests.push(manifest);
+    }
+    let target = format!("cix-{name}.target");
+    host.released(|| {
+        let _ = systemctl(&["stop", &target]);
+    })?;
+    stop(host, &units)?;
+    for unit in &units {
         unlink(&layout.units, unit)?;
     }
-    for unit in manifest.units.keys() {
-        link(layout, &layout.units, name, "units", unit, active)?;
-    }
-    for fragment in now.network.keys() {
-        if !manifest.network_files.contains(fragment) {
-            unlink(&layout.network, fragment)?;
-        }
-    }
-    for fragment in &manifest.network_files {
-        link(layout, &layout.network, name, "network", fragment, active)?;
+    for fragment in links.network.keys() {
+        unlink(&layout.network, fragment)?;
     }
     systemctl(&["daemon-reload"])?;
-    reset_failed(&changes.removed);
-    reload_network(!manifest.network_files.is_empty(), !now.network.is_empty())?;
-    let wanted = manifest
-        .units
-        .keys()
-        .filter(|unit| is_started_by_target(&manifest, unit))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let halted = wanted
-        .iter()
-        .filter(|unit| journal.links.units.contains_key(*unit) && !journal.active.contains(*unit))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    stop(host, &halted)?;
-    let (services, infrastructure): (BTreeSet<_>, BTreeSet<_>) = wanted
-        .iter()
-        .filter(|unit| !halted.contains(*unit))
-        .filter(|unit| {
-            changes.added.contains(*unit)
-                || changes.changed.contains(*unit)
-                || touched.contains(*unit)
-        })
-        .cloned()
-        .partition(|unit| is_long_running(&manifest, unit));
-    restart(&infrastructure)?;
-    restart(&services)
+    reset_failed(&units)?;
+    reload_network(false, !links.network.is_empty())?;
+    remove_edge_destinations(&edge_paths)?;
+    for manifest in &manifests {
+        remove_closed_roots(manifest)?;
+    }
+    Ok(links)
 }
 
-fn reset_failed(units: &BTreeSet<String>) {
-    if units.is_empty() {
-        return;
+fn reset_failed(units: &BTreeSet<String>) -> Result<()> {
+    let failed = active_states(units)?
+        .into_iter()
+        .filter(|(_, state)| state == "failed")
+        .map(|(unit, _)| unit)
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return Ok(());
     }
     let mut arguments = vec!["reset-failed"];
-    arguments.extend(units.iter().map(String::as_str));
-    let _ = systemctl(&arguments);
+    arguments.extend(failed.iter().map(String::as_str));
+    systemctl(&arguments)
 }
 
 fn reload_network(linked_now: bool, linked_before: bool) -> Result<()> {
@@ -786,30 +794,8 @@ fn reload_network(linked_now: bool, linked_before: bool) -> Result<()> {
 /// generation it came from, and closes any open change.
 pub(crate) fn teardown(layout: &Layout, host: &Lock, name: &str) -> Result<Links> {
     refuse_legacy_links(layout, name)?;
-    let links = linked(layout, name)?;
-    let mut units = links.units.keys().cloned().collect::<BTreeSet<_>>();
-    if let Some(journal) = read_journal(layout, name)? {
-        units.extend(journal.links.units.keys().cloned());
-    }
-    let target = format!("cix-{name}.target");
-    host.released(|| {
-        let _ = systemctl(&["stop", &target]);
-    })?;
-    stop(host, &units)?;
-    for unit in &units {
-        unlink(&layout.units, unit)?;
-    }
-    for fragment in links.network.keys() {
-        unlink(&layout.network, fragment)?;
-    }
-    systemctl(&["daemon-reload"])?;
-    if !links.network.is_empty() {
-        let _ = command("networkctl", &["reload"]);
-    }
-    for generation in links.generations() {
-        cleanup_edge_destinations(&generation)?;
-        remove_closed_roots(&load_manifest(&generation)?)?;
-    }
+    let journal = read_journal(layout, name)?.unwrap_or_default();
+    let links = remove_all(layout, host, name, &journal)?;
     clear_journal(layout, name)?;
     Ok(links)
 }
@@ -819,7 +805,7 @@ pub(crate) fn teardown(layout: &Layout, host: &Lock, name: &str) -> Result<Links
 pub(crate) fn in_use(layout: &Layout, name: &str) -> Result<BTreeSet<PathBuf>> {
     let mut generations = linked(layout, name)?.generations();
     if let Some(journal) = read_journal(layout, name)? {
-        generations.extend(journal.links.generations());
+        generations.extend(journal.generations);
     }
     Ok(generations)
 }
@@ -995,14 +981,19 @@ fn stop_order(unit: &str) -> u8 {
     }
 }
 
-fn cleanup_edge_destinations(generation: &Path) -> Result<()> {
+/// The edge mountpoints directly below `/run` that generation `generation` uses.
+fn edge_destinations(generation: &Path) -> Result<BTreeSet<PathBuf>> {
     let compose = Compose::load(&generation.join("compose.json"))?;
     let mut edge_paths = Vec::new();
     collect_edge_paths(&compose.children, &compose.edges, &mut edge_paths);
-    let paths = edge_paths
+    Ok(edge_paths
         .into_iter()
         .filter(|path| path.parent() == Some(Path::new("/run")))
-        .collect::<BTreeSet<_>>();
+        .map(Path::to_path_buf)
+        .collect())
+}
+
+fn remove_edge_destinations(paths: &BTreeSet<PathBuf>) -> Result<()> {
     for path in paths {
         match fs::remove_dir(path) {
             Ok(()) => {}
@@ -1161,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_compare_each_unit_with_the_generation_it_is_linked_into() {
+    fn a_unit_differs_when_any_generation_that_may_run_it_differs() {
         let root = tempfile::tempdir().unwrap();
         let layout = layout(root.path());
         let one = generation(
@@ -1176,31 +1167,21 @@ mod tests {
             "a",
             &[("cix-a-web.service", "v2"), ("cix-a-db.service", "db")],
         );
-        let before = Links {
-            units: BTreeMap::from([
-                ("cix-a-web.service".to_owned(), two.clone()),
-                ("cix-a-old.service".to_owned(), one.clone()),
-            ]),
-            network: BTreeMap::new(),
-        };
-        let manifest = load_manifest(&two).unwrap();
-        let changes = changes(&[&before], &two, &manifest).unwrap();
-        assert_eq!(
-            changes,
-            Changes {
-                removed: BTreeSet::from(["cix-a-old.service".to_owned()]),
-                changed: BTreeSet::new(),
-                added: BTreeSet::from(["cix-a-db.service".to_owned()]),
-            }
+        let three = generation(
+            &layout,
+            "22222222222222222222222222222222",
+            "a",
+            &[("cix-a-web.service", "v2"), ("cix-a-db.service", "db")],
         );
-        let back = Links {
-            units: BTreeMap::from([("cix-a-web.service".to_owned(), one.clone())]),
-            network: BTreeMap::new(),
-        };
+        let manifest = load_manifest(&three).unwrap();
+        let only_two = BTreeSet::from([two.clone()]);
         assert_eq!(
-            super::changes(&[&before, &back], &two, &manifest)
-                .unwrap()
-                .changed,
+            differing(&only_two, &three, &manifest).unwrap(),
+            BTreeSet::new()
+        );
+        let both = BTreeSet::from([one, two]);
+        assert_eq!(
+            differing(&both, &three, &manifest).unwrap(),
             BTreeSet::from(["cix-a-web.service".to_owned()])
         );
     }
@@ -1225,34 +1206,33 @@ mod tests {
                 &format!("{edge}cix-a-web.service cix-a-extra.service\n"),
             )],
         );
-        let before = Links {
-            units: BTreeMap::from([("cix-a-edge.service".to_owned(), one)]),
-            network: BTreeMap::new(),
-        };
         let manifest = load_manifest(&two).unwrap();
         assert_eq!(
-            changes(&[&before], &two, &manifest).unwrap(),
-            Changes::default()
+            differing(&BTreeSet::from([one]), &two, &manifest).unwrap(),
+            BTreeSet::new()
         );
     }
 
     #[test]
-    fn an_unfinished_run_leaves_its_journal_as_the_baseline() {
+    fn an_unfinished_run_extends_its_journal_and_keeps_what_was_stopped() {
         let root = tempfile::tempdir().unwrap();
         let layout = layout(root.path());
         let one = generation(&layout, HASH, "a", &[("cix-a-web.service", "v1")]);
+        let two = generation(
+            &layout,
+            "11111111111111111111111111111111",
+            "a",
+            &[("cix-a-web.service", "v2")],
+        );
         let journal = Journal {
-            links: Links {
-                units: BTreeMap::from([("cix-a-web.service".to_owned(), one)]),
-                network: BTreeMap::new(),
-            },
-            active: BTreeSet::from(["cix-a-web.service".to_owned()]),
+            generations: BTreeSet::from([one.clone()]),
+            stopped: BTreeSet::from(["cix-a-web.service".to_owned()]),
         };
         write_journal(&layout, "a", &journal).unwrap();
-        let (read, unfinished) = open_change(&layout, "a", &Links::default()).unwrap();
-        assert!(unfinished);
-        assert_eq!(read.links, journal.links);
-        assert_eq!(read.active, journal.active);
+        let extended = open_change(&layout, "a", &two).unwrap();
+        assert_eq!(extended.generations, BTreeSet::from([one, two]));
+        assert_eq!(extended.stopped, journal.stopped);
+        assert_eq!(read_journal(&layout, "a").unwrap(), Some(extended));
         clear_journal(&layout, "a").unwrap();
         assert!(read_journal(&layout, "a").unwrap().is_none());
     }
