@@ -479,8 +479,9 @@ flip, D26/D27 named networks and `talks-to`, the publish era, and the reconciler
 - ✅ D30 — **compose v0 scope** (deliberately lean; each deferral recorded in the ledger):
   IN: `compose.json` schema + `cix compose check` (D28), resolve→`cix.lock` (local tags +
   qualified refs via index), per-composite generation built as a store item + **nix profile
-  per composite** (atomic upgrade/rollback), activation via `/etc/systemd/system` links +
-  daemon-reload + restart-changed, `cix up`/`down`/`rollback`/`compose diff`,
+  per composite** (atomic upgrade/rollback), activation via unit links +
+  daemon-reload + restart-changed (since CIP-115 in `/run/systemd/system`, as a transaction, with
+  `active` instead of the profile as the truth), `cix up`/`down`/`rollback`/`compose diff`,
   `cix-<comp>-<svc>.service` in `cix-<comp>.slice` under `cix-<comp>.target`, env overrides,
   listener bindings, **unix edges** (per-edge groups, the proven dstyle mechanism), update
   policy per service (`pin`/`track`).

@@ -1,13 +1,8 @@
-# NixOS module for `cix-refusals.service` (CIP-115 §3.4).
-# Designed to be imported from `nix/module.nix` via a single `imports = [ ./refusals-module.nix ];`
-# line so it is on by default whenever `services.cix.enable = true`, with an opt-out toggle.
-{ config, lib, pkgs, ... }:
+# `cix-refusals.service` (CIP-115 §3.4), part of `nix/module.nix`: on with `services.cix.enable`.
+{ config, lib, ... }:
 
 let
-  # When imported alongside `nix/module.nix`, follows `services.cix.enable`.
-  # When imported standalone (e.g. in tests), defaults to enabled.
-  cixEnabled = lib.attrByPath [ "services" "cix" "enable" ] true config;
-  cfg = config.services.cix.refusals;
+  cfg = config.services.cix;
 in
 {
   options.services.cix.refusals = {
@@ -20,16 +15,9 @@ in
         Requires Linux 6.7+ with BTF and `kernel.ftrace_enabled=1` (x86_64 tested, aarch64 untested).
       '';
     };
-
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = lib.attrByPath [ "services" "cix" "package" ] pkgs.cix config;
-      defaultText = lib.literalExpression "config.services.cix.package";
-      description = "cix package providing the internal refusals helper.";
-    };
   };
 
-  config = lib.mkIf (cixEnabled && cfg.enable) {
+  config = lib.mkIf (cfg.enable && cfg.refusals.enable) {
     systemd.services.cix-refusals = {
       description = "Log cgroup BPF bind refusals (normally SocketBindDeny=) to service journals";
       wantedBy = [ "multi-user.target" ];

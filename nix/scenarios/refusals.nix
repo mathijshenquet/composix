@@ -154,8 +154,8 @@ let
 in
 scenario.nodeWith
   {
-    imports = [ ../refusals-module.nix ];
-    services.cix.refusals.package = cix;
+    # `services.cix.enable` alone turns the service on.
+    imports = [ scenario.moduleConfig ];
     environment.systemPackages = [ pkgs.bpftools ];
     system.switch.enable = true;
     virtualisation.cores = 4;
