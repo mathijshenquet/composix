@@ -150,7 +150,8 @@ inactive
 ```console
 $ jq '.children.alerts.env.VERSION = "two"' compose.json > next.json && mv next.json compose.json
 $ cix up compose.json > /dev/null 2>&1
-$ sleep 1; systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
+$ until [ "$(systemctl show -P ActiveState cix-weather-alerts@blue)" = inactive ]; do sleep 1; done; \
+  systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 inactive
 active
 ```
@@ -191,7 +192,9 @@ two sends
 A crash brings back the same version:
 
 ```console
-$ systemctl kill --signal KILL cix-weather-alerts@green; sleep 4; systemctl is-active cix-weather-alerts@green
+$ pid=$(systemctl show -P MainPID cix-weather-alerts@green); systemctl kill --signal KILL cix-weather-alerts@green; \
+  until [ "$(systemctl show -P MainPID cix-weather-alerts@green)" != "$pid" ] && systemctl is-active --quiet cix-weather-alerts@green; do sleep 1; done; \
+  systemctl is-active cix-weather-alerts@green
 active
 ```
 
@@ -199,7 +202,8 @@ So does a reboot. Only the version that held the lease starts:
 
 ```console
 $ sudo reboot
-$ sleep 5; systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
+$ until systemctl is-active --quiet cix-weather-alerts@green; do sleep 1; done; \
+  systemctl is-active cix-weather-alerts@blue cix-weather-alerts@green
 inactive
 active
 $ tail -1 /var/lib/cix-weather-alerts/var/lib/alerts/log | cut -d' ' -f2-
@@ -216,7 +220,8 @@ A rollback is a handover too, in the other direction:
 
 ```console
 $ cix rollback weather > /dev/null
-$ sleep 1; sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
+$ until grep -q 'two passive' /var/lib/cix-weather-alerts/var/lib/alerts/log; do sleep 1; done; \
+  sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
 two passive
 one active
 ```
