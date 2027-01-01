@@ -609,3 +609,31 @@ fn a_ready_that_its_hook_could_not_record_completes_the_up() {
     assert_eq!(record().target, "green");
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn an_unreadable_record_keeps_only_its_own_service_down_at_a_boot() {
+    reset();
+    let units = ["a", "b"]
+        .map(|service| ["blue", "green"].map(|colour| format!("cix-w-{service}@{colour}.service")));
+    let entries = units
+        .iter()
+        .zip(["a", "b"])
+        .flat_map(|(names, service)| names.iter().map(move |name| (name.as_str(), service)))
+        .map(|(name, service)| (name, "instance", service, "one"))
+        .collect::<Vec<_>>();
+    let one = generation(1, &entries);
+    active(&one, &[&one]);
+    for service in ["a", "b"] {
+        instances::write_record(COMPOSITE, service, &place("blue", None, &[("blue", &one)]))
+            .unwrap();
+    }
+    fs::write("/var/lib/cix-compose/w/instances/b.json", "garbage").unwrap();
+    let error = crate::runtime::activate(&[COMPOSITE.to_owned()], false).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("could not activate: w"),
+        "{error:#}"
+    );
+    assert_eq!(active_state("cix-w-a@blue.service"), "active");
+    assert_eq!(active_state("cix-w-b@blue.service"), "inactive");
+}

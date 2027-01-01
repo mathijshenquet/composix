@@ -630,7 +630,11 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
         let result = (|| {
             let _composite = Lock::composite(name)?;
             let host = Lock::host()?;
-            activation::complete(&layout, name)?;
+            // Before active is read: a handover that finished is committed first. A record
+            // that cannot be read stops only its own service, in the transition below.
+            if let Err(error) = activation::complete(&layout, name) {
+                eprintln!("warning: could not tell whether {name} completed a handover: {error:#}");
+            }
             let generation = active_generation(name)?
                 .with_context(|| format!("composite {name:?} has no active generation"))?;
             // A generation of an older cix has no roots for what its units name.

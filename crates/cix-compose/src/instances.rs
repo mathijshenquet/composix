@@ -292,15 +292,27 @@ pub(crate) fn write_record(composite: &str, service: &str, place: &Place) -> Res
 
 /// Every record of `composite`, by service.
 pub(crate) fn records(composite: &str) -> Result<BTreeMap<String, Place>> {
+    let (records, mut unreadable) = readable_records(composite)?;
+    match unreadable.pop_first() {
+        Some((_, error)) => Err(error),
+        None => Ok(records),
+    }
+}
+
+/// The records of `composite` that can be read, and the error of each other one.
+fn readable_records(
+    composite: &str,
+) -> Result<(BTreeMap<String, Place>, BTreeMap<String, anyhow::Error>)> {
     let directory = record_directory(composite);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", directory.display()))
         }
     };
     let mut records = BTreeMap::new();
+    let mut unreadable = BTreeMap::new();
     for entry in entries {
         let path = entry?.path();
         let Some(service) = path
@@ -310,12 +322,16 @@ pub(crate) fn records(composite: &str) -> Result<BTreeMap<String, Place>> {
         else {
             continue;
         };
-        records.insert(
-            service.clone(),
-            read_record(composite, &service)?.context("a record that was just listed")?,
-        );
+        match read_record(composite, &service) {
+            Ok(place) => {
+                records.insert(service, place.context("a record that was just listed")?);
+            }
+            Err(error) => {
+                unreadable.insert(service, error);
+            }
+        }
     }
-    Ok(records)
+    Ok((records, unreadable))
 }
 
 pub(crate) fn forget(composite: &str) -> Result<()> {
@@ -724,6 +740,9 @@ pub(crate) struct Plan {
     pub(crate) targets: BTreeSet<String>,
     /// The services whose instance in the goal differs from their target's.
     pub(crate) handovers: BTreeSet<String>,
+    /// The services whose record cannot be read, with why: none of their instances
+    /// starts, and the others do.
+    pub(crate) unreadable: BTreeMap<String, anyhow::Error>,
 }
 
 /// Reads, or for a new service writes, each record: blue is the first target. A
@@ -734,7 +753,14 @@ pub(crate) fn plan(composite: &str, goal: &Path, manifest: &Manifest) -> Result<
     for (service, units) in services(manifest) {
         let _lock = lock(composite, &service)?;
         let runs = runs(composite, &service)?;
-        let mut place = match read_record(composite, &service)? {
+        let record = match read_record(composite, &service) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.unreadable.insert(service, error);
+                continue;
+            }
+        };
+        let mut place = match record {
             Some(place) => place,
             None => {
                 // Only a first start has no record; an instance that runs without one
@@ -795,7 +821,8 @@ pub(crate) fn needs(
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut needs = BTreeMap::<String, BTreeSet<String>>::new();
     for (service, units) in services(manifest) {
-        let Some(place) = read_record(composite, &service)? else {
+        // The plan starts no instance of a service whose record cannot be read.
+        let Ok(Some(place)) = read_record(composite, &service) else {
             continue;
         };
         for instance in runs(composite, &service)?.keys() {
@@ -947,8 +974,9 @@ pub(crate) fn withdraw(composite: &str) -> Result<BTreeMap<String, PathBuf>> {
 
 /// An up or a rollback during an overlap is refused (CIP-116 §3.4): while a candidate
 /// runs, or while the instance that handed over has not left yet.
+/// A record that cannot be read is left to the plan, which starts the other services.
 pub(crate) fn refuse_overlap(composite: &str) -> Result<()> {
-    for (service, place) in records(composite)? {
+    for (service, place) in readable_records(composite)?.0 {
         let other = Place::other(&place.target);
         if !runs(composite, &service)?.contains_key(other) {
             continue;
