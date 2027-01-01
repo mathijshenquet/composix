@@ -41,7 +41,7 @@ jobs:
       - run: ./scripts/check-source-size.sh
       - run: cargo run -- fmt --check examples
       - run: cargo clippy --workspace -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
 
   # Every flake check runs in exactly one shard; the first also evaluates all other outputs.
   vm-dogfood:

@@ -10,7 +10,9 @@ use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
-use cix_test_support::{add_to_store, command_succeeds, find_program, nixpkgs_program};
+use cix_test_support::{
+    add_to_store, command_succeeds, find_program, nixpkgs_program, packaged_cix,
+};
 
 // These tests share the user manager's cix-run.slice: while one unit there is stopping, systemd
 // refuses to start another ("transaction is destructive"), so they run one at a time.
@@ -150,7 +152,7 @@ fn a_service_with_a_readiness_probe_starts_once_with_its_sandbox() -> Result<()>
     let python = nixpkgs_program("python3", "python3")?;
     let temporary = tempfile::tempdir()?;
     // The probe runs cix inside the sandbox, where the workspace under HOME is hidden.
-    let helper = add_to_store(Path::new(env!("CARGO_BIN_EXE_cix")))?;
+    let helper = packaged_cix()?;
     let port = 20000 + std::process::id() % 20000;
     let service = item(
         &temporary.path().join("service"),

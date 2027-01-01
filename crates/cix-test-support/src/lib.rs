@@ -240,6 +240,27 @@ pub fn nixpkgs_program(package: &str, program: &str) -> Result<String> {
         .with_context(|| format!("nixpkgs#{package} has no bin/{program}"))
 }
 
+/// The cix of this workspace as the flake packages it. Inside a closed root a bare cargo build
+/// may not start: it can need the libraries of the host.
+pub fn packaged_cix() -> Result<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .context("the crate has no workspace root")?;
+    let output = Command::new("nix")
+        .args(["build", "--no-link", "--print-out-paths", ".#cix"])
+        .current_dir(root)
+        .output()
+        .context("failed to build .#cix")?;
+    if !output.status.success() {
+        bail!(
+            "nix build .#cix failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(Path::new(String::from_utf8(output.stdout)?.trim()).join("bin/cix"))
+}
+
 pub fn wait_for(path: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
