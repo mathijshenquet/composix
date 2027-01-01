@@ -254,6 +254,11 @@ pub fn stop_service(name: &str, user: bool) -> Result<()> {
         let _ = remove_socket_unit(socket, user);
     }
     let _ = remove_service_unit(name, user);
+    if user && output.status.success() {
+        if let Ok(link) = gc_root_link(name, user) {
+            remove_gc_root(Some(&link));
+        }
+    }
     if !output.status.success() {
         bail!(
             "failed to stop {name}: {}",
@@ -317,41 +322,89 @@ fn definition_with_gc_root(
         }
         Err(error) => return Err(error),
     };
+    if user {
+        sweep_user_gc_roots(&link);
+        // Under --user the unit gets no `+` cleanup: next to a mount namespace the user manager
+        // fails it, and the sandbox would pay. cix removes the link itself, or sweeps it later.
+        return Ok(match register_gc_root(&link, output) {
+            Ok(()) => (definition.clone(), Some(link)),
+            Err(error) => {
+                eprintln!(
+                    "warning: could not register the user GC root at {}; this run is not GC-protected ({error:#})",
+                    link.display()
+                );
+                (definition.clone(), None)
+            }
+        });
+    }
     let closed_root = definition
         .properties
         .iter()
         .any(|(name, _)| name == "RootDirectory");
-    let cleanup = match gc_root_cleanup_command(&link, closed_root) {
-        Ok(cleanup) => cleanup,
-        Err(error) if user => {
-            eprintln!(
-                "warning: could not prepare user GC-root cleanup; this run is not GC-protected ({error:#})"
-            );
-            return Ok((definition.clone(), None));
-        }
-        Err(error) => return Err(error),
+    let cleanup = gc_root_cleanup_command(&link, closed_root)?;
+    register_gc_root(&link, output)?;
+    let mut definition = definition.clone();
+    definition
+        .properties
+        .push(("ExecStopPost".into(), cleanup.clone()));
+    definition.text = definition.text.replacen(
+        "ExecStart=",
+        &format!("ExecStopPost={cleanup}\nExecStart="),
+        1,
+    );
+    Ok((definition, Some(link)))
+}
+
+/// A user link whose unit systemd no longer knows outlived a run that cix could not clean up
+/// after. A link younger than a minute may belong to a start whose unit is not loaded yet.
+fn sweep_user_gc_roots(own: &Path) {
+    let Some(directory) = own.parent() else {
+        return;
     };
-    match register_gc_root(&link, output) {
-        Ok(()) => {
-            let mut definition = definition.clone();
-            definition
-                .properties
-                .push(("ExecStopPost".into(), cleanup.clone()));
-            definition.text = definition.text.replacen(
-                "ExecStart=",
-                &format!("ExecStopPost={cleanup}\nExecStart="),
-                1,
-            );
-            Ok((definition, Some(link)))
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let young = |path: &Path| {
+        fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_none_or(|age| age < Duration::from_secs(60))
+    };
+    let stale = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let unit = entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".root")?
+                .to_owned();
+            (unit.ends_with(".service") && !young(&entry.path())).then_some((unit, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    if stale.is_empty() {
+        return;
+    }
+    let Ok(output) = Command::new("systemctl")
+        .args(["--user", "show", "--property=Id,LoadState", "--"])
+        .args(stale.iter().map(|(unit, _)| unit))
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let gone = shown
+        .split("\n\n")
+        .filter(|block| block.lines().any(|line| line == "LoadState=not-found"))
+        .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("Id=")))
+        .collect::<Vec<_>>();
+    for (unit, link) in &stale {
+        if gone.contains(&unit.as_str()) {
+            let _ = fs::remove_file(link);
         }
-        Err(error) if user => {
-            eprintln!(
-                "warning: could not register the user GC root at {}; this run is not GC-protected ({error:#})",
-                link.display()
-            );
-            Ok((definition.clone(), None))
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -730,7 +783,30 @@ pub(crate) fn run_transient_app(
     let (definition, gc_root) = definition_with_gc_root(name, user, output, &definition)?;
     let result = run_transient_foreground_with_type(name, user, &definition, false, "oneshot");
     remove_gc_root(gc_root.as_ref());
+    if let Ok(status) = &result {
+        explain_setup_failure(name, user, *status);
+    }
     result
+}
+
+/// systemd exits 200 to 245 when it could not set up the program; say so, or the status reads
+/// as the app's own.
+fn explain_setup_failure(name: &str, user: bool, status: ExitStatus) {
+    if !status
+        .code()
+        .is_some_and(|code| (200..=245).contains(&code))
+    {
+        return;
+    }
+    let Ok(diagnostics) = unit_diagnostics(name, user) else {
+        return;
+    };
+    for line in diagnostics
+        .lines()
+        .filter(|line| line.contains("Failed at step") || line.contains("Failed to set up"))
+    {
+        eprintln!("error: the program did not start: {line}");
+    }
 }
 
 fn run_transient_foreground_with_type(

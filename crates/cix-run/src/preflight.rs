@@ -1,7 +1,7 @@
 //! Probe first, then start once (CIP-115).
 //!
-//! Before cix starts a program, it starts the same sandbox around a command of its own that does
-//! nothing, with a control process before and after it as the real unit has. What the host
+//! Before cix starts a program, it starts the same sandbox around the store's `true`: the
+//! isolation of the unit, without the item's directories, binds and log fields. What the host
 //! cannot do is dropped with a visible degradation, decided on the probe alone. Then the program
 //! starts exactly once, and its result is the run's result: cix never starts a program again
 //! because its unit failed, since a unit can fail after its program ran.
@@ -20,7 +20,7 @@ use crate::manager::{find_path_program, nonce, transient_command, with_unit_diag
 use crate::unit::{UnitDefinition, UnitDegradation};
 
 /// Changes when the rungs or the probe's shape change, so an older cached decision is not used.
-const CACHE_VERSION: &str = "1";
+const CACHE_VERSION: &str = "2";
 
 /// One thing a host may be unable to do, dropped as a whole.
 struct Rung {
@@ -32,10 +32,6 @@ const USER_RUNGS: &[Rung] = &[
     Rung {
         reason: "a probe unit with it failed in a control process; this service shares the host's System V IPC",
         drops: |name, _| name == "PrivateIPC",
-    },
-    Rung {
-        reason: "a probe unit with it failed; this service shares the host's /dev/shm",
-        drops: |name, value| name == "TemporaryFileSystem" && value.starts_with("/dev/shm:"),
     },
     Rung {
         reason: "a probe unit with it failed",
@@ -60,8 +56,9 @@ const SYSTEM_RUNGS: &[Rung] = &[Rung {
     drops: |name, _| name == "PrivatePIDs",
 }];
 
-/// Properties that shape how a unit runs and restarts, not its sandbox; the probe leaves them out.
-/// Outside cix's slice the probe cannot make systemd stop that slice just before the real start.
+/// Properties that shape how a unit runs, restarts and logs, not its sandbox; the probe leaves
+/// them out. Outside cix's slice the probe cannot make systemd stop that slice just before the
+/// real start, and without the item's log fields its lines do not show as the item's.
 const NOT_PROBED: &[&str] = &[
     "Slice",
     "Type",
@@ -73,7 +70,24 @@ const NOT_PROBED: &[&str] = &[
     "StartLimitBurst",
     "WatchdogSec",
     "NotifyAccess",
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "KillSignal",
+    "LogExtraFields",
+    "ReadWritePaths",
 ];
+
+/// The item's own directories and the binds that carry them or the operator's paths. The probe
+/// tests what the host can isolate, not the item: a missing path must not weaken the sandbox, and
+/// a probe must not create or remove a directory a running instance uses.
+fn names_the_item(name: &str, value: &str) -> bool {
+    let managed = ["Runtime", "State", "Cache", "Logs", "Configuration"]
+        .iter()
+        .any(|kind| name.starts_with(&format!("{kind}Directory")));
+    let bind = matches!(name, "BindPaths" | "BindReadOnlyPaths")
+        && !value.trim_start_matches('-').starts_with("/nix/store");
+    managed || bind
+}
 
 pub(crate) struct Settled {
     pub definition: UnitDefinition,
@@ -88,22 +102,19 @@ pub(crate) fn settle(
     degraded: &dyn Fn() -> Result<UnitDefinition>,
 ) -> Result<Settled> {
     let rungs = if user { USER_RUNGS } else { SYSTEM_RUNGS };
-    let harmless = find_path_program("true", has_root_directory(&full))?;
-    let harmless = harmless
-        .to_str()
-        .context("the probe's true is not valid UTF-8")?
-        .to_owned();
-    let key = cache_key(user, &probe_definition(&full, &harmless));
+    let harmless = harmless_program(has_root_directory(&full))?;
+    let key = cache_key(user, &probe_definition(&full, &harmless, user));
     let cached = key.as_ref().and_then(|key| load(user, key));
     let decision = match cached {
         Some(decision) => decision,
         None => {
             let mut probe = |definition: &UnitDefinition| {
-                probe_unit(user, &probe_definition(definition, &harmless))
+                probe_unit(user, &probe_definition(definition, &harmless, user))
             };
             let degraded = user.then_some(degraded);
             let decision = decide(&full, rungs, degraded, &mut probe)?;
-            if let Some(key) = &key {
+            // The degraded unit gives up the whole sandbox; a later run probes again.
+            if let (Some(key), false) = (&key, decision.degraded) {
                 store(user, key, &decision);
             }
             decision
@@ -118,8 +129,8 @@ struct Decision {
     rejected: Vec<String>,
     /// Indices into the rungs that are dropped.
     rungs: Vec<usize>,
-    /// Why the degraded unit is used; None when it is not.
-    degraded: Option<String>,
+    /// Whether the degraded unit is used.
+    degraded: bool,
 }
 
 #[derive(Debug)]
@@ -165,28 +176,63 @@ fn decide(
                         chosen = trial;
                     }
                 }
-                return Ok(Decision {
-                    rejected,
-                    rungs: chosen,
-                    degraded: None,
-                });
+                return recheck(full, rejected, chosen, false, probe);
             }
             Err(next) => failure = next,
         }
     }
     if let Some(degraded) = degraded {
-        match attempt(&degraded()?, &mut rejected, probe)? {
-            Ok(()) => {
-                return Ok(Decision {
-                    rejected,
-                    rungs: Vec::new(),
-                    degraded: Some(failure),
-                })
-            }
+        let degraded = degraded().map_err(|error| {
+            anyhow!(
+                "a probe unit with this sandbox failed ({}) and {error:#}, so cix did not start the program",
+                summary(&failure)
+            )
+        })?;
+        match attempt(&degraded, &mut rejected, probe)? {
+            Ok(()) => return recheck(full, rejected, Vec::new(), true, probe),
             Err(next) => failure = next,
         }
     }
-    bail!("a probe unit with this sandbox failed, so cix did not start the program: {failure}")
+    bail!(
+        "a probe unit with this sandbox failed, so cix did not start the program: {}",
+        summary(&failure)
+    )
+}
+
+/// The lines of a probe's journal that say what systemd could not set up.
+fn summary(failure: &str) -> String {
+    let lines = failure
+        .lines()
+        .filter(|line| line.contains("Failed to set up") || line.contains("Failed at step"))
+        .map(|line| line.split_once(": ").map_or(line, |(_, rest)| rest))
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        failure.to_owned()
+    } else {
+        lines.join("; ")
+    }
+}
+
+/// A weaker decision is used only when the full unit fails once more, so one passing failure
+/// cannot cost the sandbox.
+fn recheck(
+    full: &UnitDefinition,
+    mut rejected: Vec<String>,
+    rungs: Vec<usize>,
+    degraded: bool,
+    probe: &mut dyn FnMut(&UnitDefinition) -> Result<Outcome>,
+) -> Result<Decision> {
+    if attempt(full, &mut rejected, probe)?.is_ok() {
+        return Ok(Decision {
+            rejected,
+            ..Decision::default()
+        });
+    }
+    Ok(Decision {
+        rejected,
+        rungs,
+        degraded,
+    })
 }
 
 /// Probes `definition` without the properties refused so far; a refusal is added and probed
@@ -221,17 +267,15 @@ fn apply(
     full: UnitDefinition,
     degraded: &dyn Fn() -> Result<UnitDefinition>,
 ) -> Result<Settled> {
-    let base = match &decision.degraded {
-        Some(why) => {
-            eprintln!("warning: the user manager rejected mount-namespace sandboxing ({why})");
-            eprintln!(
-                "warning: running without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; this is the D13 degraded development path"
-            );
-            let degraded = degraded()?;
-            warn_degradations(&degraded.degradations);
-            degraded
-        }
-        None => full,
+    let base = if decision.degraded {
+        eprintln!(
+            "warning: dropped PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp and BindPaths: a probe unit with them failed twice; this is the D13 degraded development path"
+        );
+        let degraded = degraded()?;
+        warn_degradations(&degraded.degradations);
+        degraded
+    } else {
+        full
     };
     let reason = |name: &str, value: &str| {
         if decision.rejected.iter().any(|rejected| rejected == name) {
@@ -257,7 +301,7 @@ fn apply(
     warn_degradations(&degradations);
     Ok(Settled {
         definition: retain(&base, |name, value| reason(name, value).is_none()),
-        degraded: decision.degraded.is_some() || !degradations.is_empty(),
+        degraded: decision.degraded || !degradations.is_empty(),
     })
 }
 
@@ -296,14 +340,19 @@ fn has_root_directory(definition: &UnitDefinition) -> bool {
         .any(|(name, _)| name == "RootDirectory")
 }
 
-/// The unit's sandbox around `harmless`: every command becomes `harmless` with its prefix kept,
-/// and a plain control process after the start and a `+` one after the stop stand in for the
-/// readiness probes and the GC-root cleanup, since some hosts fail only those.
-fn probe_definition(definition: &UnitDefinition, harmless: &str) -> UnitDefinition {
+/// The unit's sandbox around `harmless`: every command becomes `harmless` with its prefix kept.
+/// A plain control process after the start stands in for readiness probes and shows what a
+/// manager applies only to control processes: a user manager ignores PrivateIPC for the main
+/// process and fails it in a control process. In system mode a `+` one after the stop stands in
+/// for the GC-root cleanup, added after the probe; under `--user` the real unit has none. A bind
+/// of a store path stands in for the item's binds.
+fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> UnitDefinition {
     let mut properties = definition
         .properties
         .iter()
-        .filter(|(name, _)| !NOT_PROBED.contains(&name.as_str()))
+        .filter(|(name, value)| {
+            !NOT_PROBED.contains(&name.as_str()) && !names_the_item(name, value)
+        })
         .map(|(name, value)| {
             if name.starts_with("Exec") {
                 let prefix = value
@@ -316,8 +365,15 @@ fn probe_definition(definition: &UnitDefinition, harmless: &str) -> UnitDefiniti
             }
         })
         .collect::<Vec<_>>();
+    let binds =
+        |(name, _): &(String, String)| matches!(name.as_str(), "BindPaths" | "BindReadOnlyPaths");
+    if definition.properties.iter().any(binds) && !properties.iter().any(binds) {
+        properties.push(("BindReadOnlyPaths".into(), harmless.into()));
+    }
     properties.push(("ExecStartPost".into(), harmless.into()));
-    properties.push(("ExecStopPost".into(), format!("+{harmless}")));
+    if !user {
+        properties.push(("ExecStopPost".into(), format!("+{harmless}")));
+    }
     UnitDefinition {
         properties,
         argv: vec![harmless.into()],
@@ -326,11 +382,31 @@ fn probe_definition(definition: &UnitDefinition, harmless: &str) -> UnitDefiniti
     }
 }
 
+/// A `true` the sandbox cannot hide: from the store, or, without a closed root, the system's.
+fn harmless_program(closed_root: bool) -> Result<String> {
+    let program = match find_path_program("true", true) {
+        Ok(program) => program,
+        Err(error) if closed_root => return Err(error),
+        Err(error) => ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+            .ok_or(error)?,
+    };
+    program
+        .to_str()
+        .map(str::to_owned)
+        .context("the probe's true is not valid UTF-8")
+}
+
+/// Whether the probe unit ran and how it ended, from systemd's own state: a unit that failed
+/// stays loaded as failed (no `--collect`). Anything else means it did not run to completion, and
+/// cix cannot tell what the host can do.
 fn probe_unit(user: bool, definition: &UnitDefinition) -> Result<Outcome> {
     let name = format!("cix-probe-{}.service", nonce());
     let mut command = transient_command(&name, user, definition)?;
     command
-        .args(["--quiet", "--collect", "--wait", "--service-type=oneshot"])
+        .args(["--quiet", "--wait", "--service-type=oneshot"])
         .arg("--")
         .args(&definition.argv)
         .stdin(Stdio::null());
@@ -345,8 +421,29 @@ fn probe_unit(user: bool, definition: &UnitDefinition) -> Result<Outcome> {
     if !rejected.is_empty() {
         return Ok(Outcome::Rejected(rejected));
     }
-    let error = with_unit_diagnostics(anyhow!("{}", stderr.trim()), &name, user);
-    Ok(Outcome::Failed(format!("{error:#}")))
+    let state = systemctl(user, &["show", "--property=ActiveState", "--value", &name]);
+    if state.as_deref().map(str::trim) == Some("failed") {
+        let error = with_unit_diagnostics(anyhow!("{}", stderr.trim()), &name, user);
+        let _ = systemctl(user, &["reset-failed", &name]);
+        return Ok(Outcome::Failed(format!("{error:#}")));
+    }
+    let _ = systemctl(user, &["stop", &name]);
+    bail!(
+        "the probe unit {name} did not run to completion, so cix cannot tell what this host can isolate and did not start the program; run it again ({})",
+        stderr.trim()
+    )
+}
+
+fn systemctl(user: bool, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("systemctl");
+    if user {
+        command.arg("--user");
+    }
+    let output = command.args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Per boot, systemd version and probe unit; None when either cannot be read, so nothing is
@@ -360,12 +457,7 @@ fn cache_key(user: bool, probe: &UnitDefinition) -> Option<String> {
         .lines()
         .next()
         .hash(&mut hasher);
-    for (name, value) in &probe.properties {
-        // It names the item, whose paths other properties carry when they matter.
-        if name != "LogExtraFields" {
-            (name, value).hash(&mut hasher);
-        }
-    }
+    probe.properties.hash(&mut hasher);
     Some(format!("{:016x}", hasher.finish()))
 }
 
@@ -442,29 +534,54 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_runs_the_sandbox_around_a_harmless_command() {
+    fn the_probe_tests_the_sandbox_not_the_item() {
         let definition = unit(&[
             ("Type", "exec"),
             ("Slice", "cix-run.slice"),
             ("Restart", "on-failure"),
+            ("LogExtraFields", "CIX_ITEM=/nix/store/x-item"),
             ("PrivateUsers", "yes"),
+            ("StateDirectory", "cix-run-app"),
+            ("RuntimeDirectoryMode", "0700"),
+            ("BindPaths", "%S/cix-run-app:/var/lib/app"),
+            ("BindPaths", "/srv/operator:/data"),
             ("ExecStartPre", "/nix/store/x-tool/bin/prepare"),
             ("ExecStartPost", "-/nix/store/x-tool/bin/ready --port 8080"),
         ]);
-        let probe = probe_definition(&definition, "/bin/true");
-        assert_eq!(probe.argv, ["/bin/true"]);
-        assert!(probe.environment.is_empty());
-        assert_eq!(
-            probe.properties,
+        let expected = |rest: &[(&str, &str)]| {
             [
                 ("PrivateUsers", "yes"),
                 ("ExecStartPre", "/bin/true"),
                 ("ExecStartPost", "-/bin/true"),
+                ("BindReadOnlyPaths", "/bin/true"),
                 ("ExecStartPost", "/bin/true"),
-                ("ExecStopPost", "+/bin/true"),
             ]
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .iter()
+            .chain(rest)
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect::<Vec<_>>()
+        };
+        let user = probe_definition(&definition, "/bin/true", true);
+        assert_eq!(user.argv, ["/bin/true"]);
+        assert!(user.environment.is_empty());
+        assert_eq!(user.properties, expected(&[]));
+        let system = probe_definition(&definition, "/bin/true", false);
+        assert_eq!(
+            system.properties,
+            expected(&[("ExecStopPost", "+/bin/true")])
         );
+
+        let closed = unit(&[
+            ("RootDirectory", "/run/cix/root"),
+            ("BindReadOnlyPaths", "/nix/store"),
+        ]);
+        let closed = probe_definition(&closed, "/bin/true", true);
+        assert!(closed
+            .properties
+            .contains(&("BindReadOnlyPaths".into(), "/nix/store".into())));
+        assert!(!closed
+            .properties
+            .contains(&("BindReadOnlyPaths".into(), "/bin/true".into())));
     }
 
     #[test]
@@ -476,14 +593,8 @@ mod tests {
     #[test]
     fn only_what_the_host_cannot_do_is_dropped() {
         let full = unit(SANDBOX);
-        let decision = decide(
-            &full,
-            USER_RUNGS,
-            None,
-            &mut host(&["PrivateIPC", "TemporaryFileSystem"]),
-        )
-        .unwrap();
-        assert_eq!(decision.rungs, [0, 1]);
+        let decision = decide(&full, USER_RUNGS, None, &mut host(&["PrivateIPC"])).unwrap();
+        assert_eq!(decision.rungs, [0]);
         let settled = apply(&decision, USER_RUNGS, full, &|| unreachable!()).unwrap();
         let names = settled
             .definition
@@ -493,7 +604,12 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             names,
-            ["PrivateUsers", "PrivateDevices", "CapabilityBoundingSet"]
+            [
+                "PrivateUsers",
+                "PrivateDevices",
+                "CapabilityBoundingSet",
+                "TemporaryFileSystem"
+            ]
         );
         assert!(!settled.definition.text.contains("PrivateIPC"));
         assert!(settled.degraded);
@@ -507,9 +623,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             decision.rungs,
-            [2],
+            [1],
             "the rungs tried before it are restored"
         );
+    }
+
+    #[test]
+    fn a_probe_that_fails_once_weakens_nothing() {
+        let mut probes = 0;
+        let mut probe = |_: &UnitDefinition| {
+            probes += 1;
+            Ok(if probes == 1 {
+                Outcome::Failed("passing failure".into())
+            } else {
+                Outcome::Ran
+            })
+        };
+        let decision = decide(&unit(SANDBOX), USER_RUNGS, None, &mut probe).unwrap();
+        assert_eq!(decision, Decision::default());
     }
 
     #[test]
@@ -545,7 +676,7 @@ mod tests {
             &mut host(&["PrivateUsers"]),
         )
         .unwrap();
-        assert_eq!(decision.degraded.as_deref(), Some("PrivateUsers failed"));
+        assert!(decision.degraded);
         assert!(decision.rungs.is_empty());
 
         let error = decide(
@@ -563,7 +694,7 @@ mod tests {
         let decision = Decision {
             rejected: vec!["PrivatePIDs".into()],
             rungs: vec![0, 1],
-            degraded: Some("why".into()),
+            degraded: true,
         };
         let bytes = serde_json::to_vec(&decision).unwrap();
         assert_eq!(

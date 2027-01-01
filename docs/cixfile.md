@@ -584,10 +584,10 @@ wins over the item; `cix compose diff` reports an effective SHM change. Services
 share memory name one group in compose, `shm: {"group": "bus", "size": "256M"}`: they share
 both kinds, through one tmpfs and one IPC namespace that a holder unit keeps, and nothing else,
 not `/tmp`, the network or process ids. The group's `size` replaces the items' `SHM`, and
-members that give a size must agree. Under `cix run --user`, some user managers fail a unit with
-its own `/dev/shm` or System V IPC in a process next to the program; cix finds that with a probe
-unit before the run and drops what fails with a `warning: dropped` line, so the service shares
-the host's. `grants:` is reserved for the future explicit
+members that give a size must agree. Under `cix run --user`, some user managers ignore System
+V IPC isolation for the program and fail it in a process next to the program; cix finds that
+with a probe unit before the run and drops it with a `warning: dropped` line, so the service
+shares the host's. `grants:` is reserved for the future explicit
 compose-side loosening field; it is deliberately not accepted yet, so compose cannot silently
 widen device access.
 
@@ -731,7 +731,10 @@ output, and returns the command's exit status. Apps have no setup hooks, ports, 
 or log/config/run role directories.
 
 An anonymous `cix run` holds an indirect Nix GC root for the item's unit lifetime, then its
-visible `ExecStopPost=` removes that root when the unit stops. Tags remain the durable naming
+visible `ExecStopPost=` removes that root when the unit stops. Under `--user` the unit has no
+such command, because a user manager fails it next to a mount namespace: cix removes the root
+after a foreground run and at `cix stop`, and the next `cix run` removes a root whose unit
+systemd no longer knows. Tags remain the durable naming
 and GC-root mechanism; an untagged item becomes collectable again after its run ends (D63).
 
 <a id="runtime-path"></a>

@@ -7,7 +7,7 @@ use crate::degradation::warn_degradations;
 use crate::manager::{build_app_unit, nonce, run_transient_app, start_scheduled_app};
 use crate::runtime::RunOptions;
 use crate::target::ResolvedService;
-use crate::unit::UnitMode;
+use crate::unit::{UnitDefinition, UnitMode};
 
 pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<()> {
     if options.detach {
@@ -16,39 +16,13 @@ pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<(
     if !options.port.is_empty() {
         bail!("cix run -p/--port is not valid for manifest kind app (D47)");
     }
-    let config = ResolvedConfig::resolve(&target.service, &options.env, &[])?;
-    let mode = if options.user {
-        UnitMode::UserFull
-    } else {
-        UnitMode::System
-    };
-    let definition = build_app_unit(
-        &target.output,
-        &target.name,
-        &target.service,
-        &config,
-        mode,
-        options.closed_root,
-        &format!("cix-run-{}-app.service", target.name),
-    )?;
-    warn_degradations(&definition.degradations);
-    let settled = crate::preflight::settle(options.user, definition, &|| {
-        build_app_unit(
-            &target.output,
-            &target.name,
-            &target.service,
-            &config,
-            UnitMode::UserDegraded,
-            options.closed_root,
-            &format!("cix-run-{}-app.service", target.name),
-        )
-    })?;
+    let definition = settled_app_unit(&target, options, "app")?;
     let name = format!("cix-run-{}-{}.service", target.name, nonce());
     finish_app(run_transient_app(
         &name,
         options.user,
         &target.output,
-        &settled.definition,
+        &definition,
     )?)
 }
 
@@ -66,22 +40,7 @@ pub(crate) fn schedule_app(
     if !options.port.is_empty() {
         bail!("cix run -p/--port is not valid for manifest kind app (D47)");
     }
-    let config = ResolvedConfig::resolve(&target.service, &options.env, &[])?;
-    let mode = if options.user {
-        UnitMode::UserFull
-    } else {
-        UnitMode::System
-    };
-    let definition = build_app_unit(
-        &target.output,
-        &target.name,
-        &target.service,
-        &config,
-        mode,
-        options.closed_root,
-        &format!("cix-run-{}-scheduled.service", target.name),
-    )?;
-    warn_degradations(&definition.degradations);
+    let definition = settled_app_unit(&target, options, "scheduled")?;
     start_scheduled_app(
         &target.output,
         &target.name,
@@ -89,6 +48,35 @@ pub(crate) fn schedule_app(
         schedule,
         &definition,
     )
+}
+
+/// The app's unit with what the host cannot do dropped, decided by a probe unit.
+fn settled_app_unit(
+    target: &ResolvedService,
+    options: &RunOptions,
+    role: &str,
+) -> Result<UnitDefinition> {
+    let config = ResolvedConfig::resolve(&target.service, &options.env, &[])?;
+    let build = |mode| {
+        build_app_unit(
+            &target.output,
+            &target.name,
+            &target.service,
+            &config,
+            mode,
+            options.closed_root,
+            &format!("cix-run-{}-{role}.service", target.name),
+        )
+    };
+    let definition = build(if options.user {
+        UnitMode::UserFull
+    } else {
+        UnitMode::System
+    })?;
+    warn_degradations(&definition.degradations);
+    let settled =
+        crate::preflight::settle(options.user, definition, &|| build(UnitMode::UserDegraded))?;
+    Ok(settled.definition)
 }
 
 fn finish_app(status: ExitStatus) -> Result<()> {
