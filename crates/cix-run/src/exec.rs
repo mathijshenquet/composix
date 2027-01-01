@@ -56,19 +56,8 @@ pub fn exec(options: ExecOptions) -> Result<()> {
         state.env.insert("TERM".into(), term);
     }
 
-    let argv = if options.command.is_empty() {
-        let shell = resolve_shell(&state.env)?;
-        let source = match shell.source {
-            ShellSource::ServicePath => "unit PATH",
-            ShellSource::OperatorPath => "operator fallback PATH",
-        };
-        eprintln!("cix exec: using shell {} ({source})", shell.path.display());
-        vec![shell.path.to_string_lossy().into_owned()]
-    } else {
-        options.command
-    };
-
     if options.user {
+        let argv = command_or_shell(options.command, &state.env)?;
         eprintln!(
             "=== warning: cix exec --user is degraded; namespaces are not joined and the command runs as the caller ==="
         );
@@ -97,7 +86,7 @@ pub fn exec(options: ExecOptions) -> Result<()> {
         state.uid,
         state.gid,
         options.root,
-        &argv,
+        options.command,
         &state.env,
     )
 }
@@ -336,12 +325,25 @@ fn spawn_user_command(argv: &[String], env: &BTreeMap<String, String>) -> Result
     process::exit(status.code().unwrap_or(1));
 }
 
+fn command_or_shell(command: Vec<String>, env: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    if !command.is_empty() {
+        return Ok(command);
+    }
+    let shell = resolve_shell(env)?;
+    let source = match shell.source {
+        ShellSource::ServicePath => "unit PATH",
+        ShellSource::OperatorPath => "operator fallback PATH",
+    };
+    eprintln!("cix exec: using shell {} ({source})", shell.path.display());
+    Ok(vec![shell.path.to_string_lossy().into_owned()])
+}
+
 fn join_and_exec(
     namespaces: Vec<Namespace>,
     uid: u32,
     gid: u32,
     keep_root: bool,
-    argv: &[String],
+    command: Vec<String>,
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
     for namespace in &namespaces {
@@ -353,6 +355,8 @@ fn join_and_exec(
         }
     }
 
+    // Only now the files are those of the service.
+    let argv = command_or_shell(command, env)?;
     let program = resolve_program(&argv[0], env)?;
     let program = c_string(program.as_os_str().as_encoded_bytes(), "command path")?;
     let arguments = argv

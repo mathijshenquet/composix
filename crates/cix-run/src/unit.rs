@@ -528,18 +528,12 @@ fn add_closed_root(
         .to_str()
         .context("closed-root path is not valid UTF-8")?
         .replace('%', "%%");
-    let gc_roots = closed_root
-        .gc_root_directory()
-        .to_str()
-        .context("closed-root GC-root path is not valid UTF-8")?
-        .replace('%', "%%");
     properties.extend([
         ("RootDirectory".into(), root.clone()),
         ("MountAPIVFS".into(), "yes".into()),
         ("BindReadOnlyPaths".into(), "/nix/store".into()),
         ("BindPaths".into(), format!("{root}/nss/passwd:/etc/passwd")),
         ("BindPaths".into(), format!("{root}/nss/group:/etc/group")),
-        ("BindPaths".into(), format!("{gc_roots}:{gc_roots}")),
     ]);
     let identity = closed_root_identity(mode, options, closed_root)?;
     if mode == UnitMode::System

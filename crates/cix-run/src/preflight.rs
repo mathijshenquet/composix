@@ -21,7 +21,7 @@ use crate::manager::{find_path_program, nonce, transient_command, with_unit_diag
 use crate::unit::{UnitDefinition, UnitDegradation};
 
 /// Changes when the rungs or the probe's shape change, so an older cached decision is not used.
-const CACHE_VERSION: &str = "2";
+const CACHE_VERSION: &str = "3";
 
 /// One thing a host may be unable to do, dropped as a whole.
 struct Rung {
@@ -298,7 +298,7 @@ fn apply(
 ) -> Result<Settled> {
     let base = if decision.degraded {
         eprintln!(
-            "warning: dropped PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp and BindPaths: a probe unit with them failed twice; this is the D13 degraded development path"
+            "warning: dropped the closed root, PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp and BindPaths, so the program sees the files of this host: a probe unit with them failed twice; this is the D13 degraded development path"
         );
         let degraded = degraded()?;
         warn_degradations(&degraded.degradations);
@@ -478,7 +478,8 @@ fn systemctl(user: bool, args: &[&str]) -> Option<String> {
 }
 
 /// Per boot, systemd version and probe unit; None when either cannot be read, so nothing is
-/// cached.
+/// cached. The root and the dynamic user carry the name of the run, and say nothing about the
+/// host.
 fn cache_key(user: bool, probe: &UnitDefinition) -> Option<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let version = Command::new("systemctl").arg("--version").output().ok()?;
@@ -488,7 +489,14 @@ fn cache_key(user: bool, probe: &UnitDefinition) -> Option<String> {
         .lines()
         .next()
         .hash(&mut hasher);
-    probe.properties.hash(&mut hasher);
+    let dynamic = probe
+        .properties
+        .iter()
+        .any(|(name, value)| name == "DynamicUser" && value == "yes");
+    for (name, value) in &probe.properties {
+        let of_this_run = name == "RootDirectory" || (dynamic && name == "User");
+        (name, (!of_this_run).then_some(value)).hash(&mut hasher);
+    }
     Some(format!("{:016x}", hasher.finish()))
 }
 

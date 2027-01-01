@@ -32,7 +32,6 @@ MountAPIVFS=yes
 BindReadOnlyPaths=/nix/store
 BindPaths=/run/cix/closed-roots/cix-audit-system.service/nss/passwd:/etc/passwd
 BindPaths=/run/cix/closed-roots/cix-audit-system.service/nss/group:/etc/group
-BindPaths=/run/cix/gcroots:/run/cix/gcroots
 PrivateUsers=yes
 BindReadOnlyPaths=/etc/resolv.conf:/etc/resolv.conf
 BindReadOnlyPaths=-/etc/hosts

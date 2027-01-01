@@ -669,7 +669,8 @@ Host data, shared surfaces, devices and the network enter only through their dec
 materialization or claim. Under `--user` the same root is built; where the user manager or the
 kernel cannot do that, cix says so and runs without a sandbox.
 
-`cix exec` and `cix debug` see the same files. A program of the host is not among them, so name
+`cix exec` and `cix debug` see the same files, except `cix exec --user`, which runs next to the
+service and sees the host. A program of the host is not among them, so name
 one of the item or a path in `/nix/store`.
 
 <a id="restart"></a>

@@ -464,8 +464,8 @@ complete; trace self-write hygiene closed; tour determinism closed (incl. the
 teardown race); corpus at 30→32 in flight; CIP-107's legacy-narHash inventory is
 down to 3 (2 filestash-walled, 1 pnpm-gated). Awaiting Mathijs: 0.1 scope +
 naming-table drafts (docs redo personally by Mathijs is a recorded 0.1 item),
-k8s wave 1, ribbon trio — and unchanged behind those: the phase-2 closed-root
-flip, D26/D27 named networks and `talks-to`, the publish era, and the reconciler.
+k8s wave 1, ribbon trio — and unchanged behind those:
+D26/D27 named networks and `talks-to`, the publish era, and the reconciler.
 
 - ✅ D29 — **spec v3**: (a) `listeners` field per the dstyle proposal — an activated-listener
   contract *distinct from* `ports` (fd-inherit means NO IP-socket grant; `FileDescriptorName=`

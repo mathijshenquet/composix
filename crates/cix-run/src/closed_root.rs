@@ -11,7 +11,6 @@ const HOSTS_SKELETON_V1: &str = "127.0.0.1 localhost\n::1 localhost\n";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedRootOptions {
     root_directory: PathBuf,
-    gc_root_directory: PathBuf,
     identity_override: Option<String>,
     resolver_source: PathBuf,
 }
@@ -19,10 +18,6 @@ pub struct ClosedRootOptions {
 impl ClosedRootOptions {
     pub fn root_directory(&self) -> &Path {
         &self.root_directory
-    }
-
-    pub(crate) fn gc_root_directory(&self) -> &Path {
-        &self.gc_root_directory
     }
 
     pub fn with_identity_override(mut self, identity: impl Into<String>) -> Self {
@@ -68,7 +63,6 @@ pub fn options_for_unit(unit: &str, user: bool) -> Result<ClosedRootOptions> {
         root_directory: runtime
             .join("closed-roots")
             .join(unit.replace(r"\x2d", "+")),
-        gc_root_directory: runtime.join("gcroots"),
         identity_override: None,
         resolver_source: PathBuf::from("/etc/resolv.conf"),
     })
@@ -79,12 +73,6 @@ pub fn prepare(options: &ClosedRootOptions) -> Result<()> {
     let etc = root.join("etc");
     let usr_bin = root.join("usr/bin");
     let nss = root.join("nss");
-    fs::create_dir_all(&options.gc_root_directory).with_context(|| {
-        format!(
-            "creating closed-root GC-root directory {}",
-            options.gc_root_directory.display()
-        )
-    })?;
     fs::create_dir_all(&etc)
         .with_context(|| format!("creating closed-root directory {}", etc.display()))?;
     // Where /bin is missing systemd links it to usr/bin, and then the alias of env is a loop.
@@ -291,7 +279,6 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let options = ClosedRootOptions {
             root_directory: temporary.path().join("closed-roots/cix-test.service"),
-            gc_root_directory: temporary.path().join("gcroots"),
             identity_override: None,
             resolver_source: PathBuf::from("/etc/resolv.conf"),
         };
@@ -299,7 +286,6 @@ mod tests {
         prepare(&options).unwrap();
         prepare(&options).expect("a second preparation of the same root succeeds");
 
-        assert!(options.gc_root_directory.is_dir());
         assert!(options.root_directory.join("nss/passwd").is_file());
         assert_eq!(
             fs::read_to_string(options.root_directory.join("etc/hosts")).unwrap(),

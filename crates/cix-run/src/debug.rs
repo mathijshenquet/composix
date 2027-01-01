@@ -75,6 +75,7 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
     let name = debug_name(&target.name);
     let root = prepared_root(&name, options.user)?;
     let mut unit_options = app_unit_options(&target.name);
+    unit_options.naming.unit = name.clone();
     unit_options.closed_root = Some(root.clone());
     let build = |mode: UnitMode, capabilities: &HostCapabilities| {
         debug_definition(

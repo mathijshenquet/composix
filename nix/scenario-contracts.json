@@ -242,6 +242,11 @@
       "index-local",
       "runtime-core"
     ],
+    "scenario-run-roots": [
+      "index-local",
+      "runtime-closed-root",
+      "runtime-core"
+    ],
     "scenario-control-socket": [
       "compose-core",
       "compose-directories",

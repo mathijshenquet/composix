@@ -33,14 +33,14 @@ pub struct StartedUnit {
 }
 
 pub(crate) fn start_scheduled_app(
+    service: &str,
     output: &Path,
     app_name: &str,
     user: bool,
     schedule: &str,
     definition: &UnitDefinition,
 ) -> Result<()> {
-    let stem = format!("cix-run-{app_name}-{}", nonce());
-    let service = format!("{stem}.service");
+    let stem = service.strip_suffix(".service").unwrap_or(service);
     let timer = format!("{stem}.timer");
     let root_service = format!("{stem}-root.service");
     let root = gc_root_link(&timer, user)?;
@@ -60,14 +60,14 @@ pub(crate) fn start_scheduled_app(
     let timer_text = format!(
         "[Unit]\nDescription=cix scheduled app: {app_name}\nRequires={root_service}\nAfter={root_service}\n\n[Timer]\nOnCalendar={schedule}\nUnit={service}\n"
     );
-    let definition = with_log_unit_name(definition, &service);
+    let definition = with_log_unit_name(definition, service);
     let service_text = definition.text.replacen(
         "\n\n[Service]\n",
         &format!("\nPartOf={timer}\n\n[Service]\n"),
         1,
     );
     let paths = [
-        (directory.join(&service), service_text),
+        (directory.join(service), service_text),
         (directory.join(&timer), timer_text),
         (directory.join(&root_service), root_text),
     ];
@@ -143,6 +143,7 @@ fn start_service_with_options(
 ) -> Result<StartedUnit> {
     let name = format!("cix-run-{service_name}-{}.service", nonce());
     let mut unit_options = unit_options.clone();
+    unit_options.naming.unit = name.clone();
     unit_options.closed_root = Some(prepared_root(&name, user)?);
     let mode = if user {
         UnitMode::UserFull
@@ -231,6 +232,7 @@ pub(crate) fn build_app_unit(
     unit_name: &str,
 ) -> Result<UnitDefinition> {
     let mut options = app_unit_options(service_name);
+    options.naming.unit = unit_name.to_owned();
     options.closed_root = Some(prepared_root(unit_name, mode != UnitMode::System)?);
     let build = |capabilities: &HostCapabilities| {
         build_unit_with_options(

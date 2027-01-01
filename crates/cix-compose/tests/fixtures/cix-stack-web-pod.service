@@ -15,7 +15,6 @@ MountAPIVFS=yes
 BindReadOnlyPaths=/nix/store
 BindPaths=/run/cix/closed-roots/cix-stack-web.service/nss/passwd:/etc/passwd
 BindPaths=/run/cix/closed-roots/cix-stack-web.service/nss/group:/etc/group
-BindPaths=/run/cix/gcroots:/run/cix/gcroots
 User=cix-stack-web
 PrivateUsers=yes
 RuntimeDirectory=cix-nss-9039c4fc04302544
