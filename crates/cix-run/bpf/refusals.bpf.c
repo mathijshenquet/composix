@@ -10,6 +10,7 @@ typedef unsigned short __u16;
 typedef unsigned int __u32;
 typedef int __s32;
 typedef unsigned long long __u64;
+typedef long long __s64;
 
 #define SEC(name) __attribute__((section(name), used))
 #define CORE __attribute__((preserve_access_index))
@@ -123,6 +124,11 @@ static inline __attribute__((always_inline)) int is_unit_name(const char *s, lon
     return 0;
 }
 
+// Signed: another CPU can have stored a start that is later than this CPU's `now`.
+static inline __attribute__((always_inline)) int window_over(__u64 now, __u64 start) {
+    return (__s64)(now - start) >= (__s64)WINDOW_NS;
+}
+
 SEC("fexit/__cgroup_bpf_run_filter_sock_addr")
 int on_sock_addr(__u64 *ctx) {
     // Linux 6.7+ signature: (sk [0], uaddr [1], uaddrlen [2], atype [3], t_ctx [4], flags [5]) -> ret [6].
@@ -184,7 +190,7 @@ int on_sock_addr(__u64 *ctx) {
     }
 
     __u64 bstart = budget->start;
-    if (now - bstart >= WINDOW_NS &&
+    if (window_over(now, bstart) &&
         __sync_val_compare_and_swap(&budget->start, bstart, now) == bstart)
         budget->used = 0;
 
@@ -196,7 +202,7 @@ int on_sock_addr(__u64 *ctx) {
             claimed = 1;
     } else {
         __u64 prev = *reported;
-        if (now - prev >= WINDOW_NS &&
+        if (window_over(now, prev) &&
             __sync_val_compare_and_swap(reported, prev, now) == prev)
             claimed = 1;
     }
