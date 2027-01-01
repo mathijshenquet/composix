@@ -160,7 +160,7 @@ The log shows who was active, in order. There is one change, and no moment with
 two:
 
 ```console
-$ sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | cut -d' ' -f2-
+$ sort -s -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | cut -d' ' -f2-
 one active
 one passive
 two active
@@ -170,7 +170,7 @@ The new version took three seconds to warm up. The old one went on sending
 meanwhile, so the longest silence is far shorter than that:
 
 ```console
-$ sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | awk 'p && $1 - p > m { m = $1 - p } { p = $1 } END { print (m < 1 ? "under 1 s" : m " s") }'
+$ sort -s -n /var/lib/cix-weather-alerts/var/lib/alerts/log | awk 'p && $1 - p > m { m = $1 - p } { p = $1 } END { print (m < 1 ? "under 1 s" : m " s") }'
 under 1 s
 ```
 
@@ -221,7 +221,7 @@ A rollback is a handover too, in the other direction:
 ```console
 $ cix rollback weather > /dev/null
 $ until grep -q 'two passive' /var/lib/cix-weather-alerts/var/lib/alerts/log; do sleep 1; done; \
-  sort -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
+  sort -s -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
 two passive
 one active
 ```
