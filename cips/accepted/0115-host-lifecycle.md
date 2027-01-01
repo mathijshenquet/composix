@@ -112,10 +112,13 @@ out.
   compose. Whether the resolver lives on loopback is a fact of the host, and
   the maker of the item cannot know it.
 - A refused bind is silent: the program only gets `EPERM`, and systemd logs
-  nothing. `cix ps` shows which ports a service may bind. `cix refusals` shows
-  refused binds live, with the unit, the protocol and the port, for as long as
-  it runs. Always watching would need a permanent root process that hooks a
-  kernel function without a stable interface, so cix does not do that.
+  nothing. `cix ps` shows which ports a service may bind. A small service,
+  `cix-refusals.service`, writes each refused bind to the journal of the
+  service it happened to, with the protocol and the port. So `cix logs` and
+  `journalctl -u` show it, and there is no new command. The NixOS module turns
+  it on by default. It has as few rights as it can, and limits repeats. It
+  hooks a kernel function without a stable interface: where that fails, it
+  says so, and everything else keeps working, the refusals included.
 
 ### 3.5 Limits are operator policy, in compose
 
@@ -196,7 +199,9 @@ Adopted 2027-01-01 (Mathijs), as recommended:
 4. This goes before the epoch sweep. The name stays `cix`,
    so unit names are settled and the rename is off.
 5. The operator may open loopback in compose (same day).
-6. Refused binds are watched on demand, not always (same day).
+6. Refused binds are always watched, by a small service that writes to the
+   journal. This replaces the command `cix refusals`, which was decided
+   earlier the same day: an existing place to look beats a new command.
 
 ## Changelog
 
