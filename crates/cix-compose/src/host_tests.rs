@@ -26,6 +26,14 @@ fn generation(n: u32, units: &[(&str, &str, &str, &str)]) -> PathBuf {
     fs::create_dir_all(path.join("units")).unwrap();
     let mut entries = serde_json::Map::new();
     for (unit, kind, service, text) in units {
+        let text = match unit.split_once('@') {
+            Some((_, instance)) if *kind == "instance" => {
+                let instance = instance.strip_suffix(".service").unwrap();
+                let file = crate::instances::env_file(COMPOSITE, service, instance);
+                format!("{text}\nEnvironmentFile={}\n", file.display())
+            }
+            _ => (*text).to_owned(),
+        };
         fs::write(path.join("units").join(unit), text).unwrap();
         let mut entry = serde_json::json!({ "kind": kind });
         if !service.is_empty() {

@@ -640,7 +640,7 @@ fn render_units(
         }
         // An instance of a service in a closed root has a closed root of its own, named
         // after its own unit, so that the other can start or stop next to it.
-        let compile = |unit: &str| {
+        let compile = |unit: &str, own: Vec<(String, String)>| {
             compile_unit_for_host(
                 &checked_service.store_path,
                 &directory_segment(service_name),
@@ -654,7 +654,7 @@ fn render_units(
                         target: target.clone(),
                         directory_prefix: prefix.clone(),
                     },
-                    extra_properties: extra_properties.clone(),
+                    extra_properties: extra_properties.iter().cloned().chain(own).collect(),
                     unit_properties: Vec::new(),
                     log_fields: vec![
                         ("CIX_COMPOSITE".into(), composite.clone()),
@@ -690,7 +690,7 @@ fn render_units(
             )
             .with_context(|| format!("compiling children.{service_name}"))
         };
-        let compiled = compile(&service_unit)?;
+        let compiled = compile(&service_unit, Vec::new())?;
         degradations.extend(
             compiled
                 .degradations
@@ -735,30 +735,21 @@ fn render_units(
         if declaration.handover.is_some() {
             for instance in instances::INSTANCES {
                 let unit = instances::unit_name(&service_unit, instance);
-                let text = if closed_root {
-                    add_unit_dependencies(
-                        &compile(&unit)?.text,
-                        &target,
-                        &requires,
-                        &after,
-                        &unit_properties,
-                    )
-                } else {
-                    text.clone()
-                };
+                // Compiled under its own name: in a closed root it gets a root of its own.
+                let own = instances::unit_properties(composite, service_name, instance)?;
+                let text = add_unit_dependencies(
+                    &compile(&unit, own)?.text,
+                    &target,
+                    &requires,
+                    &after,
+                    &unit_properties,
+                );
                 units.insert(
                     unit.clone(),
                     instances::render(
                         &text,
-                        &format!("{prefix}-{service_segment}"),
-                        &instances::env_file(composite, service_name, instance),
-                        &instances::hook_command(composite, service_name, instance)?,
+                        &format!("{prefix}-{}", directory_segment(service_name)),
                         instance,
-                        checked_service
-                            .spec
-                            .readiness
-                            .as_ref()
-                            .map(|readiness| readiness.timeout.as_str()),
                     ),
                 );
                 // A start of the composite's target starts the service again; the

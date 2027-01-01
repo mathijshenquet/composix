@@ -143,11 +143,18 @@ scenario.nodeWith {
       return int(machine.succeed(f"cat /tmp/{file}.rc")), machine.succeed(f"cat /tmp/{file}.log")
 
   def escaped(service):
-      # As cix names units and files after a service path.
+      # As cix names units and records after a service path.
       return service.replace("-", "\\x2d").replace("/", "-")
 
+  def segment(service):
+      # As cix names directories and env files after a service path: without a backslash.
+      return service.replace("-", "+").replace("/", "-")
+
   def state(composite, service):
-      return f"'/var/lib/cix-{composite}-{escaped(service)}/var/lib/lease'"
+      return f"'/var/lib/cix-{composite}-{segment(service)}/var/lib/lease'"
+
+  def env_file(composite, service, colour):
+      return f"'/run/cix-compose/{composite}/instances/{segment(service)}@{colour}.env'"
 
   def sign(composite, service, name):
       machine.succeed(f"touch {state(composite, service)}/'{name}'")
@@ -297,6 +304,10 @@ scenario.nodeWith {
       machine.succeed("nix-collect-garbage")
       machine.succeed("/run/current-system/specialisation/switched/bin/switch-to-configuration test")
       machine.succeed(f"test -e {old}/units/{unit('solo', 'lease', 'blue')}")
+      # Its hooks run the launcher and the cix that its generation keeps.
+      hook = machine.succeed(f"grep -oP '^ExecCondition=\\+\\K/nix/store/[^/]+' {old}/units/{unit('solo', 'lease', 'blue')}").strip()
+      assert "clean-exec" in machine.succeed(f"grep '^ExecCondition=' {old}/units/{unit('solo', 'lease', 'blue')}"), hook
+      machine.succeed(f"for root in /var/lib/cix-compose/gcroots/solo/$(basename {old})/*.root; do readlink -f $root; done | grep -qx {hook}")
       machine.succeed(f"test \"$(readlink -f /run/systemd/system/{unit('solo', 'lease', 'blue')})\" = {old}/units/{unit('solo', 'lease', 'blue')}")
       machine.succeed("systemctl is-active " + unit("solo", "lease", "blue") + " && systemctl is-active " + unit("solo", "lease", "green"))
       assert log_count("solo", "lease", "blue v3 starts") == 1 and log_count("solo", "lease", "green v4 starts") == 1
@@ -485,12 +496,9 @@ scenario.nodeWith {
       machine.succeed(f"test ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')} -a ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'green')}")
 
   with subtest("names with a hyphen and a nested path: a commit, a crash, a handover and a reboot"):
-      # A service with a hyphen (my-lease) comes back once the state directories have
-      # names without a backslash: systemd now reads the \x2d of StateDirectory= and
-      # of BindPaths= differently.
-      paths = ["tier/lease"]
+      paths = ["my-lease", "tier/lease"]
       def names(version):
-          compose("names-" + version, "names", {"tier": {"children": {"lease": lease_service(version)}}})
+          compose("names-" + version, "names", {"my-lease": lease_service(version), "tier": {"children": {"lease": lease_service(version)}}})
           return "names-" + version
       status, output = up(names("n1"))
       assert status == 0, output
@@ -513,11 +521,16 @@ scenario.nodeWith {
       assert status == 0, output
       for path in paths:
           assert settled("names", path)["target"] == "blue", path
-      mark("names", "tier/lease", "boot")
+      for path in paths:
+          mark("names", path, "boot")
       reboot()
       for path in paths:
           assert settled("names", path)["target"] == "blue", path
           wait_for_log("names", path, "blue n3 active", count=2)
+          # /run was empty: linking the target again made its env file, and its condition
+          # gave it a role. Green is not linked, so it has neither.
+          assert machine.succeed(f"cat {env_file('names', path, 'blue')}") == "CIX_ROLE=target\n", path
+          machine.succeed(f"test ! -e {env_file('names', path, 'green')} -a ! -e /run/systemd/system/{unit('names', path, 'green')}")
 
   with subtest("a lost record of a running service fails up"):
       machine.succeed(f"rm '/var/lib/cix-compose/names/instances/{escaped('tier/lease')}.json'")

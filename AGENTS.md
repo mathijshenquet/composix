@@ -50,7 +50,7 @@ Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numb
 - systemd 261 runs a `+` command (`ExecCondition=+`, `ExecStartPost=+`, …) in the
   unit's mount namespace, although its man page says the file-system namespacing is
   not applied: such a command sees the unit's `/var/lib` tmpfs, not the host's. The
-  instance hooks of CIP-116 therefore join PID 1's mount namespace first. It also has
+  launcher of `cix_run::host_command` therefore joins PID 1's mount namespace first. It also has
   the unit's PATH, which does not hold `systemctl` on NixOS. Its user and PID namespaces
   are the host's, also with PrivateUsers= or PrivatePIDs=, but its `/proc` can hide
   `/proc/1` and even `/proc/self` (a closed root, ProtectProc=): reach PID 1 with
