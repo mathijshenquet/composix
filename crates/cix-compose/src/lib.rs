@@ -7,6 +7,7 @@
 //! - `directories`: owns declared-directory materialization and unit projection.
 //! - `generation`: conducts deterministic unit ordering and rendering.
 //! - `host`: owns the host lock, active generations, profiles, and GC roots.
+//! - `instances`: owns handover instances, their records, and their hooks.
 //! - `model`: owns strict persisted compose and lock shapes.
 //! - `names`: refuses names and old data that two composites could share.
 //! - `network`: owns pod/publication types, validation, leases, and projections.
