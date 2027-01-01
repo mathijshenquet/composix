@@ -1116,7 +1116,7 @@ fn egress_unit(claims: &str, ports: &str, resolv_conf: Option<&str>) -> Result<C
 fn network_lines(unit: &CompiledUnit) -> Vec<String> {
     unit.properties
         .iter()
-        .filter(|(name, value)| {
+        .filter(|(name, _)| {
             matches!(
                 name.as_str(),
                 "RestrictAddressFamilies"
