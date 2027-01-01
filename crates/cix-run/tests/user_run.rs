@@ -49,6 +49,8 @@ fn user_run_persists_in_the_managed_state_directory() -> Result<()> {
     let json = serde_json::json!({
         "cixManifest": 0,
         "start": ["bin/service"],
+        // PID 1 of its namespace ignores SIGTERM, and the stop would wait 90 s.
+        "stopSignal": "SIGKILL",
         "dirs": {"state": [app_state]}
     });
     fs::write(
