@@ -120,7 +120,7 @@ out.
   compose. Whether the resolver lives on loopback is a fact of the host, and
   the maker of the item cannot know it.
 - A refused bind is silent: the program only gets `EPERM`, and systemd logs
-  nothing. `cix ps` shows which ports a service may bind. A small service,
+  nothing. `cix ps --json` shows which ports a service may bind. A small service,
   `cix-refusals.service`, writes each refused bind to the journal of the
   service it happened to, with the protocol and the port. So `cix logs` and
   `journalctl -u` show it, and there is no new command. The NixOS module turns
@@ -179,6 +179,13 @@ write, so a service under its own user cannot use it. The mount needs
    UDP round trip of 11 us differs by -0.3 to +0.6 us in the median between a
    bare unit and a cix service, with or without a closed root. Two bare units
    differ by up to 0.2 us. So no opt-out is needed.
+   `cix ps --json` has five more fields per unit, each `null` where cix does not
+   know: `item` (the store path that runs, so the version), `since` (UTC, when
+   it got its present state), `restarts` (by systemd itself), `claims` (what the
+   item claims or compose opens: `egress`, `gpu`, `jit`, `loopback`,
+   `device PATH`; no `loopback` in a pod, where it is not the host's), and
+   `binds` (the ports it may bind, as `tcp:8080`; `null` is any port). `claims`
+   needs one `cix up` with this cix. The table stays as it is.
 3. **Shared hosts**: loopback per named service, and shared memory between
    services that recognise each other by process id. In cix every service is
    pid 1 to itself, so such a library probably breaks; this needs a test

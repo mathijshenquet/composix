@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
+    path::Path,
     process::{Command, Output},
 };
 
@@ -23,6 +25,16 @@ pub struct PsRow {
     pub state: String,
     pub result: String,
     pub description: String,
+    /// The store path of the item that runs: its version.
+    pub item: Option<String>,
+    /// Since when it is in this state, in UTC.
+    pub since: Option<String>,
+    /// How often systemd restarted it by itself since its last start.
+    pub restarts: Option<u32>,
+    /// What its item claims and its compose file opens, or nothing when no generation says so.
+    pub claims: Option<Vec<String>>,
+    /// The ports it may bind, or nothing when it may bind any.
+    pub binds: Option<Vec<String>>,
 }
 
 pub fn ps(json: bool) -> Result<()> {
@@ -41,12 +53,20 @@ fn rows() -> Result<Vec<PsRow>> {
     for (manager, user) in [("system", false), ("user", true)] {
         match list_units(user) {
             Ok(units) => {
+                let names = units.iter().map(|unit| unit.unit.as_str());
+                let mut details =
+                    details(user, &names.collect::<Vec<_>>()).unwrap_or_else(|error| {
+                        errors.push(format!("{manager}: {error:#}"));
+                        BTreeMap::new()
+                    });
                 for unit in units {
                     let (composite, service) =
                         grouping(user, &unit.unit).unwrap_or_else(|_| ("-".into(), "-".into()));
-                    let result = systemctl_value(user, &unit.unit, "Result")
-                        .map(|result| crate::result_label(&result).to_owned())
-                        .unwrap_or_else(|_| "-".into());
+                    let detail = details.remove(&unit.unit).unwrap_or_default();
+                    let result = detail
+                        .get("Result")
+                        .map_or("-", |result| crate::result_label(result))
+                        .to_owned();
                     rows.push(PsRow {
                         manager: manager.into(),
                         composite,
@@ -55,6 +75,11 @@ fn rows() -> Result<Vec<PsRow>> {
                         state: format!("{}/{}", unit.active, unit.sub),
                         result,
                         description: unit.description,
+                        item: item(&detail),
+                        since: detail.get("StateChangeTimestamp").and_then(|at| utc(at)),
+                        restarts: detail.get("NRestarts").and_then(|count| count.parse().ok()),
+                        claims: claims(&detail),
+                        binds: binds(&detail),
                     });
                 }
             }
@@ -99,6 +124,96 @@ fn rows() -> Result<Vec<PsRow>> {
             .then_with(|| left.unit.cmp(&right.unit))
     });
     Ok(rows)
+}
+
+/// The properties of every unit, from one call; the values of a repeated one joined by a space.
+fn details(user: bool, units: &[&str]) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    if units.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut command = Command::new("systemctl");
+    if user {
+        command.arg("--user");
+    }
+    let output = command
+        .args([
+            "show",
+            "--timestamp=utc",
+            "--property=Id,Result,StateChangeTimestamp,NRestarts,FragmentPath,LogExtraFields,SocketBindAllow,SocketBindDeny",
+            "--",
+        ])
+        .args(units)
+        .output()
+        .context("querying the properties of the cix units")?;
+    if !output.status.success() {
+        bail!("{}", command_error(&output));
+    }
+    Ok(parse_details(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_details(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let mut properties = BTreeMap::<String, String>::new();
+            for (key, value) in block.lines().filter_map(|line| line.split_once('=')) {
+                properties
+                    .entry(key.into())
+                    .and_modify(|values| {
+                        values.push(' ');
+                        values.push_str(value);
+                    })
+                    .or_insert_with(|| value.into());
+            }
+            Some((properties.remove("Id")?, properties))
+        })
+        .collect()
+}
+
+fn item(detail: &BTreeMap<String, String>) -> Option<String> {
+    log_field(detail.get("LogExtraFields")?, "CIX_ITEM")
+}
+
+/// `Fri 2027-01-01 20:43:24 UTC` as `2027-01-01T20:43:24Z`.
+fn utc(timestamp: &str) -> Option<String> {
+    let fields = timestamp.split_whitespace().collect::<Vec<_>>();
+    let [_, date, time, "UTC"] = fields[..] else {
+        return None;
+    };
+    Some(format!("{date}T{time}Z"))
+}
+
+/// systemd prints `tcp:80` as `tcp80`.
+fn binds(detail: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    if detail.get("SocketBindDeny")? != "any" {
+        return None;
+    }
+    let allowed = detail.get("SocketBindAllow").map_or("", String::as_str);
+    let mut binds = allowed
+        .split_whitespace()
+        .map(|rule| {
+            ["tcp", "udp"]
+                .iter()
+                .find_map(|protocol| Some(format!("{protocol}:{}", rule.strip_prefix(protocol)?)))
+                .unwrap_or_else(|| rule.to_owned())
+        })
+        .collect::<Vec<_>>();
+    binds.sort();
+    Some(binds)
+}
+
+/// The unit is a link into the generation that made it, also while another one is active.
+fn claims(detail: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let service = log_field(detail.get("LogExtraFields")?, "CIX_SERVICE")?;
+    let unit = std::fs::read_link(Path::new(detail.get("FragmentPath")?)).ok()?;
+    let manifest = crate::activation::load_manifest(unit.parent()?.parent()?).ok()?;
+    manifest.services.get(&service)?.claims.clone()
+}
+
+fn log_field(fields: &str, name: &str) -> Option<String> {
+    fields
+        .split_whitespace()
+        .find_map(|entry| entry.strip_prefix(name)?.strip_prefix('='))
+        .map(str::to_owned)
 }
 
 pub fn render_ps_json(rows: &[PsRow]) -> Result<String> {
@@ -164,13 +279,10 @@ fn grouping(user: bool, unit: &str) -> Result<(String, String)> {
         return Ok(("-".into(), "-".into()));
     }
     if let Ok(fields) = systemctl_value(user, &service_unit, "LogExtraFields") {
-        let field = |name: &str| {
-            fields
-                .split_whitespace()
-                .find_map(|entry| entry.strip_prefix(&format!("{name}=")))
-                .map(str::to_owned)
-        };
-        if let (Some(composite), Some(service)) = (field("CIX_COMPOSITE"), field("CIX_SERVICE")) {
+        if let (Some(composite), Some(service)) = (
+            log_field(&fields, "CIX_COMPOSITE"),
+            log_field(&fields, "CIX_SERVICE"),
+        ) {
             return Ok((composite, service));
         }
     }
@@ -261,7 +373,26 @@ fn command_error(output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_ps_json, render_ps_table, run_service_label, service_label, PsRow};
+    use super::*;
+
+    #[test]
+    fn details_come_from_one_call_and_the_unit_text() {
+        let text = "Id=cix-a-web.service\nResult=success\nStateChangeTimestamp=Fri 2027-01-01 20:43:24 UTC\nNRestarts=2\nSocketBindAllow=udp53\nSocketBindAllow=tcp8080\nSocketBindDeny=any\nLogExtraFields=CIX_COMPOSITE=a CIX_SERVICE=web CIX_ITEM=/nix/store/x-web\n\nId=cix-a.slice\nStateChangeTimestamp=\n";
+        let mut units = parse_details(text);
+        let web = units.remove("cix-a-web.service").unwrap();
+        assert_eq!(binds(&web).unwrap(), ["tcp:8080", "udp:53"]);
+        assert_eq!(item(&web).unwrap(), "/nix/store/x-web");
+        assert_eq!(
+            utc(&web["StateChangeTimestamp"]).unwrap(),
+            "2027-01-01T20:43:24Z"
+        );
+        let slice = units.remove("cix-a.slice").unwrap();
+        assert_eq!(utc(&slice["StateChangeTimestamp"]), None);
+        assert_eq!(
+            (item(&slice), binds(&slice), claims(&slice)),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn labels_compose_services_and_edges() {
@@ -286,6 +417,11 @@ mod tests {
             state: "active/running".into(),
             result: "success".into(),
             description: "stack/web".into(),
+            item: Some("/nix/store/x-web".into()),
+            since: Some("2027-01-01T20:43:24Z".into()),
+            restarts: Some(0),
+            claims: Some(vec!["egress".into()]),
+            binds: None,
         }];
         assert_eq!(
             render_ps_json(&rows).unwrap(),
@@ -297,7 +433,14 @@ mod tests {
     "unit": "cix-stack-web.service",
     "state": "active/running",
     "result": "success",
-    "description": "stack/web"
+    "description": "stack/web",
+    "item": "/nix/store/x-web",
+    "since": "2027-01-01T20:43:24Z",
+    "restarts": 0,
+    "claims": [
+      "egress"
+    ],
+    "binds": null
   }
 ]"#
         );
