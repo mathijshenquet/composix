@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::activation::{self, Layout};
 use crate::host::{self, Lock};
 use crate::instances::{self, Place};
 
@@ -248,4 +249,36 @@ fn a_stale_run_of_a_colour_does_not_refuse_its_next_start() {
         instances::Condition::Start
     ));
     assert_eq!(record().candidate.as_deref(), Some("blue"));
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_commit_that_fails_at_ready_is_tried_once_by_the_hook() {
+    reset();
+    let (one, two, _) = three();
+    active(&one, &[&one]);
+    linked(&one, &[BLUE]);
+    linked(&two, &[GREEN]);
+    running(&[("blue", true), ("green", false)]);
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", Some("green"), &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    fs::write("/run/cix-compose/fail-sync", "").unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        instances::ready(COMPOSITE, SERVICE, "green").unwrap();
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the READY hook returns while the commit fails");
+    assert!(calls("sync") <= 2, "{} commits", calls("sync"));
+    assert_eq!(record().target, "green");
+    fs::remove_file("/run/cix-compose/fail-sync").unwrap();
+    activation::complete(&Layout::system(), COMPOSITE).unwrap();
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
 }
