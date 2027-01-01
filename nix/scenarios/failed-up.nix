@@ -115,7 +115,9 @@ scenario.node ''
   assert consistent("failedup") == generation_one
 
   # A kill between the move of the profile and the move of active: active is what counts.
-  machine.succeed("nix-env -p /nix/var/nix/profiles/cix-compose-failedup --switch-generation 3")
+  print(machine.succeed("ls -l /nix/var/nix/profiles/ | grep cix-compose-failedup"))
+  number = machine.succeed("for link in /nix/var/nix/profiles/cix-compose-failedup-*-link; do test \"$(readlink -f $link)\" = " + generation_two + " && echo $link; done | sed 's/.*-\\([0-9]*\\)-link$/\\1/' | sort -n | tail -1").strip()
+  machine.succeed("nix-env -p /nix/var/nix/profiles/cix-compose-failedup --switch-generation " + number)
   machine.succeed("test \"$(readlink -f /nix/var/nix/profiles/cix-compose-failedup)\" = " + generation_two)
   machine.succeed(env + "cix compose diff /tmp/scenario/v1/compose.json | grep -Fx 'no changes'")
   status, output = machine.execute(env + "cix rollback failedup 2>&1")
