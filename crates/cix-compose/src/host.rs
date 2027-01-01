@@ -450,7 +450,8 @@ pub(crate) fn known_composites() -> Result<Vec<String>> {
     for directory in [GC_ROOT_DIRECTORY, STATE_DIRECTORY] {
         if let Ok(entries) = fs::read_dir(directory) {
             for entry in entries {
-                if let Some(name) = entry?.file_name().to_str() {
+                let entry = entry?;
+                if let (true, Some(name)) = (entry.path().is_dir(), entry.file_name().to_str()) {
                     names.insert(name.to_owned());
                 }
             }
