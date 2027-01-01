@@ -75,17 +75,7 @@ pub enum Command {
         json: bool,
     },
     #[command(hide = true)]
-    RefusalsHelper {
-        /// Override the prebuilt BPF object path.
-        #[arg(long, env = "CIX_REFUSALS_BPF", value_name = "PATH")]
-        bpf: Option<std::path::PathBuf>,
-        /// Override the kernel BTF file path (defaults to /sys/kernel/btf/vmlinux).
-        #[arg(long, env = "CIX_REFUSALS_BTF", value_name = "PATH")]
-        btf: Option<std::path::PathBuf>,
-        /// Repeat-suppression window in seconds per (unit, protocol, port).
-        #[arg(long, default_value_t = 10)]
-        window_secs: u64,
-    },
+    RefusalsHelper,
     #[command(hide = true)]
     ClosedRootNss {
         identity: String,
@@ -154,15 +144,7 @@ impl Command {
                 command,
             }),
             Self::Ps { .. } => anyhow::bail!("cix ps is handled by the top-level cix command"),
-            Self::RefusalsHelper {
-                bpf,
-                btf,
-                window_secs,
-            } => crate::refusals::run(crate::refusals::RefusalsOptions {
-                bpf,
-                btf,
-                window_secs,
-            }),
+            Self::RefusalsHelper => crate::refusals::run(),
             Self::ClosedRootNss {
                 identity,
                 directory,
