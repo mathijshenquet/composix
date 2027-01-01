@@ -141,6 +141,11 @@ from that.
 - **An overlap shows** in `cix ps`, with a warning when it lasts longer than
   `within` or `retire`.
 - **A `cix up` during an overlap** is refused.
+- **`handover` with a `LISTENER`** is refused for now: systemd gives a socket
+  to one service, not to two instances.
+- **Several services with `handover`** in one composite each hand over on their
+  own. If one fails, `cix up` fails; those that took over stay, and the next
+  `cix up` only does the rest.
 - **`cix rollback`**, outside an overlap, is a handover to the version before. If the target hangs
   with the lease it never gets it; `cix rollback --stop-first` then stops the
   target and accepts the gap.
@@ -207,3 +212,4 @@ off by default.
   `READY` hook completes the deploy; lack of memory is a crash; no burst limit;
   failing hooks; `rollback --stop-first`.
 - 2027-01-01: amended by CIP-117: `cix rollback` replaces `cix handover abort`.
+- 2027-01-01: §3.4 says what happens with a listener and with several services.
