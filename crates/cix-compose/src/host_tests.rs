@@ -246,6 +246,7 @@ fn a_stale_run_of_a_colour_does_not_refuse_its_next_start() {
         &place("green", None, &[("blue", &one), ("green", &two)]),
     )
     .unwrap();
+    journal(&[&two, &three], Some((&three, &[&two, &three])));
     instances::begin(COMPOSITE, &three, &BTreeSet::from([SERVICE.to_owned()])).unwrap();
     assert!(matches!(
         instances::condition(COMPOSITE, SERVICE, "blue").unwrap(),
@@ -550,4 +551,33 @@ fn a_service_that_fails_leaves_the_handover_of_another_alone() {
     let a = instances::read_record(COMPOSITE, "a").unwrap().unwrap();
     assert_eq!((a.target.as_str(), &a.generation["green"]), ("green", &two));
     assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(one));
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_candidate_starts_only_while_a_change_waits_for_it() {
+    reset();
+    let (one, two, _) = three();
+    running(&[("blue", true)]);
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", Some("green"), &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    // After a reboot, or a start of the composite's target, with no change open.
+    assert!(matches!(
+        instances::condition(COMPOSITE, SERVICE, "green").unwrap(),
+        instances::Condition::NotWanted
+    ));
+    assert!(matches!(
+        instances::condition(COMPOSITE, SERVICE, "blue").unwrap(),
+        instances::Condition::Start
+    ));
+    // A change that outlives the cix up that gave up waiting for it still counts.
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    assert!(matches!(
+        instances::condition(COMPOSITE, SERVICE, "green").unwrap(),
+        instances::Condition::Start
+    ));
 }

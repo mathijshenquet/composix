@@ -511,8 +511,42 @@ scenario.nodeWith {
       assert status == 0, output
       assert settled("names", "tier/lease")["target"] == "blue"
 
+  with subtest("a start of the composite's target starts the target, and leaves a candidate alone"):
+      compose("start-1", "start", {"lease": lease_service("s1")})
+      status, output = up("start-1")
+      assert status == 0, output
+      first = settled("start", "lease")["generation"]["blue"]
+      machine.succeed("systemctl stop cix-start.target")
+      machine.succeed("systemctl start cix-start.target")
+      wait_for_log("start", "lease", "blue s1 active", 2)
+      closing("start", "lease")
+      assert "inactive" == machine.succeed(f"systemctl show -P ActiveState {unit('start', 'lease', 'green')}").strip()
+      # A candidate that still warms up after cix up gave up waiting for it.
+      service = lease_service("s2")
+      service["handover"]["within"] = "3s"
+      compose("start-2", "start", {"lease": service})
+      status, output = up("start-2")
+      assert status != 0 and "lease did not say READY within 3s" in output, output
+      assert record("start", "lease")["candidate"] == "green"
+      machine.succeed("systemctl start cix-start.target")
+      time.sleep(2)
+      assert log_count("start", "lease", "green s2 starts candidate") == 1
+      assert record("start", "lease")["candidate"] == "green"
+      # The change that this cix up left open still completes at READY.
+      sign("start", "lease", "warm-s2")
+      machine.wait_until_succeeds(f"test \"$(readlink -f /var/lib/cix-compose/start/active)\" != {first}", timeout=60)
+      assert settled("start", "lease")["target"] == "green"
+      mark("start", "lease", "boot")
+      reboot()
+      wait_for_log("start", "lease", "green s2 active", 2)
+      closing("start", "lease")
+      failed = machine.succeed("systemctl list-units --failed --no-legend 'cix-*'").strip()
+      assert failed == "", failed
+      # blue started at the first up and at the start of the target, not at the boot.
+      assert log_count("start", "lease", "blue s1 starts") == 2
+
   with subtest("down removes the records"):
-      for name in ["solo", "pair", "web", "names"]:
+      for name in ["solo", "pair", "web", "names", "start"]:
           machine.succeed(env + "cix down " + name)
           machine.succeed(f"test ! -e /var/lib/cix-compose/{name}/instances")
           machine.succeed(f"test -z \"$(systemctl list-units --all --no-legend 'cix-{name}-*@*' | awk 'NF {{ print $1 }}')\"")

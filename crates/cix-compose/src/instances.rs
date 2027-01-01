@@ -461,8 +461,10 @@ pub(crate) enum Condition {
     NotWanted,
 }
 
-/// `ExecCondition=`: only the target and the candidate may start. It writes the role it
-/// decided on for the process, and records the run.
+/// `ExecCondition=`: only the target and the candidate may start, and the candidate only
+/// while a change waits for it: after a reboot, or a start of the composite's target, a
+/// record can still name one. It writes the role it decided on for the process, and
+/// records the run.
 pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Result<Condition> {
     let _lock = lock(composite, service)?;
     let mut place = read_record(composite, service)?
@@ -470,6 +472,9 @@ pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Resul
     let role = if place.target == instance {
         "target"
     } else if place.candidate.as_deref() == Some(instance) {
+        if crate::activation::pending(&crate::activation::Layout::system(), composite)?.is_none() {
+            return Ok(Condition::NotWanted);
+        }
         if recorded_runs(composite, service)?.contains_key(instance) {
             // An earlier run of this candidate ended without its stopped hook, in a crash:
             // it exited before READY, so it is no candidate any more.
