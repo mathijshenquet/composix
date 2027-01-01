@@ -581,3 +581,31 @@ fn a_candidate_starts_only_while_a_change_waits_for_it() {
         instances::Condition::Start
     ));
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_ready_that_its_hook_could_not_record_completes_the_up() {
+    reset();
+    let (one, two, _) = three();
+    active(&one, &[&one]);
+    linked(&one, &[BLUE]);
+    linked(&two, &[GREEN]);
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    // The hook marked the run ready, and then failed to write the record.
+    running(&[("blue", true), ("green", true)]);
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", Some("green"), &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    crate::runtime::watch_handovers(
+        COMPOSITE,
+        &two,
+        &activation::load_manifest(&two).unwrap(),
+        &BTreeSet::from([SERVICE.to_owned()]),
+    )
+    .unwrap();
+    assert_eq!(record().target, "green");
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
+}
