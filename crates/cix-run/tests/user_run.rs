@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use cix_run::config::ResolvedConfig;
 use cix_run::runtime::{start_service, stop_service};
 use cix_run::spec::Spec;
-use cix_test_support::{add_to_store, command_succeeds, find_program, wait_for};
+use cix_test_support::{add_to_store, command_succeeds, nixpkgs_program, wait_for};
 
 #[test]
 fn user_run_persists_in_the_managed_state_directory() -> Result<()> {
@@ -34,9 +34,9 @@ fn user_run_persists_in_the_managed_state_directory() -> Result<()> {
     let host_state = host_timestamp.parent().unwrap().to_owned();
     fs::create_dir_all(fixture.join("bin"))?;
 
-    let shell = find_program("sh")?;
-    let date = find_program("date")?;
-    let sleep = find_program("sleep")?;
+    let shell = nixpkgs_program("bash", "sh")?;
+    let date = nixpkgs_program("coreutils", "date")?;
+    let sleep = nixpkgs_program("coreutils", "sleep")?;
     let script = format!(
         "#!{shell}\nset -eu\n{date} --iso-8601=seconds > {}/timestamp || {date} --iso-8601=seconds > {}/timestamp\nexec {sleep} 300\n",
         app_state.display(),
