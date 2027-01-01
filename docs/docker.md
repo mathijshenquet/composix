@@ -277,7 +277,7 @@ owner; cix has no logging-driver fields.
 
 | docker | disposition | still missing |
 | --- | --- | --- |
-| [`dockerd` (the daemon)](https://docs.docker.com/reference/cli/dockerd/) | ❌ systemd is the runtime; `cix` is a CLI + later a small reconciler (D9). What dockerd does at boot, `cix-boot.service` does: `cix activate --all` starts every active composite without a build or network (CIP-115) | One versioned engine API owning lifecycle, images, networks, volumes, events, metrics, and remote automation; a unifying platform surface. |
+| [`dockerd` (the daemon)](https://docs.docker.com/reference/cli/dockerd/) | ❌ systemd is the runtime; `cix` is a CLI + later a small reconciler (D9). What dockerd does at boot, `cix-boot.service` does: it starts every active composite without a build or network (CIP-115) | One versioned engine API owning lifecycle, images, networks, volumes, events, metrics, and remote automation; a unifying platform surface. |
 | [`docker context` / remote hosts](https://docs.docker.com/reference/cli/docker/context/) | ⏳ ssh is the transport; any `cix --host`-style sugar waits ([disposition](../cips/dispositions.md#batch-2026-08-04-blessed-by-mathijs-dockermd-application-queued)) | Remote-context selection and configuration. |
 | [events API](https://docs.docker.com/reference/cli/docker/system/events/) | 🔁 journald/systemd events | Typed events API. |
 | [logging drivers](https://docs.docker.com/engine/logging/configure/) | ❌ journald; forwarding is journald's job. Compose `logNamespace: true` is an opt-in per-composite retention boundary, not a cix driver. | Per-workload selection and portable Compose configuration for JSON, syslog, Fluentd, GELF, cloud, and plugin drivers. |

@@ -50,12 +50,14 @@ pub enum Command {
         /// Composite name retained only to make the migration command obvious.
         name: Option<String>,
     },
-    /// Roll a composite profile back one generation and activate it.
+    /// Go back to the version of a composite that was active before.
     Rollback {
         /// Composite name.
         name: String,
     },
-    /// Start the active generation of composites again, without a build or network (run at boot).
+    /// Start the active generation of composites again, without a build or
+    /// network. Internal: cix-boot.service runs it (CIP-117).
+    #[command(hide = true)]
     Activate {
         /// Composite names.
         #[arg(required_unless_present = "all", conflicts_with = "all")]

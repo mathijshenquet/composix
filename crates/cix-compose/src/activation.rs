@@ -463,7 +463,8 @@ fn converge(
     let target = format!("cix-{name}.target");
     stop(host, &halted)?;
     // A deliberate activation must not hit the start limit that guards
-    // automatic restarts, as a few quick rollbacks would.
+    // automatic restarts, as a few quick rollbacks would. Best effort:
+    // systemd refuses units it has not loaded yet, which have no count.
     let mut limited = vec!["reset-failed"];
     limited.extend(
         infrastructure
@@ -473,7 +474,7 @@ fn converge(
             .map(String::as_str),
     );
     if limited.len() > 1 {
-        systemctl(&limited)?;
+        let _ = systemctl(&limited);
     }
     // Jobs are queued without waiting, so that a unit a killed run left
     // activating cannot hold up the restart that replaces it. The target is
