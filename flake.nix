@@ -64,6 +64,7 @@
           ./crates
         ];
       };
+      refusalsBpf = import ./nix/refusals-bpf.nix { inherit pkgs; };
       cix = pkgs.rustPlatform.buildRustPackage {
         pname = "cix";
         version = "0.1.0";
@@ -73,9 +74,11 @@
         doCheck = false;
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
+          install -Dm444 "${refusalsBpf}/refusals.bpf.o" "$out/share/cix/refusals.bpf.o"
           wrapProgram "$out/bin/cix" \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.nix pkgs.strace ]} \
-            --set CIX_RUNTIME_HELPER "$out/bin/cix"
+            --set CIX_RUNTIME_HELPER "$out/bin/cix" \
+            --set CIX_REFUSALS_BPF "$out/share/cix/refusals.bpf.o"
         '';
       };
       progressiveVmCheck = import ./nix/progressive-vm-check.nix { inherit pkgs; };

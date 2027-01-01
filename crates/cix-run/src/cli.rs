@@ -74,6 +74,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Watch refused SocketBindDeny= binds live until Ctrl-C (requires root).
+    Refusals {
+        /// Optional systemd unit name to filter output to.
+        unit: Option<String>,
+        /// Override the prebuilt BPF object path.
+        #[arg(long, hide = true, env = "CIX_REFUSALS_BPF", value_name = "PATH")]
+        bpf: Option<std::path::PathBuf>,
+        /// Override the kernel BTF file path (defaults to /sys/kernel/btf/vmlinux).
+        #[arg(long, hide = true, env = "CIX_REFUSALS_BTF", value_name = "PATH")]
+        btf: Option<std::path::PathBuf>,
+    },
     #[command(hide = true)]
     ClosedRootNss {
         identity: String,
@@ -142,6 +153,9 @@ impl Command {
                 command,
             }),
             Self::Ps { .. } => anyhow::bail!("cix ps is handled by the top-level cix command"),
+            Self::Refusals { unit, bpf, btf } => {
+                crate::refusals::run(crate::refusals::RefusalsOptions { unit, bpf, btf })
+            }
             Self::ClosedRootNss {
                 identity,
                 directory,

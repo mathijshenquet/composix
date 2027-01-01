@@ -16,6 +16,7 @@
 //! - `health`: owns health-check projection.
 //! - `manager`: owns persistent units, listeners, GC roots, and journal control.
 //! - `probe`: owns readiness and liveness probe execution.
+//! - `refusals`: observes refused socket binds live via BPF.
 //! - `runtime`: validates run options and conducts service selection.
 //! - `shell`: owns interactive shell command projection.
 //! - `target`: selects manifested services through injected installable resolution.
@@ -34,6 +35,7 @@ pub mod exec;
 mod health;
 mod manager;
 pub mod probe;
+pub mod refusals;
 pub mod runtime;
 pub mod shell;
 pub use cix_manifest as spec;
