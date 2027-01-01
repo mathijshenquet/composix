@@ -156,9 +156,10 @@ scenario.nodeWith (if systemdPackage == null then { } else {
   print(output)
   assert status != 0
   assert "failed" in output.lower()
-  machine.succeed("systemctl is-failed cix-healthfail-bad.service")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down healthfail")
-  machine.succeed("systemctl reset-failed 'cix-healthfail*' || true")
+  # CIP-115: a first up that fails names the unit and leaves nothing behind.
+  assert "cix-healthfail-bad.service" in output
+  machine.succeed("test -z \"$(systemctl list-units --all --no-legend 'cix-healthfail*' | awk 'NF { print $1 }')\"")
+  machine.succeed("test ! -e /var/lib/cix-compose/healthfail/active")
 
   before = int(machine.succeed("systemctl show cix-health-web.service -p NRestarts --value").strip())
   machine.succeed("touch /var/lib/cix-health-web/var/lib/health/hang")
