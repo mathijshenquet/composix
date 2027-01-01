@@ -41,12 +41,46 @@ let
     name = "hostile";
     children.app.item = "scenario-hostile:v1";
   });
+  # Handover needs a program that says READY itself, and runs the hooks of CIP-116 beside it.
+  ready = pkgs.writeText "scenario-ready.py" ''
+    import os, signal, socket
+    address = os.environ["NOTIFY_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
+    signal.pause()
+  '';
+  handoverItem = pkgs.runCommand "scenario-hostile-handover" { } ''
+    mkdir -p "$out"
+    cat > "$out/cix-manifest.json" <<'JSON'
+    ${builtins.toJSON {
+      cixManifest = 0;
+      start = [ "${pkgs.python3}/bin/python3" "${ready}" ];
+      readiness = { type = "notify"; timeout = "30s"; };
+      env = {
+        LD_PRELOAD.default = "${spy}/lib/spy.so";
+        BASH_ENV.default = "${bashEnv}";
+        PATH.default = "${spy}/bin";
+        VERSION.default = "v1";
+      };
+    }}
+    JSON
+  '';
+  handover = version: pkgs.writeText "scenario-handover-${version}.json" (builtins.toJSON {
+    cixCompose = 1;
+    name = "ready";
+    children.app = {
+      item = "scenario-hostile-handover:v1";
+      env.VERSION = version;
+      handover = { within = "30s"; retire = "1s"; };
+    };
+  });
 in
 scenario.node ''
   import re
   env = "CIX_STATE_DIR=/var/lib/cix-index "
   machine.succeed(env + "cix tag $(nix store add-path ${item}) scenario-hostile:v1")
   machine.succeed("cp ${compose} /tmp/scenario/hostile.json")
+  machine.succeed(env + "cix tag $(nix store add-path ${handoverItem}) scenario-hostile-handover:v1")
 
   def check(unit, helper):
       text = machine.succeed(f"systemctl cat {unit}")
@@ -72,6 +106,23 @@ scenario.node ''
       machine.succeed(env + "cix up --closed-root /tmp/scenario/hostile.json")
       check("cix-hostile-app.service", "closed-root-nss")
       machine.succeed(env + "cix down hostile")
+
+  with subtest("the hooks of a service with handover"):
+      machine.succeed("cp ${handover "v1"} /tmp/scenario/ready-v1.json && cp ${handover "v2"} /tmp/scenario/ready-v2.json")
+      machine.succeed(env + "cix up /tmp/scenario/ready-v1.json")
+      machine.succeed(env + "cix up /tmp/scenario/ready-v2.json")
+      # green took over, and the retire timer stopped blue: every hook has run.
+      machine.wait_until_succeeds("systemctl show -P ActiveState cix-ready-app@blue.service | grep -qx inactive", timeout=60)
+      machine.succeed("systemctl is-active cix-ready-app@green.service")
+      for colour in ["blue", "green"]:
+          text = machine.succeed(f"systemctl cat cix-ready-app@{colour}.service")
+          for hook in ["ExecCondition=+", "ExecStartPost=-+", "ExecStopPost=-+"]:
+              line = next(line for line in text.splitlines() if line.startswith(hook))
+              assert "/libexec/cix/clean-exec " in line and "/bin/.cix-wrapped instance-hook " in line, line
+          check(f"cix-ready-app@{colour}.service", "clean-exec")
+      retire = machine.succeed("journalctl --no-pager -o cat -u 'cix-ready-app-blue-retire-*'")
+      assert "SPY" not in retire, retire
+      machine.succeed(env + "cix down ready")
 
   for flag in ["", "--closed-root "]:
       with subtest("a single run " + flag):
