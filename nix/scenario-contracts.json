@@ -99,7 +99,8 @@
       "paths": [
         "crates/cix-run/src/refusals.rs",
         "crates/cix-run/bpf/**",
-        "nix/refusals-bpf.nix"
+        "nix/refusals-bpf.nix",
+        "nix/refusals-module.nix"
       ]
     },
     {

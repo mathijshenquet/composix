@@ -1,10 +1,9 @@
-// Observe refused cgroup socket binds (systemd SocketBindDeny=) via fexit.
+// Observe binds refused by cgroup BPF programs (normally systemd SocketBindDeny=)
+// via fexit/__cgroup_bpf_run_filter_sock_addr.
 //
-// Compiled standalone with `clang -O2 -target bpf` without kernel headers or
-// vmlinux.h. At load time, `cix refusals` reads `/sys/kernel/btf/vmlinux` to
-// populate the `config` map with exact struct field offsets and enum values for
-// the running kernel, then patches map-fd relocations and attaches this program
-// as `BPF_TRACE_FEXIT` on `__cgroup_bpf_run_filter_sock_addr`.
+// Compiled standalone with `clang -g -O2 -target bpf` using minimal CO-RE struct
+// definitions so no kernel sources or vmlinux.h are needed at build time.
+// Requires Linux 6.7+ (6-parameter __cgroup_bpf_run_filter_sock_addr) with BTF.
 
 typedef unsigned char __u8;
 typedef unsigned short __u16;
@@ -13,36 +12,53 @@ typedef int __s32;
 typedef unsigned long long __u64;
 
 #define SEC(name) __attribute__((section(name), used))
+#define CORE __attribute__((preserve_access_index))
+#define UNIT_LEN 256
 #define EPERM 1
-#define UNIT_LEN 128
 
-// Minimal map descriptors (only symbol names are used by the ELF relocator).
-struct bpf_map_def {
-    __u32 type;
-    __u32 key_size;
-    __u32 value_size;
-    __u32 max_entries;
-    __u32 map_flags;
+#define __uint(name, val) int (*name)[val]
+#define __type(name, val) typeof(val) *name
+
+// Minimal kernel types relocated by CO-RE against the running kernel's BTF.
+struct kernfs_node {
+    const char *name;
+    struct kernfs_node *__parent;
+} CORE;
+struct kernfs_node___old {
+    struct kernfs_node *parent;
+} CORE;
+struct cgroup {
+    struct kernfs_node *kn;
+} CORE;
+struct sock_cgroup_data {
+    struct cgroup *cgroup;
+} CORE;
+struct sock {
+    __u16 sk_protocol;
+    struct sock_cgroup_data sk_cgrp_data;
+} CORE;
+// UAPI layout; sin6_family and sin6_port sit at the same offsets.
+struct sockaddr_in {
+    __u16 sin_family;
+    __u16 sin_port;
+};
+enum cgroup_bpf_attach_type {
+    CGROUP_INET4_BIND = 1,
+    CGROUP_INET6_BIND = 2,
 };
 
-struct bpf_map_def SEC("maps") config = { 2 /* BPF_MAP_TYPE_ARRAY */, 4, 40, 1, 0 };
-struct bpf_map_def SEC("maps") events = { 27 /* BPF_MAP_TYPE_RINGBUF */, 0, 0, 16384, 0 };
+struct {
+    __uint(type, 27 /* BPF_MAP_TYPE_RINGBUF */);
+    __uint(max_entries, 65536);
+} events SEC(".maps");
 
-// Runtime kernel layout populated from `/sys/kernel/btf/vmlinux`.
-struct refusal_config {
-    __u32 cgroup_inet4_bind;
-    __u32 cgroup_inet6_bind;
-    __u32 off_sk_protocol;
-    __u32 off_sk_cgrp;
-    __u32 off_cgrp_kn;
-    __u32 off_kn_name;
-    __u32 off_kn_parent;
-    __u32 off_sin_port;
-    __u32 off_sin6_port;
-    __u32 _reserved;
-};
+struct {
+    __uint(type, 2 /* BPF_MAP_TYPE_ARRAY */);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} lost SEC(".maps");
 
-// Event written into the ring buffer for each refused bind.
 struct refusal_event {
     __u32 pid;
     __u16 family;
@@ -54,30 +70,28 @@ struct refusal_event {
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
-static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)113;
-static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)115;
+static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *src) = (void *)113;
+static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size, const void *src) = (void *)115;
 static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) = (void *)131;
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)132;
 
-static inline __attribute__((always_inline)) __u16 bswap16(__u16 value) {
-    return (__u16)((value >> 8) | (value << 8));
-}
+#define CORE_READ(dst, src) \
+    bpf_probe_read_kernel(&(dst), sizeof(dst), __builtin_preserve_access_index(&(src)))
 
-static inline __attribute__((always_inline)) int has_unit_suffix(const char *buf, long len) {
-    // Match ".service" (8 chars) or ".scope" (6 chars); `len` includes trailing NUL.
-    if (len >= 9) {
-        long i = len - 9;
-        if (i >= 0 && i <= UNIT_LEN - 9 &&
-            buf[i] == '.' && buf[i + 1] == 's' && buf[i + 2] == 'e' &&
-            buf[i + 3] == 'r' && buf[i + 4] == 'v' && buf[i + 5] == 'i' &&
-            buf[i + 6] == 'c' && buf[i + 7] == 'e')
+static inline __attribute__((always_inline)) int is_unit_name(const char *s, long n) {
+    // `n` includes trailing NUL: match ".service" (8 chars) or ".scope" (6 chars).
+    if (n > 9 && n <= UNIT_LEN) {
+        __u32 at = (__u32)(n - 9) & (UNIT_LEN - 1);
+        if (at <= UNIT_LEN - 9 &&
+            s[at] == '.' && s[at + 1] == 's' && s[at + 2] == 'e' && s[at + 3] == 'r' &&
+            s[at + 4] == 'v' && s[at + 5] == 'i' && s[at + 6] == 'c' && s[at + 7] == 'e')
             return 1;
     }
-    if (len >= 7) {
-        long i = len - 7;
-        if (i >= 0 && i <= UNIT_LEN - 7 &&
-            buf[i] == '.' && buf[i + 1] == 's' && buf[i + 2] == 'c' &&
-            buf[i + 3] == 'o' && buf[i + 4] == 'p' && buf[i + 5] == 'e')
+    if (n > 7 && n <= UNIT_LEN) {
+        __u32 at = (__u32)(n - 7) & (UNIT_LEN - 1);
+        if (at <= UNIT_LEN - 7 &&
+            s[at] == '.' && s[at + 1] == 's' && s[at + 2] == 'c' &&
+            s[at + 3] == 'o' && s[at + 4] == 'p' && s[at + 5] == 'e')
             return 1;
     }
     return 0;
@@ -85,72 +99,57 @@ static inline __attribute__((always_inline)) int has_unit_suffix(const char *buf
 
 SEC("fexit/__cgroup_bpf_run_filter_sock_addr")
 int on_sock_addr(__u64 *ctx) {
-    // Signature verified against BTF before load:
-    // (sk [0], uaddr [1], uaddrlen [2], atype [3], t_ctx [4], flags [5]) -> ret [6].
-    __s32 ret = (__s32)ctx[6];
-    if (ret != -EPERM)
-        return 0;
-
-    __u32 key = 0;
-    struct refusal_config *cfg = bpf_map_lookup_elem(&config, &key);
-    if (!cfg)
+    // Linux 6.7+ signature: (sk [0], uaddr [1], uaddrlen [2], atype [3], t_ctx [4], flags [5]) -> ret [6].
+    if ((__s32)ctx[6] != -EPERM)
         return 0;
 
     __u32 atype = (__u32)ctx[3];
-    if (atype != cfg->cgroup_inet4_bind && atype != cfg->cgroup_inet6_bind)
+    __u32 inet4 = __builtin_preserve_enum_value(*(enum cgroup_bpf_attach_type *)CGROUP_INET4_BIND, 1);
+    __u32 inet6 = __builtin_preserve_enum_value(*(enum cgroup_bpf_attach_type *)CGROUP_INET6_BIND, 1);
+    if (atype != inet4 && atype != inet6)
         return 0;
 
     struct refusal_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
-    if (!ev)
+    if (!ev) {
+        __u32 zero = 0;
+        __u64 *count = bpf_map_lookup_elem(&lost, &zero);
+        if (count)
+            __sync_fetch_and_add(count, 1);
         return 0;
+    }
+
+    struct sock *sk = (void *)ctx[0];
+    struct sockaddr_in sa = {};
+    bpf_probe_read_kernel(&sa, sizeof(sa), (void *)ctx[1]);
 
     ev->pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    ev->family = sa.sin_family;
+    ev->port = __builtin_bswap16(sa.sin_port);
     ev->_pad = 0;
+    CORE_READ(ev->protocol, sk->sk_protocol);
 
-    const char *sk = (const char *)ctx[0];
-    const char *uaddr = (const char *)ctx[1];
-
-    __u16 protocol = 0;
-    bpf_probe_read_kernel(&protocol, sizeof(protocol), sk + cfg->off_sk_protocol);
-    ev->protocol = protocol;
-
-    __u16 family = 0;
-    __u16 be_port = 0;
-    bpf_probe_read_kernel(&family, sizeof(family), uaddr);
-    __u32 port_off = (atype == cfg->cgroup_inet4_bind) ? cfg->off_sin_port : cfg->off_sin6_port;
-    bpf_probe_read_kernel(&be_port, sizeof(be_port), uaddr + port_off);
-    ev->family = family;
-    ev->port = bswap16(be_port);
-
-    // Resolve the systemd unit from the socket's cgroup kernfs_node, walking up to
-    // four parents to handle units with delegated subcgroups.
-    const char *cgrp = 0;
-    bpf_probe_read_kernel(&cgrp, sizeof(cgrp), sk + cfg->off_sk_cgrp);
-    const char *kn = 0;
-    if (cgrp)
-        bpf_probe_read_kernel(&kn, sizeof(kn), cgrp + cfg->off_cgrp_kn);
+    struct cgroup *cg = 0;
+    struct kernfs_node *kn = 0;
+    CORE_READ(cg, sk->sk_cgrp_data.cgroup);
+    if (cg)
+        CORE_READ(kn, cg->kn);
 
     ev->unit[0] = '\0';
-    #pragma unroll
-    for (int depth = 0; depth < 4; depth++) {
-        if (!kn)
-            break;
-        const char *name_ptr = 0;
-        bpf_probe_read_kernel(&name_ptr, sizeof(name_ptr), kn + cfg->off_kn_name);
-        if (name_ptr) {
-            char buf[UNIT_LEN];
-            __builtin_memset(buf, 0, sizeof(buf));
-            long n = bpf_probe_read_kernel_str(buf, sizeof(buf), name_ptr);
-            if (depth == 0 && n > 0)
-                __builtin_memcpy(ev->unit, buf, UNIT_LEN);
-            if (n > 0 && has_unit_suffix(buf, n)) {
-                __builtin_memcpy(ev->unit, buf, UNIT_LEN);
-                break;
-            }
-        }
-        const char *parent = 0;
-        bpf_probe_read_kernel(&parent, sizeof(parent), kn + cfg->off_kn_parent);
-        kn = parent;
+    // Outermost unit wins so delegated services cannot spoof another unit name.
+    for (int i = 0; i < 32 && kn; i++) {
+        const char *name = 0;
+        char buf[UNIT_LEN];
+        CORE_READ(name, kn->name);
+        long n = bpf_probe_read_kernel_str(buf, sizeof(buf), name);
+        if (is_unit_name(buf, n))
+            bpf_probe_read_kernel_str(ev->unit, UNIT_LEN, name);
+
+        struct kernfs_node *up = 0;
+        if (__builtin_preserve_field_info(((struct kernfs_node___old *)0)->parent, 2))
+            CORE_READ(up, ((struct kernfs_node___old *)kn)->parent);
+        else
+            CORE_READ(up, kn->__parent);
+        kn = up;
     }
 
     bpf_ringbuf_submit(ev, 0);
