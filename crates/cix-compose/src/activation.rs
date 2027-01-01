@@ -393,7 +393,10 @@ fn converge(
         foreign.extend(load_manifest(generation)?.units.into_keys());
         edge_paths.extend(edge_destinations(generation)?);
     }
-    foreign.retain(|unit| !manifest.units.contains_key(unit));
+    // A unit file that is not ours stays, and so does its unit: the journal
+    // only says that a unit of that name may have run from our generation.
+    foreign
+        .retain(|unit| !manifest.units.contains_key(unit) && !held_by_another(layout, name, unit));
     for path in edge_destinations(goal)? {
         edge_paths.remove(&path);
     }
@@ -746,6 +749,7 @@ fn remove_all(layout: &Layout, host: &Lock, name: &str, journal: &Journal) -> Re
         edge_paths.extend(edge_destinations(generation)?);
         manifests.push(manifest);
     }
+    units.retain(|unit| !held_by_another(layout, name, unit));
     let target = format!("cix-{name}.target");
     host.released(|| {
         let _ = systemctl(&["stop", &target]);
@@ -885,6 +889,14 @@ fn link(
 }
 
 /// Only called for names that [`linked`] or a manifest of this composite gave.
+fn held_by_another(layout: &Layout, name: &str, unit: &str) -> bool {
+    let path = layout.units.join(unit);
+    match fs::read_link(&path) {
+        Ok(target) => owned_generation(layout, name, "units", unit, &target).is_none(),
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
 fn unlink(directory: &Path, file: &str) -> Result<()> {
     let path = directory.join(file);
     match fs::remove_file(&path) {
@@ -1150,6 +1162,10 @@ mod tests {
         assert!(refused
             .to_string()
             .contains("does not belong to composite a"));
+        assert!(held_by_another(&layout, "a", "cix-a-foreign.service"));
+        assert!(held_by_another(&layout, "a", "cix-a-b-web.service"));
+        assert!(!held_by_another(&layout, "a", "cix-a-web.service"));
+        assert!(!held_by_another(&layout, "a", "cix-a-gone.service"));
     }
 
     #[test]
