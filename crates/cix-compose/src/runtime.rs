@@ -718,22 +718,39 @@ pub fn clean(name: &str, what: CleanWhat) -> Result<()> {
             )
         }
     };
-    let units = manifest
-        .services
-        .iter()
-        .filter(|(_, service)| {
-            service.directories.iter().any(|directory| {
-                directory.role == role && directory.backing == DirectoryBackingKind::Private
-            })
-        })
-        .map(|(service, _)| service_unit_name(name, service))
-        .collect::<Vec<_>>();
-    if !units.is_empty() {
+    let mut stopped = BTreeSet::new();
+    let mut cleaned = BTreeSet::new();
+    for (service, declaration) in &manifest.services {
+        if !declaration.directories.iter().any(|directory| {
+            directory.role == role && directory.backing == DirectoryBackingKind::Private
+        }) {
+            continue;
+        }
+        let unit = service_unit_name(name, service);
+        if declaration.handover.is_none() {
+            stopped.insert(unit.clone());
+            cleaned.insert(unit);
+            continue;
+        }
+        // Both instances share the directories of the service, so the target cleans them.
+        let Some(place) = instances::read_record(name, service)? else {
+            continue;
+        };
+        stopped.extend(
+            instances::runs(name, service)?
+                .into_keys()
+                .map(|instance| instances::unit_name(&unit, &instance)),
+        );
+        let target = instances::unit_name(&unit, &place.target);
+        stopped.insert(target.clone());
+        cleaned.insert(target);
+    }
+    if !cleaned.is_empty() {
         let mut stop_arguments = vec!["stop"];
-        stop_arguments.extend(units.iter().map(String::as_str));
+        stop_arguments.extend(stopped.iter().map(String::as_str));
         systemctl(&stop_arguments)?;
         let mut arguments = vec!["clean", "--what", systemd_what];
-        arguments.extend(units.iter().map(String::as_str));
+        arguments.extend(cleaned.iter().map(String::as_str));
         systemctl(&arguments)?;
     }
     println!("cleaned {systemd_what} directories for {name}");
