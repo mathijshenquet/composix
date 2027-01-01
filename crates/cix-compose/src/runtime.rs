@@ -2,34 +2,29 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Read, Write},
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Output},
 };
 
 use anyhow::{bail, Context, Result};
 use cix_run::capabilities::HostCapabilities;
-use cix_run::closed_root::{
-    options_for_unit, prepare as prepare_closed_root, remove as remove_closed_root,
-};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::{
+    activation::{self, load_manifest, service_unit_name, Layout, OnFailure},
     build_generation_with_closed_root,
     cli::CleanWhat,
-    generation::{build_generation_with_leases, DirectoryBackingKind, Manifest, UnitKind},
+    generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
+    host::{
+        self, active_generation, active_or_current_generation, composite_directory, require_root,
+        systemctl, validate_composite_name, HostLock,
+    },
     load_and_check,
     network::PodLease,
-    unit_path, Compose, UpdateRequest,
+    Compose, UpdateRequest,
 };
 
-const PROFILE_DIRECTORY: &str = "/nix/var/nix/profiles";
-const GC_ROOT_DIRECTORY: &str = "/var/lib/cix-compose/gcroots";
-const UNIT_DIRECTORY: &str = "/etc/systemd/system";
-const SECRET_STATE_DIRECTORY: &str = "/var/lib/cix-compose";
-const NETWORK_DIRECTORY: &str = "/run/systemd/network";
 const IPAM_STATE_PATH: &str = "/var/lib/cix-compose/ipam.json";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -62,7 +57,10 @@ pub fn check(store: &cix_index::Store, compose_path: &Path) -> Result<()> {
 pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) -> Result<()> {
     let checked = load_and_check(store, compose_path, UpdateRequest::None)?;
     warn_check_warnings(&checked);
-    let old = current_generation(&checked.compose.name)?;
+    let old = active_generation(&checked.compose.name)?;
+    if old.is_none() {
+        println!("nothing of {} is active", checked.compose.name);
+    }
     let old_manifest = old.as_deref().map(load_manifest).transpose()?;
     let capabilities = capabilities_for_diff(old_manifest.as_ref());
     let built =
@@ -85,14 +83,16 @@ pub fn up(
     closed_root: bool,
 ) -> Result<()> {
     require_root("cix up")?;
+    let _lock = HostLock::acquire()?;
     let checked = load_and_check(store, compose_path, update)?;
     warn_check_warnings(&checked);
     validate_host_backing_exists(&checked)?;
+    let name = checked.compose.name.clone();
     let (secret_state, rotated) = secret_state(&checked)?;
     let lock_path = Compose::lock_path(compose_path);
     checked.lock.write(&lock_path)?;
     let capabilities = HostCapabilities::probe()?;
-    let leases = allocate_ipam(&checked)?;
+    let (leases, new_leases) = allocate_ipam(&checked)?;
     let resolver_source = pod_resolver_source();
     let built = build_generation_with_leases(
         &checked,
@@ -101,23 +101,42 @@ pub fn up(
         closed_root,
         &leases,
         &resolver_source,
-    )?;
-    warn_degradations(&built.manifest);
-    let old = current_generation(&checked.compose.name)?;
-    register_generation_gc_roots(&checked.compose.name, &built.store_path, &built.manifest)?;
-    set_profile(&checked.compose.name, &built.store_path)?;
-    activate_generation(
-        &checked.compose.name,
-        old.as_deref(),
-        &built.store_path,
-        &rotated,
-    )?;
-    save_secret_state(&checked.compose.name, &secret_state)?;
-    println!(
-        "activated {} from {}",
-        checked.compose.name,
-        built.store_path.display()
     );
+    let built = match built {
+        Ok(built) => built,
+        Err(error) => {
+            release_ipam(&new_leases)?;
+            return Err(error);
+        }
+    };
+    warn_degradations(&built.manifest);
+    let generation = built.store_path.clone();
+    let result =
+        host::register_generation_gc_roots(&name, &generation, &built.manifest).and_then(|()| {
+            activation::transition(
+                &Layout::system(),
+                &name,
+                &generation,
+                &rotated,
+                OnFailure::Restore,
+                || {
+                    save_secret_state(&name, &secret_state)?;
+                    let previous = host::profile_generations(&name)?.current;
+                    host::set_profile(&name, &generation)?;
+                    host::set_active(&name, &generation).inspect_err(|_| {
+                        if let Some(previous) = previous {
+                            let _ = host::switch_profile(&name, previous);
+                        }
+                    })
+                },
+            )
+        });
+    if let Err(error) = result {
+        host::drop_unreferenced_gc_roots(&name, &generation)?;
+        release_ipam(&new_leases)?;
+        return Err(error.context(format!("cix up {name} failed")));
+    }
+    println!("activated {name} from {}", generation.display());
     Ok(())
 }
 
@@ -224,24 +243,47 @@ fn save_secret_state(name: &str, state: &SecretState) -> Result<()> {
 }
 
 fn secret_state_path(name: &str) -> PathBuf {
-    Path::new(SECRET_STATE_DIRECTORY)
-        .join(name)
-        .join("secrets.json")
+    composite_directory(name).join("secrets.json")
 }
 
-fn allocate_ipam(checked: &crate::CheckResult) -> Result<BTreeMap<String, PodLease>> {
+fn read_ipam() -> Result<IpamState> {
+    match fs::read(IPAM_STATE_PATH) {
+        Ok(contents) => serde_json::from_slice(&contents).context("parsing compose IPAM state"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(IpamState::default()),
+        Err(error) => Err(error).context("reading compose IPAM state"),
+    }
+}
+
+fn write_ipam(state: &IpamState) -> Result<()> {
     let path = Path::new(IPAM_STATE_PATH);
-    let mut state = match fs::read(path) {
-        Ok(contents) => serde_json::from_slice(&contents).context("parsing compose IPAM state")?,
-        Err(error) if error.kind() == ErrorKind::NotFound => IpamState::default(),
-        Err(error) => return Err(error).context("reading compose IPAM state"),
-    };
+    if state.leases.is_empty() {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(error).context("removing empty compose IPAM state")
+            }
+            _ => Ok(()),
+        };
+    }
+    let parent = path.parent().expect("IPAM path has parent");
+    fs::create_dir_all(parent).context("creating compose IPAM state directory")?;
+    let temporary =
+        tempfile::NamedTempFile::new_in(parent).context("creating temporary compose IPAM state")?;
+    serde_json::to_writer_pretty(temporary.reopen()?, state)?;
+    fs::rename(temporary.path(), path).context("saving compose IPAM state")
+}
+
+/// Leases for every egress pod, and the keys of those this run created.
+fn allocate_ipam(
+    checked: &crate::CheckResult,
+) -> Result<(BTreeMap<String, PodLease>, Vec<String>)> {
+    let mut state = read_ipam()?;
     let mut used = state
         .leases
         .values()
         .map(|lease| lease.host)
         .collect::<BTreeSet<_>>();
     let mut selected = BTreeMap::new();
+    let mut created = Vec::new();
     for pod in checked.pods.values().filter(|pod| pod.egress) {
         let key = if pod.path.is_empty() {
             checked.compose.name.clone()
@@ -255,21 +297,28 @@ fn allocate_ipam(checked: &crate::CheckResult) -> Result<BTreeMap<String, PodLea
                 .find(|candidate| !used.contains(candidate))
                 .context("cix-owned 10.231.0.0/16 IPAM range is exhausted")?;
             let lease = PodLease { host };
-            state.leases.insert(key, lease);
+            state.leases.insert(key.clone(), lease);
+            created.push(key);
             used.insert(host);
             lease
         };
         selected.insert(pod.path.clone(), lease);
     }
-    if !selected.is_empty() {
-        let parent = path.parent().expect("IPAM path has parent");
-        fs::create_dir_all(parent).context("creating compose IPAM state directory")?;
-        let temporary = tempfile::NamedTempFile::new_in(parent)
-            .context("creating temporary compose IPAM state")?;
-        serde_json::to_writer_pretty(temporary.reopen()?, &state)?;
-        fs::rename(temporary.path(), path).context("saving compose IPAM state")?;
+    if !created.is_empty() {
+        write_ipam(&state)?;
     }
-    Ok(selected)
+    Ok((selected, created))
+}
+
+fn release_ipam(keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut state = read_ipam()?;
+    for key in keys {
+        state.leases.remove(key);
+    }
+    write_ipam(&state)
 }
 
 fn pod_resolver_source() -> PathBuf {
@@ -319,52 +368,59 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
 pub fn rollback(name: &str) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
-    let old = current_generation(name)?
+    let _lock = HostLock::acquire()?;
+    let generations = host::profile_generations(name)?;
+    let current = generations
+        .current
         .with_context(|| format!("composite {name:?} has no profile to roll back"))?;
-    nix_env(&["-p", &profile_text(name), "--rollback"])?;
-    let new = current_generation(name)?
-        .with_context(|| format!("rollback left composite {name:?} without a generation"))?;
-    if old == new {
-        bail!("composite {name:?} has no previous generation");
-    }
-    activate_generation(name, Some(&old), &new, &BTreeSet::new())?;
-    println!("rolled back {name} to {}", new.display());
+    let (&number, previous) = generations
+        .paths
+        .range(..current)
+        .next_back()
+        .with_context(|| format!("composite {name:?} has no previous generation"))?;
+    let previous = previous.clone();
+    activation::transition(
+        &Layout::system(),
+        name,
+        &previous,
+        &BTreeSet::new(),
+        OnFailure::Restore,
+        || {
+            host::switch_profile(name, number)?;
+            host::set_active(name, &previous).inspect_err(|_| {
+                let _ = host::switch_profile(name, current);
+            })
+        },
+    )
+    .with_context(|| format!("cix rollback {name} failed"))?;
+    println!("rolled back {name} to {}", previous.display());
     Ok(())
 }
 
 pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
     require_root("cix down")?;
     validate_composite_name(name)?;
-    let generation =
-        current_generation(name)?.with_context(|| format!("composite {name:?} has no profile"))?;
-    let manifest = load_manifest(&generation)?;
-    if purge {
-        let paths = purge_paths(&manifest);
+    let _lock = HostLock::acquire()?;
+    let layout = Layout::system();
+    let generation = active_or_current_generation(name)?;
+    let links = activation::linked(&layout, name)?;
+    if generation.is_none() && links.is_empty() {
+        bail!("composite {name:?} has no profile");
+    }
+    let purge_paths = if purge {
+        let Some(generation) = &generation else {
+            bail!("composite {name:?} has no generation that names its data; nothing to purge");
+        };
+        let paths = purge_paths(&load_manifest(generation)?);
         confirm_purge(name, &paths, yes)?;
-    }
-    let target = format!("cix-{name}.target");
-    let _ = systemctl(&["stop", &target]);
-    let mut units = manifest.units.keys().cloned().collect::<Vec<_>>();
-    units.sort_by_key(|unit| stop_order(unit));
-    if !units.is_empty() {
-        let mut arguments = vec!["stop"];
-        arguments.extend(units.iter().map(String::as_str));
-        systemctl(&arguments)?;
-    }
-    for unit in manifest.units.keys() {
-        unlink_managed_unit(unit, Some(&generation))?;
-    }
-    for fragment in &manifest.network_files {
-        unlink_managed_network(fragment, Some(&generation))?;
-    }
-    systemctl(&["daemon-reload"])?;
-    if !manifest.network_files.is_empty() {
-        let _ = command("networkctl", &["reload"]);
-    }
-    cleanup_edge_destinations(&generation)?;
-    remove_manifest_closed_roots(&manifest)?;
+        paths
+    } else {
+        Vec::new()
+    };
+    host::clear_active(name)?;
+    activation::teardown(&layout, name)?;
     if purge {
-        remove_owned_paths(&purge_paths(&manifest))?;
+        remove_owned_paths(&purge_paths)?;
         println!("stopped {name}; purged cix-owned private and shared role data; profile retained");
     } else {
         println!("stopped {name}; profile retained");
@@ -372,11 +428,80 @@ pub fn down(name: &str, purge: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Brings up the active generation of each named composite, or of every one,
+/// without building or fetching. One that fails does not stop the others.
+pub fn activate(names: &[String], all: bool) -> Result<()> {
+    require_root("cix activate")?;
+    let _lock = HostLock::acquire()?;
+    let names = if all {
+        host::active_composites()?
+    } else {
+        for name in names {
+            validate_composite_name(name)?;
+        }
+        names.to_vec()
+    };
+    let layout = Layout::system();
+    let mut failed = Vec::new();
+    for name in &names {
+        let result = active_generation(name).and_then(|generation| {
+            let generation = generation
+                .with_context(|| format!("composite {name:?} has no active generation"))?;
+            activation::transition(
+                &layout,
+                name,
+                &generation,
+                &BTreeSet::new(),
+                OnFailure::Keep,
+                || Ok(()),
+            )?;
+            Ok(generation)
+        });
+        match result {
+            Ok(generation) => println!("activated {name} from {}", generation.display()),
+            Err(error) => {
+                eprintln!("error: activating {name}: {error:#}");
+                failed.push(name.as_str());
+            }
+        }
+    }
+    if names.is_empty() {
+        println!("no active composites");
+    }
+    if !failed.is_empty() {
+        bail!("could not activate: {}", failed.join(" "));
+    }
+    Ok(())
+}
+
+/// Drops all but the newest `keep` generations, never the current or the
+/// active one, together with their GC roots.
+pub fn prune(name: Option<&str>, keep: usize) -> Result<()> {
+    require_root("cix prune")?;
+    let _lock = HostLock::acquire()?;
+    let names = match name {
+        Some(name) => {
+            validate_composite_name(name)?;
+            vec![name.to_owned()]
+        }
+        None => host::known_composites()?,
+    };
+    for name in names {
+        let pruned = host::prune_composite(&name, keep)?;
+        println!(
+            "pruned {name}: {} profile generations, {} GC-root sets",
+            pruned.generations, pruned.roots
+        );
+    }
+    println!("run nix-store --gc to reclaim the store paths");
+    Ok(())
+}
+
 pub fn clean(name: &str, what: CleanWhat) -> Result<()> {
     require_root("cix clean")?;
     validate_composite_name(name)?;
-    let generation =
-        current_generation(name)?.with_context(|| format!("composite {name:?} has no profile"))?;
+    let generation = active_or_current_generation(name)?
+        .with_context(|| format!("composite {name:?} has no profile"))?;
     let manifest = load_manifest(&generation)?;
     let (role, systemd_what) = match what {
         CleanWhat::Cache => (Some(crate::directories::DirectoryRole::Cache), "cache"),
@@ -468,199 +593,6 @@ fn remove_owned_paths(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn activate_generation(
-    name: &str,
-    old: Option<&Path>,
-    new: &Path,
-    rotated_secrets: &BTreeSet<String>,
-) -> Result<()> {
-    let new_manifest = load_manifest(new)?;
-    if new_manifest.name != name {
-        bail!(
-            "generation {} belongs to composite {:?}, expected {name:?}",
-            new.display(),
-            new_manifest.name
-        );
-    }
-    let old_manifest = old.map(load_manifest).transpose()?;
-    let changes = generation_changes(old, old_manifest.as_ref(), new, &new_manifest)?;
-    apply_sysusers(name, new)?;
-    prepare_manifest_closed_roots(&new_manifest)?;
-    let target = format!("cix-{name}.target");
-    let was_active = systemctl_is_active(&target)?;
-
-    for unit in &changes.removed {
-        let _ = systemctl(&["stop", unit]);
-        unlink_managed_unit(unit, old)?;
-    }
-    if !changes.removed.is_empty() {
-        if let Some(old) = old {
-            cleanup_edge_destinations(old)?;
-        }
-    }
-    for unit in new_manifest.units.keys() {
-        link_managed_unit(unit, old, new)?;
-    }
-    if let Some(old_manifest) = &old_manifest {
-        for fragment in old_manifest
-            .network_files
-            .difference(&new_manifest.network_files)
-        {
-            unlink_managed_network(fragment, old)?;
-        }
-    }
-    for fragment in &new_manifest.network_files {
-        link_managed_network(fragment, old, new)?;
-    }
-    systemctl(&["daemon-reload"])?;
-    if !new_manifest.network_files.is_empty() {
-        systemctl(&["start", "systemd-networkd.service"])?;
-    }
-    if !new_manifest.network_files.is_empty()
-        || old_manifest
-            .as_ref()
-            .is_some_and(|manifest| !manifest.network_files.is_empty())
-    {
-        command("networkctl", &["reload"])?;
-    }
-    systemctl(&["start", &target])?;
-
-    if was_active {
-        let mut infrastructure = BTreeSet::new();
-        let mut services = BTreeSet::new();
-        for unit in &changes.changed {
-            let entry = &new_manifest.units[unit];
-            match entry.kind {
-                UnitKind::Edge | UnitKind::Timer | UnitKind::Proxy => {
-                    infrastructure.insert(unit.clone());
-                }
-                UnitKind::Socket => {
-                    infrastructure.insert(unit.clone());
-                    if let Some(service) = &entry.service {
-                        services.insert(service_unit_name(name, service));
-                        infrastructure.extend(
-                            new_manifest
-                                .units
-                                .iter()
-                                .filter(|(_, candidate)| {
-                                    candidate.kind == UnitKind::Proxy
-                                        && candidate.service.as_ref() == Some(service)
-                                })
-                                .map(|(proxy, _)| proxy.clone()),
-                        );
-                    }
-                }
-                UnitKind::Netns => {
-                    infrastructure.insert(unit.clone());
-                    if let Some(pod) = new_manifest.pods.values().find(|pod| pod.unit == *unit) {
-                        services.extend(pod.members.iter().cloned());
-                    }
-                }
-                UnitKind::Service if !new_manifest.units[unit].scheduled => {
-                    services.insert(unit.clone());
-                }
-                UnitKind::Service => {}
-                UnitKind::Slice | UnitKind::Target => {}
-            }
-        }
-        for service in rotated_secrets {
-            let unit = service_unit_name(name, service);
-            if new_manifest
-                .units
-                .get(&unit)
-                .is_some_and(|entry| entry.kind == UnitKind::Service && !entry.scheduled)
-            {
-                services.insert(unit);
-            }
-        }
-        if !infrastructure.is_empty() {
-            let mut arguments = vec!["restart"];
-            arguments.extend(infrastructure.iter().map(String::as_str));
-            systemctl(&arguments)?;
-        }
-        if !services.is_empty() {
-            let mut arguments = vec!["restart"];
-            arguments.extend(services.iter().map(String::as_str));
-            systemctl(&arguments)?;
-        }
-    }
-
-    let statuses = new_manifest
-        .units
-        .iter()
-        .filter(|(_, manifest)| manifest.kind == UnitKind::Service && !manifest.scheduled)
-        .map(|(unit, _)| unit)
-        .map(|unit| systemctl_is_failed(unit).map(|failed| (unit, failed)))
-        .collect::<Result<Vec<_>>>()?;
-    let failed = statuses
-        .into_iter()
-        .filter_map(|(unit, failed)| failed.then_some(unit))
-        .collect::<Vec<_>>();
-    if !failed.is_empty() {
-        bail!(
-            "cix up failed because these units failed during activation: {}",
-            failed.into_iter().cloned().collect::<Vec<_>>().join(" ")
-        );
-    }
-    Ok(())
-}
-
-fn prepare_manifest_closed_roots(manifest: &Manifest) -> Result<()> {
-    if !manifest.closed_root {
-        return Ok(());
-    }
-    for (unit, entry) in &manifest.units {
-        if entry.kind == UnitKind::Service {
-            prepare_closed_root(&options_for_unit(unit, false)?)?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_manifest_closed_roots(manifest: &Manifest) -> Result<()> {
-    if !manifest.closed_root {
-        return Ok(());
-    }
-    for (unit, entry) in &manifest.units {
-        if entry.kind == UnitKind::Service {
-            remove_closed_root(&options_for_unit(unit, false)?)?;
-        }
-    }
-    Ok(())
-}
-
-struct GenerationChanges {
-    removed: Vec<String>,
-    changed: Vec<String>,
-}
-
-fn generation_changes(
-    old_path: Option<&Path>,
-    old: Option<&Manifest>,
-    new_path: &Path,
-    new: &Manifest,
-) -> Result<GenerationChanges> {
-    let old_units: BTreeSet<String> = old
-        .map(|manifest| manifest.units.keys().cloned().collect())
-        .unwrap_or_default();
-    let new_units = new.units.keys().cloned().collect::<BTreeSet<_>>();
-    let removed = old_units
-        .difference(&new_units)
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut changed = Vec::new();
-    if let Some(old_path) = old_path {
-        for unit in old_units.intersection(&new_units) {
-            if fs::read(old_path.join("units").join(unit))?
-                != fs::read(new_path.join("units").join(unit))?
-            {
-                changed.push(unit.clone());
-            }
-        }
-    }
-    Ok(GenerationChanges { removed, changed })
-}
-
 fn compare_generations(old: Option<&Path>, new: &Path) -> Result<Vec<String>> {
     let new_manifest = load_manifest(new)?;
     let old_manifest = old.map(load_manifest).transpose()?;
@@ -724,333 +656,11 @@ fn compare_generations(old: Option<&Path>, new: &Path) -> Result<Vec<String>> {
     Ok(report)
 }
 
-fn load_manifest(generation: &Path) -> Result<Manifest> {
-    let path = generation.join("manifest.json");
-    let contents = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&contents).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn profile_path(name: &str) -> PathBuf {
-    Path::new(PROFILE_DIRECTORY).join(format!("cix-compose-{name}"))
-}
-
-fn profile_text(name: &str) -> String {
-    profile_path(name).to_string_lossy().into_owned()
-}
-
-fn current_generation(name: &str) -> Result<Option<PathBuf>> {
-    let profile = profile_path(name);
-    match fs::canonicalize(&profile) {
-        Ok(path) => Ok(Some(path)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("resolving profile {}", profile.display()))
-        }
-    }
-}
-
-fn set_profile(name: &str, generation: &Path) -> Result<()> {
-    let generation = generation.to_string_lossy().into_owned();
-    nix_env(&["-p", &profile_text(name), "--set", &generation])
-}
-
-fn register_generation_gc_roots(name: &str, generation: &Path, manifest: &Manifest) -> Result<()> {
-    let generation_name = generation
-        .file_name()
-        .context("compose generation has no store-path name")?;
-    let directory = Path::new(GC_ROOT_DIRECTORY)
-        .join(name)
-        .join(generation_name);
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("creating compose GC-root directory {}", directory.display()))?;
-    register_gc_root(&directory.join("generation.root"), generation)?;
-    for (service, entry) in &manifest.services {
-        register_gc_root(
-            &directory.join(format!("{}.root", unit_path(service))),
-            Path::new(&entry.store_path),
-        )?;
-    }
-    Ok(())
-}
-
-fn register_gc_root(link: &Path, store_path: &Path) -> Result<()> {
-    match fs::symlink_metadata(link) {
-        Ok(_) => fs::remove_file(link)
-            .with_context(|| format!("replacing compose GC root {}", link.display()))?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("inspecting compose GC root {}", link.display()))
-        }
-    }
-    let link = link
-        .to_str()
-        .context("compose GC-root path is not valid UTF-8")?;
-    let store_path = store_path
-        .to_str()
-        .context("compose store path is not valid UTF-8")?;
-    nix_store(&["--add-root", link, "--indirect", "--realise", store_path])
-}
-
-fn apply_sysusers(name: &str, generation: &Path) -> Result<()> {
-    let fragment = generation
-        .join("sysusers.d")
-        .join(format!("cix-{name}.conf"));
-    command("systemd-sysusers", &[fragment.to_string_lossy().as_ref()]).map(|_| ())
-}
-
-fn link_managed_unit(unit: &str, old: Option<&Path>, new: &Path) -> Result<()> {
-    let destination = Path::new(UNIT_DIRECTORY).join(unit);
-    if fs::symlink_metadata(&destination).is_ok() && !managed_link_matches(&destination, old)? {
-        bail!(
-            "refusing to replace unmanaged systemd unit {}",
-            destination.display()
-        );
-    }
-    let source = new.join("units").join(unit);
-    let temporary = Path::new(UNIT_DIRECTORY).join(format!(".{unit}.cix-tmp"));
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("removing stale temporary unit link"),
-    }
-    symlink(&source, &temporary)
-        .with_context(|| format!("linking generated unit {}", source.display()))?;
-    fs::rename(&temporary, &destination)
-        .with_context(|| format!("installing generated unit {}", destination.display()))
-}
-
-fn unlink_managed_unit(unit: &str, generation: Option<&Path>) -> Result<()> {
-    let path = Path::new(UNIT_DIRECTORY).join(unit);
-    match fs::symlink_metadata(&path) {
-        Ok(_) if managed_link_matches(&path, generation)? => fs::remove_file(&path)
-            .with_context(|| format!("unlinking generated unit {}", path.display())),
-        Ok(_) => bail!(
-            "refusing to unlink unmanaged systemd unit {}",
-            path.display()
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-fn link_managed_network(fragment: &str, old: Option<&Path>, new: &Path) -> Result<()> {
-    fs::create_dir_all(NETWORK_DIRECTORY).context("creating systemd-networkd runtime directory")?;
-    let destination = Path::new(NETWORK_DIRECTORY).join(fragment);
-    if fs::symlink_metadata(&destination).is_ok()
-        && !managed_network_link_matches(&destination, old)?
-    {
-        bail!(
-            "refusing to replace unmanaged networkd fragment {}",
-            destination.display()
-        );
-    }
-    let source = new.join("network").join(fragment);
-    let temporary = Path::new(NETWORK_DIRECTORY).join(format!(".{fragment}.cix-tmp"));
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("removing stale temporary network link"),
-    }
-    symlink(&source, &temporary)
-        .with_context(|| format!("linking generated network fragment {}", source.display()))?;
-    fs::rename(&temporary, &destination).with_context(|| {
-        format!(
-            "installing generated network fragment {}",
-            destination.display()
-        )
-    })
-}
-
-fn unlink_managed_network(fragment: &str, generation: Option<&Path>) -> Result<()> {
-    let path = Path::new(NETWORK_DIRECTORY).join(fragment);
-    match fs::symlink_metadata(&path) {
-        Ok(_) if managed_network_link_matches(&path, generation)? => fs::remove_file(&path)
-            .with_context(|| format!("unlinking generated network fragment {}", path.display())),
-        Ok(_) => bail!(
-            "refusing to unlink unmanaged networkd fragment {}",
-            path.display()
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-fn managed_network_link_matches(link: &Path, generation: Option<&Path>) -> Result<bool> {
-    let metadata = fs::symlink_metadata(link)?;
-    if !metadata.file_type().is_symlink() {
-        return Ok(false);
-    }
-    let target = fs::read_link(link)?;
-    Ok(generation.is_some_and(|generation| target.starts_with(generation.join("network"))))
-}
-
-fn managed_link_matches(link: &Path, generation: Option<&Path>) -> Result<bool> {
-    let metadata = fs::symlink_metadata(link)?;
-    if !metadata.file_type().is_symlink() {
-        return Ok(false);
-    }
-    let target = fs::read_link(link)?;
-    Ok(generation.is_some_and(|generation| target.starts_with(generation.join("units"))))
-}
-
-fn systemctl_is_active(unit: &str) -> Result<bool> {
-    let output = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .output()
-        .context("invoking systemctl is-active")?;
-    Ok(output.status.success())
-}
-
-fn systemctl_is_failed(unit: &str) -> Result<bool> {
-    let output = Command::new("systemctl")
-        .args(["is-failed", "--quiet", unit])
-        .output()
-        .context("invoking systemctl is-failed")?;
-    Ok(output.status.success())
-}
-
-fn systemctl(arguments: &[&str]) -> Result<()> {
-    command("systemctl", arguments).map(|_| ())
-}
-
-fn nix_env(arguments: &[&str]) -> Result<()> {
-    match command("nix-env", arguments) {
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
-        {
-            command("/nix/var/nix/profiles/default/bin/nix-env", arguments).map(|_| ())
-        }
-        result => result.map(|_| ()),
-    }
-}
-
-fn nix_store(arguments: &[&str]) -> Result<()> {
-    match command("nix-store", arguments) {
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
-        {
-            command("/nix/var/nix/profiles/default/bin/nix-store", arguments).map(|_| ())
-        }
-        result => result.map(|_| ()),
-    }
-}
-
-fn command(program: &str, arguments: &[&str]) -> Result<Output> {
-    let output = Command::new(program)
-        .args(arguments)
-        .output()
-        .with_context(|| format!("invoking {program} {}", arguments.join(" ")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let message = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        bail!(
-            "{program} {} failed ({}): {message}",
-            arguments.join(" "),
-            output.status
-        );
-    }
-    Ok(output)
-}
-
-fn require_root(operation: &str) -> Result<()> {
-    let output = command("id", &["-u"])?;
-    if String::from_utf8_lossy(&output.stdout).trim() != "0" {
-        bail!(
-            "{operation} manages the system manager, /etc/systemd/system, and root profiles; run it as root (for example with sudo)"
-        );
-    }
-    Ok(())
-}
-
-fn validate_composite_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
-        })
-    {
-        bail!("invalid composite name {name:?}");
-    }
-    Ok(())
-}
-
-fn service_unit_name(composite: &str, path: &str) -> String {
-    format!("cix-{composite}-{}.service", unit_path(path))
-}
-
-fn stop_order(unit: &str) -> u8 {
-    if unit.ends_with(".target") {
-        0
-    } else if unit.ends_with(".socket") || unit.ends_with(".timer") {
-        1
-    } else if unit.contains("-edge-") {
-        3
-    } else if unit.ends_with(".slice") {
-        4
-    } else {
-        2
-    }
-}
-
-fn cleanup_edge_destinations(generation: &Path) -> Result<()> {
-    let compose = Compose::load(&generation.join("compose.json"))?;
-    let mut edge_paths = Vec::new();
-    collect_edge_paths(&compose.children, &compose.edges, &mut edge_paths);
-    let paths = edge_paths
-        .into_iter()
-        .filter(|path| path.parent() == Some(Path::new("/run")))
-        .collect::<BTreeSet<_>>();
-    for path in paths {
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("removing edge mountpoint {}", path.display()))
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_edge_paths<'a>(
-    children: &'a BTreeMap<String, crate::Child>,
-    edges: &'a BTreeMap<String, crate::model::Edge>,
-    paths: &mut Vec<&'a Path>,
-) {
-    for edge in edges.values() {
-        paths.push(&edge.producer.path);
-        paths.extend(
-            edge.consumers
-                .values()
-                .filter_map(|consumer| consumer.path.as_deref()),
-        );
-    }
-    for child in children.values() {
-        if let crate::Child::Group(group) = child {
-            collect_edge_paths(&group.children, &group.edges, paths);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::generation::{ManifestDegradation, ManifestService, ManifestUnit};
+    use crate::generation::{ManifestDegradation, ManifestService, ManifestUnit, UnitKind};
 
     use super::*;
 

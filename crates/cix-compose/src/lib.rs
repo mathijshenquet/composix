@@ -2,23 +2,27 @@
 //!
 //! ## Module map
 //!
+//! - `activation`: owns unit links in `/run` and the activation transaction.
 //! - `cli`: owns compose command-line parsing and dispatch.
 //! - `directories`: owns declared-directory materialization and unit projection.
 //! - `generation`: conducts deterministic unit ordering and rendering.
+//! - `host`: owns the host lock, active generations, profiles, and GC roots.
 //! - `model`: owns strict persisted compose and lock shapes.
 //! - `network`: owns pod/publication types, validation, leases, and projections.
 //! - `observability`: owns logs and stats command projections.
 //! - `ps`: owns compose process-status projections.
 //! - `resolve`: walks compose trees and resolves item references.
-//! - `runtime`: owns host lifecycle operations.
+//! - `runtime`: conducts the host lifecycle commands.
 //! - `tests`: owns crate-root unit coverage.
 //!
 //! Health is intentionally compiled by `cix-run`, where the manifest-owned
 //! health types live. New compose feature strata belong in their own module.
 
+mod activation;
 pub mod cli;
 mod directories;
 mod generation;
+mod host;
 mod model;
 mod network;
 mod observability;
@@ -32,7 +36,7 @@ pub use generation::{
 };
 pub use model::{Child, Compose, ComposeService, Group, Lock};
 pub use resolve::{load_and_check, CheckResult, UpdateRequest};
-pub use runtime::{check, clean, diff, down, rollback, up};
+pub use runtime::{activate, check, clean, diff, down, prune, rollback, up};
 
 pub use observability::{logs, result_label, stats, LogsOptions};
 pub use ps::{ps, render_ps_table, PsRow};

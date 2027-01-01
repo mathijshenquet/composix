@@ -79,6 +79,8 @@
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.nix pkgs.strace ]} \
             --set CIX_RUNTIME_HELPER "$out/bin/cix" \
             --set CIX_REFUSALS_BPF "$out/share/cix/refusals.bpf.o"
+          install -Dm0644 ${./nix/cix-boot.service} "$out/lib/systemd/system/cix-boot.service"
+          substituteInPlace "$out/lib/systemd/system/cix-boot.service" --subst-var out
         '';
       };
       progressiveVmCheck = import ./nix/progressive-vm-check.nix { inherit pkgs; };
@@ -112,6 +114,10 @@
         services.cix.refusals.package = lib.mkDefault cix;
       };
       lib = composixLib // cixfileLib;
+      nixosModules.default = { lib, pkgs, ... }: {
+        imports = [ ./nix/module.nix ];
+        services.cix.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.cix;
+      };
       checks.${system} = {
         source-size = pkgs.runCommand "composix-source-size" { } ''
           cd ${self}
@@ -144,6 +150,9 @@
         scenario-dirs2 = import ./nix/scenarios/dirs2.nix { inherit pkgs cix; };
         scenario-closedroot-audit = import ./nix/scenarios/closedroot-audit.nix { inherit pkgs cix; };
         scenario-refusals = import ./nix/scenarios/refusals.nix { inherit pkgs cix; };
+        scenario-boot = import ./nix/scenarios/boot.nix { inherit pkgs cix; };
+        scenario-failed-up = import ./nix/scenarios/failed-up.nix { inherit pkgs cix; };
+        scenario-host-switch = import ./nix/scenarios/host-switch.nix { inherit pkgs cix; };
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json
           test -L ${withSpecRedis}/etc/redis
