@@ -366,6 +366,38 @@ fn closed_root_instances_have_a_root_each_and_the_user_of_the_service() {
 }
 
 #[test]
+fn the_target_of_a_composite_wants_both_instances() {
+    let (directory, mut checked, compose_path) = fixture();
+    checked
+        .services
+        .get_mut("web")
+        .unwrap()
+        .declaration
+        .handover = Some(Box::new(crate::model::Handover {
+        within: Some("30s".into()),
+        retire: None,
+    }));
+    let generation = directory.path().join("generation");
+    render_generation(
+        &checked,
+        &compose_path,
+        &generation,
+        &HostCapabilities::all_supported(),
+    )
+    .unwrap();
+    let target = fs::read_to_string(generation.join("units/cix-stack.target")).unwrap();
+    let wants = target
+        .lines()
+        .find_map(|line| line.strip_prefix("Wants="))
+        .unwrap()
+        .split(' ')
+        .collect::<Vec<_>>();
+    assert!(wants.contains(&"cix-stack-web@blue.service"), "{target}");
+    assert!(wants.contains(&"cix-stack-web@green.service"), "{target}");
+    assert!(!wants.contains(&"cix-stack-web.service"), "{target}");
+}
+
+#[test]
 fn scheduled_apps_render_timer_snapshots_and_are_wanted_instead_of_services() {
     let (directory, mut checked, compose_path) = fixture();
     let worker = checked.services.get_mut("worker").unwrap();

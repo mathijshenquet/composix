@@ -757,6 +757,9 @@ fn render_units(
                             .map(|readiness| readiness.timeout.as_str()),
                     ),
                 );
+                // A start of the composite's target starts the service again; the
+                // condition of each instance lets only the target and a candidate run.
+                target_wants.insert(unit.clone());
                 manifest_units.insert(
                     unit,
                     ManifestUnit {
@@ -777,7 +780,7 @@ fn render_units(
                 },
             );
         }
-        // cix starts the instance that the record names, not the composite's target.
+        // Instances are wanted above, and their units have no timer.
         if declaration.handover.is_none() {
             if let Some(schedule) = declaration.schedule.as_deref() {
                 let timer = format!("{prefix}-{service_segment}.timer");
