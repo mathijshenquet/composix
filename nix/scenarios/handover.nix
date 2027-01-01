@@ -221,7 +221,7 @@ scenario.nodeWith {
 
   def mark(composite, service, event):
       # A boot counts from when the kernel started, before anything of it ran.
-      when = "$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) - 1 ))" if event == "boot" else "$(date +%s.%N)"
+      when = "$(awk -v now=$(date +%s.%N) '{ printf \"%.3f\", now - $1 }' /proc/uptime)" if event == "boot" else "$(date +%s.%N)"
       machine.succeed(f"echo \"{when} test - {event}\" >> {state(composite, service)}/log")
 
   def unit(composite, service, colour):
