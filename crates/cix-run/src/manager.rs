@@ -303,6 +303,7 @@ fn namespace_fallback(
         config,
         UnitMode::UserDegraded,
     )?;
+    warn_degradations(&degraded.degradations);
     start_with_listeners(&fallback_name, true, output, config, &degraded)?;
     Ok(StartedUnit {
         name: fallback_name,
@@ -335,7 +336,8 @@ fn private_pids_fallback(
     })
 }
 
-pub(crate) fn build_runtime_unit(
+/// The unit of an app, which runs to completion and is never restarted.
+pub(crate) fn build_app_unit(
     output: &Path,
     service_name: &str,
     service: &Service,
@@ -344,7 +346,7 @@ pub(crate) fn build_runtime_unit(
     closed_root: bool,
     unit_name: &str,
 ) -> Result<UnitDefinition> {
-    let mut options = UnitCompileOptions::cix_run(service_name);
+    let mut options = UnitCompileOptions::cix_run_app(service_name);
     if closed_root {
         let root = options_for_unit(unit_name, mode != UnitMode::System)?;
         prepare(&root)?;

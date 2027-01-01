@@ -3,15 +3,16 @@ use std::process::{self, ExitStatus};
 
 use anyhow::{bail, Result};
 
+use crate::capabilities::HostCapabilities;
 use crate::config::ResolvedConfig;
 use crate::degradation::{warn_degradations, without_properties, without_user_capability_controls};
 use crate::manager::{
-    build_runtime_unit, capability_failure, namespace_failure, nonce, run_transient_app,
+    build_app_unit, capability_failure, namespace_failure, nonce, run_transient_app,
     start_scheduled_app, with_unit_diagnostics,
 };
 use crate::runtime::RunOptions;
 use crate::target::ResolvedService;
-use crate::unit::{build_unit, without_restart, UnitDefinition, UnitMode};
+use crate::unit::{build_unit_with_options, UnitCompileOptions, UnitDefinition, UnitMode};
 
 pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<()> {
     if options.detach {
@@ -26,7 +27,7 @@ pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<(
     } else {
         UnitMode::System
     };
-    let definition = without_restart(&build_runtime_unit(
+    let definition = build_app_unit(
         &target.output,
         &target.name,
         &target.service,
@@ -34,7 +35,7 @@ pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<(
         mode,
         options.closed_root,
         &format!("cix-run-{}-app.service", target.name),
-    )?);
+    )?;
     warn_degradations(&definition.degradations);
     if !options.user {
         let name = format!("cix-run-{}-{}.service", target.name, nonce());
@@ -112,7 +113,7 @@ pub(crate) fn schedule_app(
     } else {
         UnitMode::System
     };
-    let definition = without_restart(&build_runtime_unit(
+    let definition = build_app_unit(
         &target.output,
         &target.name,
         &target.service,
@@ -120,7 +121,7 @@ pub(crate) fn schedule_app(
         mode,
         options.closed_root,
         &format!("cix-run-{}-scheduled.service", target.name),
-    )?);
+    )?;
     warn_degradations(&definition.degradations);
     start_scheduled_app(
         &target.output,
@@ -156,13 +157,16 @@ fn run_app_degraded(
     eprintln!(
         "warning: retrying without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; this is the D13 degraded development path"
     );
-    let degraded = without_restart(&build_unit(
+    let degraded = build_unit_with_options(
         &target.output,
         &target.name,
         &target.service,
         config,
         UnitMode::UserDegraded,
-    )?);
+        &UnitCompileOptions::cix_run_app(&target.name),
+        &HostCapabilities::all_supported(),
+    )?;
+    warn_degradations(&degraded.degradations);
     let name = format!("cix-run-{}-{}.service", target.name, nonce());
     finish_app(run_transient_app(&name, true, &target.output, &degraded)?.status)
 }

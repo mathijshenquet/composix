@@ -129,6 +129,14 @@ pub struct ShmGroup {
 }
 
 impl UnitCompileOptions {
+    /// The cix-run options for an app, which runs to completion and is never restarted.
+    pub(crate) fn cix_run_app(service_name: &str) -> Self {
+        Self {
+            restart: None,
+            ..Self::cix_run(service_name)
+        }
+    }
+
     /// Return the default cix-run options for `service_name`.
     pub fn cix_run(service_name: &str) -> Self {
         Self {
@@ -189,21 +197,6 @@ impl CompiledUnit {
 }
 
 pub(crate) type UnitDefinition = CompiledUnit;
-
-/// The unit without its crash restart: an app runs to completion, and its failure is reported.
-pub(crate) fn without_restart(definition: &UnitDefinition) -> UnitDefinition {
-    crate::degradation::without_properties(
-        definition,
-        &[
-            "Restart",
-            "RestartSec",
-            "RestartSteps",
-            "RestartMaxDelaySec",
-            "StartLimitIntervalSec",
-            "StartLimitBurst",
-        ],
-    )
-}
 
 pub fn generate_unit(
     output: &Path,
