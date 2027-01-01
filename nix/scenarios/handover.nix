@@ -362,7 +362,8 @@ scenario.nodeWith {
       # Each hands over on its own: the up waits for a, and stops nothing of it.
       time.sleep(2)
       assert record("pair", "a")["candidate"] == "green", record("pair", "a")
-      machine.succeed("systemctl is-active " + unit("pair", "a", "green"))
+      # It warms up until READY, so systemd counts its start as not done yet.
+      machine.succeed(f"test \"$(systemctl show -P ActiveState {unit('pair', 'a', 'green')})\" = activating")
       sign("pair", "a", "warm-v2")
       status, output = background_result("pair-2")
       assert status != 0 and "the new instance of b exited before it said READY" in output, output
