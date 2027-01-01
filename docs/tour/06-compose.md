@@ -369,7 +369,7 @@ compose tour-stack: 2 services, 1 edges, valid
 }
 ```
 
-Only `cix up compose.json` writes this resolved `cix.lock`; commit it with the compose file. `cix compose check` and `cix compose diff` are read-only with respect to the lock. Because this harness cannot perform root activation, it materialized the same checked v1 resolution before displaying the lock, then runs the real dry-build below. No root profile is active for this tour stack, so the first diff compares against an empty baseline and `-` means that no prior service item exists.
+Only `cix up compose.json` writes this resolved `cix.lock`; commit it with the compose file. `cix compose check` and `cix compose diff` are read-only with respect to the lock. Because this harness cannot perform root activation, it materialized the same checked v1 resolution before displaying the lock, then runs the real dry-build below. No generation of this tour stack is active, so the first diff compares against an empty baseline and `-` means that no prior service item exists.
 
 ```sh
 $ cix compose diff compose.json
@@ -396,7 +396,7 @@ cix-run-producer-v1-NONCE.service
 $ systemctl --user stop "$unit" || test "$(systemctl --user show --property=LoadState --value "$unit")" = not-found
 ```
 
-Now change only the tracked producer, build a visibly named v2 item, and move the stable `producer:current` tag to it. The pinned consumer remains at the v1 lock entry. The second dry diff resolves the tracked tag and builds a candidate generation without touching the active system manager, profile, or lock.
+Now change only the tracked producer, build a visibly named v2 item, and move the stable `producer:current` tag to it. The pinned consumer remains at the v1 lock entry. The second dry diff resolves the tracked tag and builds a candidate generation without touching the system manager, the active generation, or the lock.
 
 ```sh
 $ sed -i 's/producer-v1/producer-v2/; s/service.sock v1/service.sock v2/' producer/Cixfile
@@ -420,13 +420,13 @@ service consumer: - -> /nix/store/…-cix-item-consumer
 service producer: - -> /nix/store/…-cix-item-producer-v2
 ```
 
-`diff` builds a candidate generation directory in the Nix store so it can compare complete unit files, but it neither adds that directory to the root profile nor guarantees retention across garbage collection. An activation creates a generation of `/nix/var/nix/profiles/cix-compose-tour-stack`; after activation, list every retained generation with `sudo nix-env -p /nix/var/nix/profiles/cix-compose-tour-stack --list-generations`. The profile and per-generation GC roots retain the generation and every referenced item closure.
+`diff` builds a candidate generation directory in the Nix store so it can compare complete unit files, but it neither records that directory nor guarantees retention across garbage collection. Each activation that changes the active generation appends it to `/var/lib/cix-compose/tour-stack/generations`, and per-generation GC roots under `/var/lib/cix-compose/gcroots/tour-stack` retain it and every referenced item closure; `sudo cix prune tour-stack --keep N` shortens that history. The profile `/nix/var/nix/profiles/cix-compose-tour-stack` follows the active generation for operators who look there, but cix reads neither it nor its generations.
 
 ## Activation and rollback require root
 
 The supported activation command is `sudo env CIX_STATE_DIR=/var/lib/cix-index cix up compose.json`. It resolves according to update policy, writes `cix.lock`, builds and roots the generation, links its units below `/run/systemd/system`, reloads the system manager, starts `cix-tour-stack.target`, and only once its services are up records the generation as active in `/var/lib/cix-compose/tour-stack/active`, which `cix-boot.service` starts again after a reboot; success prints `activated tour-stack from /nix/store/<hash>-cix-compose-tour-stack`. This harness stops at check and diff because those host-wide changes require root. The [stack VM scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/lib.nix) executes that exact up → selective change → diff → rollback → down lifecycle, and [the dirs scenario](https://github.com/mathijshenquet/composix/blob/main/nix/scenarios/dirs2.nix) asserts both writers see the shared setgid directory.
 
-`sudo cix rollback tour-stack` moves the profile to its preceding generation and activates those earlier unit definitions and resolved item references. It does not rewind shared or private data, secret-file contents, the mutable `producer:current` tag, or `cix.lock`. Activation is ordered but not transactional: if systemd fails partway, cix reports the failure and the selected profile remains available for an explicit rollback.
+`sudo cix rollback tour-stack` activates the generation that was active before the active one, with those earlier unit definitions and resolved item references. It does not rewind shared or private data, secret-file contents, the mutable `producer:current` tag, or `cix.lock`. A failed `up` or `rollback` returns to the active generation and exits non-zero; one that was killed is repaired by the next `up`, `rollback` or `activate`.
 
 ## Optional pod and journal grouping
 
