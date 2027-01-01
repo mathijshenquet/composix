@@ -1,7 +1,7 @@
 //! Probe first, then start once (CIP-115).
 //!
 //! Before cix starts a program, it starts the same sandbox around the store's `true`: the
-//! isolation of the unit, without the item's directories, binds and log fields. What the host
+//! isolation of the unit, without the item's directories, bind sources and log fields. What the host
 //! cannot do is dropped with a visible degradation, decided on the probe alone. Then the program
 //! starts exactly once, and its result is the run's result: cix never starts a program again
 //! because its unit failed, since a unit can fail after its program ran.
@@ -9,7 +9,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -77,16 +77,44 @@ const NOT_PROBED: &[&str] = &[
     "ReadWritePaths",
 ];
 
-/// The item's own directories and the binds that carry them or the operator's paths. The probe
-/// tests what the host can isolate, not the item: a missing path must not weaken the sandbox, and
-/// a probe must not create or remove a directory a running instance uses.
-fn names_the_item(name: &str, value: &str) -> bool {
-    let managed = ["Runtime", "State", "Cache", "Logs", "Configuration"]
+/// The item's own directories. The probe tests what the host can isolate, not the item: it must
+/// not create or remove a directory a running instance uses.
+fn managed_directory(name: &str) -> bool {
+    ["Runtime", "State", "Cache", "Logs", "Configuration"]
         .iter()
-        .any(|kind| name.starts_with(&format!("{kind}Directory")));
-    let bind = matches!(name, "BindPaths" | "BindReadOnlyPaths")
-        && !value.trim_start_matches('-').starts_with("/nix/store");
-    managed || bind
+        .any(|kind| name.starts_with(&format!("{kind}Directory")))
+}
+
+/// A bind with a store path as its source and the same target: whether the host can mount
+/// there is the host's, while a missing source is the item's and must not weaken the sandbox.
+/// A file source gets a file, anything else a directory; options depend on the source's file
+/// system and are left out.
+fn probe_bind(value: &str, harmless: &str) -> String {
+    let directory = Path::new(harmless)
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or(harmless);
+    value
+        .split_whitespace()
+        .map(|bind| {
+            let (optional, bind) = match bind.strip_prefix('-') {
+                Some(bind) => ("-", bind),
+                None => ("", bind),
+            };
+            let (source, target) = bind.split_once(':').unwrap_or((bind, bind));
+            let target = target.split(':').next().unwrap_or(target);
+            if source.starts_with("/nix/store") {
+                return format!("{optional}{source}:{target}");
+            }
+            let stand_in = if Path::new(source).is_file() {
+                harmless
+            } else {
+                directory
+            };
+            format!("{optional}{stand_in}:{target}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(crate) struct Settled {
@@ -344,17 +372,16 @@ fn has_root_directory(definition: &UnitDefinition) -> bool {
 /// A plain control process after the start stands in for readiness probes and shows what a
 /// manager applies only to control processes: a user manager ignores PrivateIPC for the main
 /// process and fails it in a control process. In system mode a `+` one after the stop stands in
-/// for the GC-root cleanup, added after the probe; under `--user` the real unit has none. A bind
-/// of a store path stands in for the item's binds.
+/// for the GC-root cleanup, added after the probe; under `--user` the real unit has none.
 fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> UnitDefinition {
     let mut properties = definition
         .properties
         .iter()
-        .filter(|(name, value)| {
-            !NOT_PROBED.contains(&name.as_str()) && !names_the_item(name, value)
-        })
+        .filter(|(name, _)| !NOT_PROBED.contains(&name.as_str()) && !managed_directory(name))
         .map(|(name, value)| {
-            if name.starts_with("Exec") {
+            if matches!(name.as_str(), "BindPaths" | "BindReadOnlyPaths") {
+                (name.clone(), probe_bind(value, harmless))
+            } else if name.starts_with("Exec") {
                 let prefix = value
                     .chars()
                     .take_while(|character| "@-:+!|".contains(*character))
@@ -365,11 +392,6 @@ fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> 
             }
         })
         .collect::<Vec<_>>();
-    let binds =
-        |(name, _): &(String, String)| matches!(name.as_str(), "BindPaths" | "BindReadOnlyPaths");
-    if definition.properties.iter().any(binds) && !properties.iter().any(binds) {
-        properties.push(("BindReadOnlyPaths".into(), harmless.into()));
-    }
     properties.push(("ExecStartPost".into(), harmless.into()));
     if !user {
         properties.push(("ExecStopPost".into(), format!("+{harmless}")));
@@ -535,6 +557,8 @@ mod tests {
 
     #[test]
     fn the_probe_tests_the_sandbox_not_the_item() {
+        let resolver = tempfile::NamedTempFile::new().unwrap();
+        let resolver = format!("{}:/etc/resolv.conf", resolver.path().display());
         let definition = unit(&[
             ("Type", "exec"),
             ("Slice", "cix-run.slice"),
@@ -544,16 +568,22 @@ mod tests {
             ("StateDirectory", "cix-run-app"),
             ("RuntimeDirectoryMode", "0700"),
             ("BindPaths", "%S/cix-run-app:/var/lib/app"),
-            ("BindPaths", "/srv/operator:/data"),
+            (
+                "BindPaths",
+                "-/srv/operator:/data:idmap /nix/store/x-data:/data2",
+            ),
+            ("BindReadOnlyPaths", &resolver),
             ("ExecStartPre", "/nix/store/x-tool/bin/prepare"),
             ("ExecStartPost", "-/nix/store/x-tool/bin/ready --port 8080"),
         ]);
         let expected = |rest: &[(&str, &str)]| {
             [
                 ("PrivateUsers", "yes"),
+                ("BindPaths", "/bin:/var/lib/app"),
+                ("BindPaths", "-/bin:/data /nix/store/x-data:/data2"),
+                ("BindReadOnlyPaths", "/bin/true:/etc/resolv.conf"),
                 ("ExecStartPre", "/bin/true"),
                 ("ExecStartPost", "-/bin/true"),
-                ("BindReadOnlyPaths", "/bin/true"),
                 ("ExecStartPost", "/bin/true"),
             ]
             .iter()
@@ -571,17 +601,11 @@ mod tests {
             expected(&[("ExecStopPost", "+/bin/true")])
         );
 
-        let closed = unit(&[
-            ("RootDirectory", "/run/cix/root"),
-            ("BindReadOnlyPaths", "/nix/store"),
-        ]);
+        let closed = unit(&[("BindReadOnlyPaths", "/nix/store")]);
         let closed = probe_definition(&closed, "/bin/true", true);
         assert!(closed
             .properties
-            .contains(&("BindReadOnlyPaths".into(), "/nix/store".into())));
-        assert!(!closed
-            .properties
-            .contains(&("BindReadOnlyPaths".into(), "/bin/true".into())));
+            .contains(&("BindReadOnlyPaths".into(), "/nix/store:/nix/store".into())));
     }
 
     #[test]

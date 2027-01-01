@@ -258,9 +258,9 @@ future declarative init-shim grant, not a reason to weaken the default.
 - Probe first, start once (CIP-115 review, 2027-01-01): before `cix run`, `cix run --schedule`
   or `cix debug` starts a program, it starts the same sandbox around the store's `true`, with
   the unit's control processes and one after the start. The probe tests isolation, not the
-  item: it leaves out the managed directories, the binds of the item and the operator, and the
-  log fields, so it cannot touch a running instance and a missing path cannot weaken the
-  sandbox. What the probe cannot do is dropped loudly (`warning: dropped …`), one part at a
+  item: it leaves out the managed directories and the log fields, and gives every bind a store
+  path as its source with the same target, so it cannot touch a running instance and a missing
+  source cannot weaken the sandbox, while a target the host cannot mount still counts. What the probe cannot do is dropped loudly (`warning: dropped …`), one part at a
   time, with the D13 degraded unit as the last step under `--user`; a weaker result counts only
   when the full sandbox fails a second probe, and a probe that did not run stops the run. The
   decision is cached per boot, systemd version and probe unit, except the degraded unit. Then
