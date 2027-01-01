@@ -371,8 +371,10 @@ pub(crate) fn transition(
         converge(layout, host, name, goal, &forward, rotated, true).and_then(|handovers| {
             prepare()?;
             if handovers.is_empty() {
-                instances::advance(name, goal, &manifest)?;
+                // A record names the goal only once it is active: a commit that fails
+                // returns to active, and the record must still name what runs there.
                 crate::host::commit_active(name, goal, history)?;
+                instances::advance(name, goal, &manifest)?;
                 clear_journal(layout, name)?;
                 return Ok(Outcome::Done);
             }
