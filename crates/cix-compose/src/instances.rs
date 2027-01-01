@@ -59,7 +59,8 @@ pub(crate) fn unit_name(service_unit: &str, instance: &str) -> String {
 /// The unit text of `instance`, from the text the service would have without `handover`.
 ///
 /// Both instances share what belongs to the service: identity, secrets, durable
-/// directories. Each has its own runtime directory, restarts always (the hooks decide
+/// directories. systemd names a dynamic user after the unit name up to the `@`, so both
+/// get the user the service has without handover. Each has its own runtime directory, restarts always (the hooks decide
 /// whether it may start at all), and has no start timeout, since one could hit the moment
 /// at which it takes the lease.
 pub(crate) fn render(
@@ -70,10 +71,6 @@ pub(crate) fn render(
     instance: &str,
 ) -> String {
     let own_base = format!("{runtime_base}@{instance}");
-    // A dynamic user is named after its unit unless User= names it, and the
-    // instances must be one user to share their state and their lease.
-    let shared_user = service_text.lines().any(|line| line == "DynamicUser=yes")
-        && !service_text.lines().any(|line| line.starts_with("User="));
     let mut output = String::new();
     let mut section = "";
     for line in service_text.lines() {
@@ -88,7 +85,6 @@ pub(crate) fn render(
             ("[Unit]", "Description") => format!("{line} ({instance})"),
             ("[Unit]", "StartLimitIntervalSec" | "StartLimitBurst") => continue,
             ("[Service]", "Restart" | "TimeoutStartSec") => continue,
-            ("[Service]", "DynamicUser") if shared_user => format!("{line}\nUser={runtime_base}"),
             ("[Service]", "RuntimeDirectory") => format!(
                 "RuntimeDirectory={}",
                 value
@@ -971,7 +967,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nUser=cix-w-alerts\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
+            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
         );
         assert_eq!(
             unit_name("cix-w-alerts.service", "blue"),
