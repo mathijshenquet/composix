@@ -459,7 +459,7 @@ pub(crate) fn build_unit_with_options(
         &environment,
         &properties,
         &options.unit_properties,
-    );
+    )?;
     for secret in service.secrets.values() {
         if let Some(as_env) = &secret.as_env {
             text = text.replace(&format!("{as_env}=%%d/"), &format!("{as_env}=%d/"));
@@ -598,10 +598,11 @@ fn add_closed_root(
     properties.push((
         "ExecStartPre".into(),
         crate::host_command::host_command(&format!(
-            "{} closed-root-nss {} {}",
+            "{} closed-root-nss {} {} {}",
             quote_exec_word(&binary.to_string_lossy()),
             quote_exec_word(&identity),
-            quote_exec_word(&format!("/run/{identity_directory}"))
+            quote_exec_word(&format!("/run/{identity_directory}")),
+            quote_exec_word(&closed_root.root_directory().join("nss").to_string_lossy())
         ))?,
     ));
     Ok(())
@@ -828,7 +829,7 @@ fn add_mounts(
         }
         properties.push((
             "BindReadOnlyPaths".into(),
-            format!("{}:{}", source.display(), mount.display()),
+            unit_value(&format!("{}:{}", source.display(), mount.display())),
         ));
     }
     Ok(())
@@ -995,7 +996,12 @@ fn render(
     environment: &[(String, String)],
     properties: &[(String, String)],
     unit_properties: &[(String, String)],
-) -> String {
+) -> Result<String> {
+    for (name, value) in unit_properties.iter().chain(properties) {
+        if value.contains(['\n', '\r', '\0']) {
+            bail!("{name}={value:?} has a line break, which would add a line to the unit");
+        }
+    }
     let mut output = format!(
         "[Unit]\nDescription={}\n",
         unit_value(&format!("cix run: {service_name}"))
@@ -1033,7 +1039,7 @@ fn render(
         output.push_str(&quote_unit_word(&format!("{name}={value}")));
         output.push('\n');
     }
-    output
+    Ok(output)
 }
 
 pub(crate) fn exec_command(argv: &[String]) -> String {
@@ -1053,6 +1059,8 @@ fn quote_exec_word(value: &str) -> String {
             '$' => quoted.push_str("$$"),
             '%' => quoted.push_str("%%"),
             '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
             _ => quoted.push(character),
         }
     }
@@ -1069,6 +1077,8 @@ fn quote_unit_word(value: &str) -> String {
             '"' => quoted.push_str("\\\""),
             '%' => quoted.push_str("%%"),
             '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
             _ => quoted.push(character),
         }
     }

@@ -56,6 +56,15 @@ scenario.node ''
       assert "SPY uid 0" not in log and "SPY-BASH uid 0" not in log, log
       machine.fail("dmesg | grep SPY-AS-ROOT")
 
+  with subtest("the launcher runs a command on the mounts of the host"):
+      launcher = "${cix}/libexec/cix/clean-exec"
+      show = "${pkgs.coreutils}/bin/readlink /proc/self/ns/mnt"
+      host = machine.succeed("readlink /proc/1/ns/mnt").strip()
+      for name, command in [("plain", show), ("launched", f"{launcher} {show}")]:
+          machine.succeed(f"systemd-run --wait --unit=mounts-{name} -p TemporaryFileSystem=/srv -p 'ExecStartPre=+{command}' ${pkgs.coreutils}/bin/true")
+          lines = machine.succeed(f"journalctl --no-pager -o cat -u mounts-{name} | grep '^mnt:'").split()
+          assert (lines == [host]) == (name == "launched"), (name, lines, host)
+
   with subtest("a composite in a closed root"):
       machine.succeed(env + "cix up --closed-root /tmp/scenario/hostile.json")
       check("cix-hostile-app.service", "closed-root-nss")

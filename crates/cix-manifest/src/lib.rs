@@ -796,6 +796,7 @@ fn validate_mounts(mounts: &[PathBuf]) -> Result<()> {
 
 fn validate_mount_path(path: &Path) -> Result<()> {
     let value = path.to_str().context("mount path is not valid UTF-8")?;
+    validate_unit_path(value, "mount path")?;
     if !path.is_absolute() {
         bail!("mount path {value:?} must be absolute");
     }
@@ -836,6 +837,7 @@ fn denied_mount_path(path: &Path) -> bool {
     ]
     .iter()
     .any(|denied| path == Path::new(denied))
+        || hides_the_system(path)
         || path.parent() == Some(Path::new("/"))
             && path
                 .file_name()
@@ -964,6 +966,32 @@ fn validate_absolute_clean_path(path: &Path, label: &str) -> Result<()> {
             path.display()
         );
     }
+    let value = path
+        .to_str()
+        .with_context(|| format!("{label} is not valid UTF-8"))?;
+    validate_unit_path(value, label)?;
+    if value == "/" || hides_the_system(path) {
+        bail!("{label} {value:?} would hide the store or the kernel's own files from the service");
+    }
+    Ok(())
+}
+
+/// Programs that systemd starts for cix as root come from the store.
+fn hides_the_system(path: &Path) -> bool {
+    ["/nix", "/proc", "/sys", "/dev"]
+        .iter()
+        .any(|denied| path.starts_with(denied))
+}
+
+/// A path goes into systemd settings that hold lists: of words, and of `source:destination`.
+fn validate_unit_path(value: &str, label: &str) -> Result<()> {
+    if let Some(character) = value.chars().find(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(character, '"' | '\'' | '\\' | ':')
+    }) {
+        bail!("{label} {value:?} must not contain {character:?}");
+    }
     Ok(())
 }
 
@@ -983,6 +1011,38 @@ mod tests {
         let serialized = serde_json::to_value(&spec).unwrap();
         assert_eq!(serialized["cixManifest"], 0);
         assert_eq!(serialized["buildArgs"]["FLAVOR"], "debug");
+    }
+
+    #[test]
+    fn item_paths_cannot_hide_the_store_or_add_to_a_unit() {
+        let spec = |field: &str, path: &str| {
+            let path = serde_json::to_string(path).unwrap();
+            let body = match field {
+                "mounts" => format!(r#""mounts":[{path}]"#),
+                "data" => format!(r#""dirs":{{"data":[{{"path":{path}}}]}}"#),
+                role => format!(r#""dirs":{{"{role}":[{path}]}}"#),
+            };
+            Spec::from_slice(
+                format!(r#"{{"cixManifest":0,"start":["bin/app"],{body}}}"#).as_bytes(),
+            )
+        };
+        for field in ["mounts", "state", "cache", "run"] {
+            assert!(spec(field, "/srv/50%+a_b").is_ok(), "{field}");
+            for path in [
+                "/nix",
+                "/nix/store/x",
+                "/proc/self",
+                "/dev/x",
+                "/",
+                "/a b",
+                "/a\nUser=root",
+                "/a:/b",
+                "/a\\b",
+                "/a\"b",
+            ] {
+                assert!(spec(field, path).is_err(), "{field} {path:?}");
+            }
+        }
     }
 
     #[test]

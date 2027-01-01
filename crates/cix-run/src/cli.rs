@@ -80,6 +80,7 @@ pub enum Command {
     ClosedRootNss {
         identity: String,
         directory: std::path::PathBuf,
+        nss: std::path::PathBuf,
     },
 }
 
@@ -148,7 +149,8 @@ impl Command {
             Self::ClosedRootNss {
                 identity,
                 directory,
-            } => crate::closed_root::write_nss_for_directory(&identity, &directory),
+                nss,
+            } => crate::closed_root::write_nss_for_directory(&identity, &directory, &nss),
         }
     }
 }
