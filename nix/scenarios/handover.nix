@@ -58,6 +58,7 @@ let
 
 
     signal.signal(signal.SIGTERM, term)
+    open(f"/var/cache/web/{me}", "w").close()
     server = Server(("127.0.0.1", 18300), Handler)
     address = os.environ["NOTIFY_SOCKET"]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
@@ -66,7 +67,7 @@ let
     server.serve_forever()
     PY
     cat > "$out/cix-manifest.json" <<EOF
-    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"ports":{"http":{"value":18300,"protocol":"tcp"}},"env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"]},"readiness":{"type":"notify","timeout":"30s"}}
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"ports":{"http":{"value":18300,"protocol":"tcp"}},"env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"],"cache":["/var/cache/web"]},"readiness":{"type":"notify","timeout":"30s"}}
     EOF
   '';
 in
@@ -410,6 +411,12 @@ scenario.nodeWith {
       time.sleep(3)
       assert machine.succeed("grep -c 'stop signal' /var/lib/cix-web-web/var/lib/web/log").strip() == "1"
       assert json.loads(machine.succeed("cat /var/lib/cix-compose/web/instances/web.json"))["main"]["target"] == "green"
+      # Both instances share the cache of the service.
+      machine.succeed("test -e /var/cache/cix-web-web/var/cache/web/blue && test -e /var/cache/cix-web-web/var/cache/web/green")
+      machine.succeed(env + "cix clean web --what=cache")
+      machine.succeed("test ! -e /var/cache/cix-web-web/var/cache/web/green")
+      for colour in ["blue", "green"]:
+          machine.succeed(f"test \"$(systemctl show -P ActiveState cix-web-web@{colour}.service)\" = inactive")
 
   with subtest("an old instance that ignores its stop signal stays, and says so"):
       sign("solo", "lease", "warm-s1")
