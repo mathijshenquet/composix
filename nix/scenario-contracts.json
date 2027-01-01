@@ -231,6 +231,12 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-egress": [
+      "compose-core",
+      "compose-network",
+      "index-local",
+      "runtime-core"
+    ],
     "scenario-failed-up": [
       "compose-core",
       "compose-directories",
@@ -275,6 +281,11 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-limits": [
+      "compose-core",
+      "index-local",
+      "runtime-core"
+    ],
     "scenario-netns": [
       "compose-core",
       "compose-network",
@@ -292,8 +303,20 @@
       "runtime-core",
       "runtime-refusals"
     ],
+    "scenario-restart": [
+      "compose-core",
+      "index-local",
+      "runtime-core",
+      "runtime-health"
+    ],
     "scenario-secrets": [
       "compose-core",
+      "index-local",
+      "runtime-core"
+    ],
+    "scenario-shm": [
+      "compose-core",
+      "compose-network",
       "index-local",
       "runtime-core"
     ],
