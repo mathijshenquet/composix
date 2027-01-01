@@ -175,6 +175,10 @@ write, so a service under its own user cannot use it. The mount needs
    may use, `cix ps` as JSON (version, since when, claims), and a latency
    measurement of the sandbox. If one sandbox property costs measurable
    latency, compose gets a visible opt-out for that property.
+   Measured 2027-01-01 with `.dev/probes/sandbox-latency.sh` on systemd 262: a
+   UDP round trip of 11 us differs by -0.3 to +0.6 us in the median between a
+   bare unit and a cix service, with or without a closed root. Two bare units
+   differ by up to 0.2 us. So no opt-out is needed.
 3. **Shared hosts**: loopback per named service, and shared memory between
    services that recognise each other by process id. In cix every service is
    pid 1 to itself, so such a library probably breaks; this needs a test
