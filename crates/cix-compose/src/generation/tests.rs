@@ -366,6 +366,38 @@ fn closed_root_instances_have_a_root_each_and_the_user_of_the_service() {
 }
 
 #[test]
+fn a_consumer_starts_after_the_instances_of_a_producer_with_handover() {
+    let (directory, mut checked, compose_path) = fixture();
+    checked
+        .services
+        .get_mut("worker")
+        .unwrap()
+        .declaration
+        .handover = Some(Box::new(crate::model::Handover {
+        within: Some("30s".into()),
+        retire: None,
+    }));
+    let generation = directory.path().join("generation");
+    render_generation(
+        &checked,
+        &compose_path,
+        &generation,
+        &HostCapabilities::all_supported(),
+    )
+    .unwrap();
+    let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
+    let after = web
+        .lines()
+        .find_map(|line| line.strip_prefix("After="))
+        .unwrap()
+        .split(' ')
+        .collect::<Vec<_>>();
+    assert!(after.contains(&"cix-stack-worker@blue.service"), "{web}");
+    assert!(after.contains(&"cix-stack-worker@green.service"), "{web}");
+    assert!(!after.contains(&"cix-stack-worker.service"), "{web}");
+}
+
+#[test]
 fn the_target_of_a_composite_wants_both_instances() {
     let (directory, mut checked, compose_path) = fixture();
     checked
