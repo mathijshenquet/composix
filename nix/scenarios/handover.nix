@@ -59,7 +59,8 @@ let
         sys.exit(0)
 
 
-    signal.signal(signal.SIGTERM, stop)
+    # With IGNORE_TERM it acts as process 1 without a handler does: the stop signal does nothing.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ["IGNORE_TERM"] else stop)
     log("starts " + role)
     lease = open(f"{STATE}/lease", "a")
     asked = f"{STATE}/asked"
@@ -95,7 +96,7 @@ let
     log("leaves")
     PY
     cat > "$out/cix-manifest.json" <<EOF
-    {"cixManifest":0,"start":["${python}/bin/python3","opt/lease/lease.py"],"mounts":["/opt/lease"],"env":{"VERSION":{"default":"v1"},"LINGER":{"default":""}},"dirs":{"state":["/var/lib/lease"]},"readiness":{"type":"notify","timeout":"60s"}}
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/lease/lease.py"],"mounts":["/opt/lease"],"env":{"VERSION":{"default":"v1"},"LINGER":{"default":""},"IGNORE_TERM":{"default":""}},"dirs":{"state":["/var/lib/lease"]},"readiness":{"type":"notify","timeout":"60s"}}
     EOF
   '';
   # Both instances bind the port with SO_REUSEPORT; nothing tells the old one
@@ -177,10 +178,15 @@ scenario.nodeWith {
       service.update(extra)
       return service
 
-  def solo(version, linger=False):
-      name = "solo-" + version + ("-linger" if linger else "")
+  def solo(version, linger=False, retire=None, ignore=False):
+      name = "solo-" + version + ("-linger" if linger else "") + ("-ignore" if ignore else "")
       # A static identity keeps PrivatePIDs on, which systemd drops for a dynamic user with a state directory.
-      compose(name, "solo", {"lease": lease_service(version, linger, identity="leaser", limits={"memory": "96m"})})
+      service = lease_service(version, linger, identity="leaser", limits={"memory": "96m"}, stopTimeout="3s")
+      if retire:
+          service["handover"]["retire"] = retire
+      if ignore:
+          service["env"]["IGNORE_TERM"] = "yes"
+      compose(name, "solo", {"lease": service})
       return name
 
   def up(file):
@@ -471,6 +477,27 @@ scenario.nodeWith {
       time.sleep(3)
       assert machine.succeed("grep -c 'stop signal' /var/lib/cix-web-web/var/lib/web/log").strip() == "1"
       assert json.loads(machine.succeed("cat /var/lib/cix-compose/web/instances/web.json"))["main"]["target"] == "green"
+
+  with subtest("an old instance that ignores its stop signal stays, and says so"):
+      sign("solo", "lease", "warm-s1")
+      status, output = up(solo("s1", linger=True, retire="2s", ignore=True))
+      assert status == 0, output
+      old = record("solo", "lease")["target"]
+      sign("solo", "lease", "warm-s2")
+      status, output = up(solo("s2", retire="2s"))
+      assert status == 0, output
+      wait_for_log("solo", "lease", old + " s1 passive")
+      machine.wait_until_succeeds(f"cix ps 2>&1 | grep -F 'cix run: lease ({old}, leaving, stop signal sent)'", timeout=30)
+      ps = machine.succeed("cix ps 2>&1")
+      print(ps)
+      assert "got its stop signal at handover.retire and still runs" in ps, ps
+      status, output = up(solo("s3"))
+      assert status != 0, output
+      assert "got its stop signal at handover.retire and still runs" in output, output
+      assert "systemctl stop " + unit("solo", "lease", old) in output, output
+      assert log_count("solo", "lease", old + " s1 leaves") == 0
+      machine.succeed("systemctl stop " + unit("solo", "lease", old))
+      settled("solo", "lease")
 
   with subtest("down removes the records"):
       for name in ["solo", "pair", "web"]:

@@ -69,14 +69,21 @@ pub(crate) fn render(
     env_file: &Path,
     hook: &[String],
     instance: &str,
+    readiness: Option<&str>,
 ) -> String {
     let own_base = format!("{runtime_base}@{instance}");
+    // A plain stop waits for stopTimeout, else for as long as READINESS gives a start.
+    let stop_limit = readiness.filter(|_| {
+        !service_text
+            .lines()
+            .any(|line| line.starts_with("TimeoutStopSec="))
+    });
     let mut output = String::new();
     let mut section = "";
     for line in service_text.lines() {
         if line.starts_with('[') {
             if section == "[Service]" {
-                push_instance_properties(&mut output, env_file, hook, instance);
+                push_instance_properties(&mut output, env_file, hook, instance, stop_limit);
             }
             section = line;
         }
@@ -109,7 +116,7 @@ pub(crate) fn render(
         }
     }
     if section == "[Service]" {
-        push_instance_properties(&mut output, env_file, hook, instance);
+        push_instance_properties(&mut output, env_file, hook, instance, stop_limit);
     }
     output
 }
@@ -121,7 +128,16 @@ fn rebase(path: &str, base: &str, own_base: &str) -> String {
     }
 }
 
-fn push_instance_properties(output: &mut String, env_file: &Path, hook: &[String], instance: &str) {
+fn push_instance_properties(
+    output: &mut String,
+    env_file: &Path,
+    hook: &[String],
+    instance: &str,
+    stop_limit: Option<&str>,
+) {
+    if let Some(limit) = stop_limit {
+        output.push_str(&format!("TimeoutStopSec={limit}\n"));
+    }
     let hook = |event: &str| {
         hook.iter()
             .map(String::as_str)
@@ -169,6 +185,9 @@ const MAIN: &str = "main";
 pub(crate) struct Run {
     pub(crate) invocation: String,
     pub(crate) ready: bool,
+    /// `retire` sent its stop signal to this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) signalled: bool,
 }
 
 /// The services of `manifest` that have `handover`, with their two instance units.
@@ -445,7 +464,7 @@ pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Resul
         instance.to_owned(),
         Run {
             invocation: std::env::var("INVOCATION_ID").unwrap_or_default(),
-            ready: false,
+            ..Run::default()
         },
     );
     write_runs(composite, service, &runs)?;
@@ -557,7 +576,12 @@ pub(crate) fn retire(
         "--kill-whom=main",
         &format!("--signal={signal}"),
         &unit,
-    ])
+    ])?;
+    let mut runs = runs;
+    if let Some(run) = runs.get_mut(instance) {
+        run.signalled = true;
+    }
+    write_runs(composite, service, &runs)
 }
 
 /// `ExecStopPost=`: a candidate that stops is no longer one. A target that leaves by
@@ -804,10 +828,21 @@ pub(crate) fn refuse_overlap(composite: &str) -> Result<()> {
                 place.target
             );
         }
+        let unit = unit_name(
+            &crate::activation::service_unit_name(composite, &service),
+            other,
+        );
+        if runs(composite, &service)?
+            .get(other)
+            .is_some_and(|run| run.signalled)
+        {
+            bail!(
+                "{other} of {service} in {composite} got its stop signal at handover.retire and still runs; {STOP_SIGNAL_IGNORED}; a next version can start once systemctl stop {unit} has ended it"
+            );
+        }
         bail!(
-            "{other} of {service} in {composite} still runs after it handed over to {}; a next version can start only once it has left: by itself, at handover.retire, or with systemctl stop {}",
-            place.target,
-            unit_name(&crate::activation::service_unit_name(composite, &service), other)
+            "{other} of {service} in {composite} still runs after it handed over to {}; a next version can start only once it has left: by itself, at handover.retire, or with systemctl stop {unit}",
+            place.target
         );
     }
     Ok(())
@@ -870,6 +905,10 @@ pub(crate) fn sources(composite: &str) -> Result<BTreeMap<String, Option<PathBuf
     Ok(sources)
 }
 
+/// Why an instance can outlive the one stop signal that `retire` sends.
+const STOP_SIGNAL_IGNORED: &str =
+    "a program that is process 1 of its own PID namespace ignores SIGTERM unless it handles it";
+
 /// For `cix ps`: what `instance` of a service is (target, candidate, or leaving after it
 /// handed over), and a warning when an overlap lasts longer than `within` or `retire`.
 pub(crate) fn role(
@@ -883,10 +922,19 @@ pub(crate) fn role(
     if place.target == instance {
         return Ok(Some(("target", None)));
     }
-    if !runs(composite, service)?.contains_key(instance) {
+    let Some(run) = runs(composite, service)?.remove(instance) else {
         return Ok(None);
-    }
+    };
     let unit = crate::activation::service_unit_name(composite, service);
+    if run.signalled {
+        return Ok(Some((
+            "leaving, stop signal sent",
+            Some(format!(
+                "{instance} of {service} in {composite} got its stop signal at handover.retire and still runs; {STOP_SIGNAL_IGNORED}; systemctl stop {} ends it",
+                unit_name(&unit, instance)
+            )),
+        )));
+    }
     let handover = crate::activation::load_manifest(&place.generation[&place.target])?
         .services
         .get(service)
@@ -964,10 +1012,11 @@ mod tests {
             Path::new("/run/cix-compose/w/instances/alerts@green.env"),
             &hook,
             "green",
+            Some("30s"),
         );
         assert_eq!(
             text,
-            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
+            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nTimeoutStopSec=30s\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
         );
         assert_eq!(
             unit_name("cix-w-alerts.service", "blue"),

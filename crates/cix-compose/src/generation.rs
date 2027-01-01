@@ -739,6 +739,11 @@ fn render_units(
                         &instances::env_file(composite, service_name, instance),
                         &instances::hook_command(composite, service_name, instance)?,
                         instance,
+                        checked_service
+                            .spec
+                            .readiness
+                            .as_ref()
+                            .map(|readiness| readiness.timeout.as_str()),
                     ),
                 );
                 manifest_units.insert(
