@@ -188,6 +188,8 @@ scenario.nodeWith {
   machine.wait_until_succeeds("ip netns exec cix-netns-b-netns curl -fsS http://127.0.0.1:8080 | grep -Fx fixed-pod")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080 | grep -Fx v1")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18081 | grep -Fx fixed-pod")
+  # It reports ready over a unix socket; without that, systemd kills it at its start timeout.
+  machine.wait_until_succeeds("systemctl is-active cix-netns-publish-a-fixed-proxy.service", timeout=20)
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18082 | grep -Fx edge-ok")
   machine.wait_until_succeeds("test $(cat /run/cix-netns-a-allowed/run/netns-probe/result) = allowed")
   machine.wait_until_succeeds("test $(cat /run/cix-netns-a-denied/run/netns-probe/result) = denied")
