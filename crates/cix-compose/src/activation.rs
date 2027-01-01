@@ -86,6 +86,7 @@ impl Links {
 /// What may run since the host last matched `active`: every generation a unit
 /// may have been started from, and the units that were stopped (inactive,
 /// without a job) when the change began. Both only grow until the journal goes.
+/// Only a return to `active` (the repair) leaves the stopped units stopped.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -323,8 +324,21 @@ pub(crate) fn transition(
         return converge(layout, host, name, goal, &clean, rotated, false);
     }
     let mut journal = open_change(layout, name, goal)?;
+    if mode == Mode::Activate {
+        // The goal is active, so this is the repair.
+        repair(layout, host, name, &mut journal).context(
+            "activation failed; run cix up or cix rollback to repair what it left behind",
+        )?;
+        return clear_journal(layout, name);
+    }
+    // What was stopped counts only on the way back to active: an up or a
+    // rollback starts every unit of its goal.
+    let forward = Journal {
+        generations: journal.generations.clone(),
+        stopped: BTreeSet::new(),
+    };
     let error =
-        match converge(layout, host, name, goal, &journal, rotated, true).and_then(|()| commit()) {
+        match converge(layout, host, name, goal, &forward, rotated, true).and_then(|()| commit()) {
             Ok(()) => return clear_journal(layout, name),
             Err(error) => error,
         };

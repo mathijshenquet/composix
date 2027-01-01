@@ -8,7 +8,11 @@
 # - repair-kill, repair-fail: the `up` v1 that repairs an `up` v2 killed at its
 #   last call;
 # - broken-kill, broken-fail: an `up` whose new service crashes, so that the
-#   steps of the repair in the same run are tried too.
+#   steps of the repair in the same run are tried too;
+# - down, boot: `cix down`, and `cix activate` after a boot, each followed by
+#   an up of v1 and by one of v2.
+# After a run that failed and returned to active, parked is still stopped;
+# after the undisturbed up, every unit of active runs.
 # The composite has a unit that changes (api), one that never changes and must
 # never restart (db), one that v2 removes (old), one that v2 adds and that is
 # slow to start (new), and one that the operator stopped (parked).
@@ -41,23 +45,11 @@ let
     v2 = compose "v2" { api = child "scenario-api:v2" "19001"; new = child "slow:v1" "19003"; inherit parked; };
     broken = compose "broken" { api = child "scenario-api:v2" "19001"; new = child "slow:v1" "19003"; crash = child "scenario-api:broken" "19005"; inherit parked; };
   };
-  fake = pkgs.writeShellScriptBin "systemctl" ''
-    real=/run/current-system/sw/bin/systemctl
-    case "$1" in
-      daemon-reload|start|restart|stop|reset-failed|cancel)
-        n=$(( $(cat /tmp/steps-n 2>/dev/null || echo 0) + 1 )); echo $n > /tmp/steps-n
-        if [ "$n" = "$NTH" ]; then
-          if [ "$ACT" = kill ]; then "$real" "$@"; kill -9 $PPID; exit 0; fi
-          if [ "$ACT" = fail ]; then echo "injected failure at call $n" >&2; exit 1; fi
-        fi
-        ;;
-    esac
-    exec "$real" "$@"
-  '';
+  fake = scenario.disturbingSystemctl;
   check = pkgs.writeText "steps-check.py" ''
     import json, os, re, subprocess, sys
 
-    name, db_pid, stopped = sys.argv[1], sys.argv[2], set(sys.argv[3].split(","))
+    name, db_pid = sys.argv[1], sys.argv[2]
 
     def systemctl(*arguments):
         return subprocess.run(["systemctl", *arguments], capture_output=True, text=True).stdout
@@ -84,7 +76,7 @@ let
         if entry["kind"] in ("slice", "target") or entry.get("scheduled"):
             continue
         properties = dict(line.split("=", 1) for line in systemctl("show", "-p", "ActiveState,MainPID,NeedDaemonReload", unit).splitlines() if "=" in line)
-        expected = "inactive" if unit in stopped else "active"
+        expected = "active"
         if properties.get("ActiveState") != expected:
             problems.append(f"{unit} is {properties.get('ActiveState')}, expected {expected}")
         if properties.get("NeedDaemonReload") == "yes":
@@ -95,7 +87,7 @@ let
             if f"MESSAGE={message.group(1)}" not in environment:
                 running = [value for value in environment if value.startswith("MESSAGE=")]
                 problems.append(f"{unit} runs {running}, active has MESSAGE={message.group(1)}")
-    if systemctl("show", "-p", "MainPID", "--value", f"cix-{name}-db.service").strip() != db_pid:
+    if db_pid != "-" and systemctl("show", "-p", "MainPID", "--value", f"cix-{name}-db.service").strip() != db_pid:
         problems.append("db restarted")
     print("; ".join(problems) or "ok")
     sys.exit(1 if problems else 0)
@@ -110,7 +102,7 @@ let
     ${pkgs.lib.concatStringsSep "\n" (pkgs.lib.mapAttrsToList (name: file: ''
       machine.succeed("mkdir -p /tmp/s/${name} && cp ${file} /tmp/s/${name}/compose.json")
     '') files)}
-    stopped = "cix-s-parked.service,cix-s-parked-http.socket"
+    parked = "cix-s-parked.service cix-s-parked-http.socket"
 
     def cix(arguments, act="none", nth=0):
         status, output = machine.execute("echo 0 > /tmp/steps-n; ( PATH=${fake}/bin:$PATH ACT=" + act + " NTH=" + str(nth) + " " + env + "cix " + arguments + " ) 2>&1", timeout=300)
@@ -119,48 +111,68 @@ let
     def up(version, act="none", nth=0):
         return cix("up /tmp/s/" + version + "/compose.json", act, nth)
 
-    def calls(version):
-        up(version, "count")
+    def calls(command):
+        cix(command, "count")
         return int(machine.succeed("cat /tmp/steps-n"))
 
-    def settled(label, version):
-        status, output = up(version)
-        assert status == 0, label + ": the undisturbed up " + version + " failed: " + output
-        return machine.execute("${pkgs.python3}/bin/python3 ${check} s " + db + " " + stopped)
+    def reset():
+        # v1 with parked stopped by the operator.
+        assert up("v1")[0] == 0
+        machine.succeed("systemctl stop " + parked)
 
     assert up("v1")[0] == 0
-    machine.succeed("systemctl stop cix-s-parked.service cix-s-parked-http.socket")
     db = machine.succeed("systemctl show -p MainPID --value cix-s-db.service").strip()
-
-    v2_calls = calls("v2")
+    reset()
+    v2_calls = calls("up /tmp/s/v2/compose.json")
 
     def kill_up_v2():
         up("v2", "kill", v2_calls)
 
-    def lane(label, version, act, prepare=lambda: None):
-        assert up("v1")[0] == 0
+    def like_a_boot():
+        machine.succeed("systemctl stop cix-s.target && rm /run/systemd/system/cix-s[-.]* && systemctl daemon-reload")
+
+    # A run that fails and returns to active leaves parked stopped; the next
+    # up that succeeds starts every unit, parked too. `same_db` says whether db
+    # must keep running all the while.
+    def lane(label, command, act, prepare=lambda: None, finals=None, same_db=True):
+        reset()
         prepare()
-        total = calls(version)
+        total = calls(command)
         print("LANE " + label + ": " + str(total) + " calls")
         failed = []
         for n in range(1, total + 1):
-            assert up("v1")[0] == 0, label + " " + str(n) + ": reset"
-            prepare()
-            up(version, act, n)
-            final = "v2" if n % 2 else "v1"
-            status, output = settled(label + " " + str(n), final)
-            print("STEP " + label + " " + str(n) + " then up " + final + ": " + output)
-            if status != 0:
-                failed.append(n)
-        assert not failed, label + ": wrong host after calls " + str(failed)
+            for final in finals or ["v2" if n % 2 else "v1"]:
+                reset()
+                prepare()
+                status, output = cix(command, act, n)
+                if status != 0 and "returned to the active generation" in output:
+                    if machine.execute("systemctl is-active --quiet " + parked.replace(" ", " || systemctl is-active --quiet "))[0] == 0:
+                        print("STEP " + label + " " + str(n) + ": parked runs after a failed run")
+                        failed.append(n)
+                status, output = up(final)
+                assert status == 0, label + " " + str(n) + ": the undisturbed up " + final + " failed: " + output
+                status, output = machine.execute("${pkgs.python3}/bin/python3 ${check} s " + (db if same_db else "-"))
+                print("STEP " + label + " " + str(n) + " then up " + final + ": " + output.strip())
+                if status != 0:
+                    failed.append(n)
+        assert not failed, label + ": wrong host after calls " + str(sorted(set(failed)))
   '';
+  both = ''finals=["v1", "v2"], same_db=False'';
   lanes = {
-    up-kill = ''lane("up-kill", "v2", "kill")'';
-    up-fail = ''lane("up-fail", "v2", "fail")'';
-    repair-kill = ''lane("repair-kill", "v1", "kill", kill_up_v2)'';
-    repair-fail = ''lane("repair-fail", "v1", "fail", kill_up_v2)'';
-    broken-kill = ''lane("broken-kill", "broken", "kill")'';
-    broken-fail = ''lane("broken-fail", "broken", "fail")'';
+    up-kill = ''lane("up-kill", "up /tmp/s/v2/compose.json", "kill")'';
+    up-fail = ''lane("up-fail", "up /tmp/s/v2/compose.json", "fail")'';
+    repair-kill = ''lane("repair-kill", "up /tmp/s/v1/compose.json", "kill", kill_up_v2)'';
+    repair-fail = ''lane("repair-fail", "up /tmp/s/v1/compose.json", "fail", kill_up_v2)'';
+    broken-kill = ''lane("broken-kill", "up /tmp/s/broken/compose.json", "kill")'';
+    broken-fail = ''lane("broken-fail", "up /tmp/s/broken/compose.json", "fail")'';
+    down = ''
+      lane("down-kill", "down s", "kill", ${both})
+      lane("down-fail", "down s", "fail", ${both})
+    '';
+    boot = ''
+      lane("boot-kill", "activate s", "kill", like_a_boot, ${both})
+      lane("boot-fail", "activate s", "fail", like_a_boot, ${both})
+    '';
   };
 in
 pkgs.lib.mapAttrs (_: lane: scenario.node (setup + lane + "\n")) lanes

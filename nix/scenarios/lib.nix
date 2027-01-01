@@ -87,6 +87,23 @@ let
     EOF
   '';
 
+  # A `systemctl` to put in front of the real one. It counts the calls that
+  # change the host in /tmp/steps-n; with ACT=kill it kills cix right after
+  # call NTH, with ACT=fail it fails that call.
+  disturbingSystemctl = pkgs.writeShellScriptBin "systemctl" ''
+    real=/run/current-system/sw/bin/systemctl
+    case "$1" in
+      daemon-reload|start|restart|stop|reset-failed|cancel)
+        n=$(( $(cat /tmp/steps-n 2>/dev/null || echo 0) + 1 )); echo $n > /tmp/steps-n
+        if [ "$n" = "$NTH" ]; then
+          if [ "$ACT" = kill ]; then "$real" "$@"; kill -9 $PPID; exit 0; fi
+          if [ "$ACT" = fail ]; then echo "injected failure at call $n" >&2; exit 1; fi
+        fi
+        ;;
+    esac
+    exec "$real" "$@"
+  '';
+
   # `api` whose readiness probe never passes: its start stays pending for two
   # minutes, long enough to kill `cix up` halfway through.
   slowApi = pkgs.runCommand "scenario-api-slow" { } ''
@@ -187,5 +204,5 @@ let
   };
 in
 {
-  inherit api compose composeFile crashingApi db job moduleConfig node nodeWith slowApi timerComposeFile trackedComposeFile;
+  inherit api compose composeFile crashingApi db disturbingSystemctl job moduleConfig node nodeWith slowApi timerComposeFile trackedComposeFile;
 }

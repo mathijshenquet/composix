@@ -181,6 +181,15 @@
       "runtime-directories",
       "runtime-health"
     ],
+    "scenario-activation-stopped": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-boot": [
       "compose-core",
       "compose-directories",
@@ -295,6 +304,15 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-steps-boot": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-steps-broken-fail": [
       "compose-core",
       "compose-directories",
@@ -305,6 +323,15 @@
       "runtime-health"
     ],
     "scenario-steps-broken-kill": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-down": [
       "compose-core",
       "compose-directories",
       "compose-network",
