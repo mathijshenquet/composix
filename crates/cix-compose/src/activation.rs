@@ -1356,6 +1356,7 @@ mod tests {
                     shm: None,
                     directories: Vec::new(),
                     handover: None,
+                    claims: None,
                 },
             )]),
             pods: BTreeMap::new(),

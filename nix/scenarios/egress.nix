@@ -159,6 +159,7 @@ scenario.nodeWith {
   services.resolved.enable = true;
   networking.nameservers = [ "10.99.0.1" ];
 } ''
+  import json
   env = "CIX_STATE_DIR=/var/lib/cix-index "
 
   def probe_lines(unit):
@@ -210,6 +211,22 @@ scenario.nodeWith {
       assert opened["loopback"] == "open loopback-secret", opened
       assert opened["bind-undeclared"].startswith("refused errno=1 "), opened
       assert opened["pods"].startswith("refused "), opened
+
+  with subtest("cix ps --json says which version runs, since when, and what it may do"):
+      rows = {row["unit"]: row for row in json.loads(machine.succeed("cix ps --json"))}
+      def row(name):
+          return rows[f"cix-egress-{name}.service"]
+      assert [row(name)["claims"] for name in ["closed", "granted", "open"]] == [["egress"], ["egress", "loopback"], ["egress", "loopback"]], rows
+      assert [row(name)["binds"] for name in ["closed", "granted", "open"]] == [["tcp:7100"], ["tcp:7102"], ["tcp:7101"]], rows
+      assert row("open")["item"].endswith("-scenario-egress-open") and row("closed")["item"] == row("granted")["item"], rows
+      before = row("closed")
+      assert before["restarts"] == 0 and before["since"] <= machine.succeed("date -u +%Y-%m-%dT%H:%M:%SZ").strip(), before
+      assert rows["cix-egress.target"]["claims"] is None and rows["cix-egress.target"]["item"] is None, rows
+      machine.succeed("systemctl kill --signal=SIGKILL cix-egress-closed.service")
+      def restarted(_):
+          after = [row for row in json.loads(machine.succeed("cix ps --json")) if row["unit"] == before["unit"]][0]
+          return after["restarts"] == 1 and after["state"] == "active/running" and after["since"] > before["since"]
+      retry(restarted, timeout_seconds=30)
 
   machine.succeed(env + "cix down egress")
 

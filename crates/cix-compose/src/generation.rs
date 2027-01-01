@@ -97,6 +97,9 @@ pub struct ManifestService {
     pub directories: Vec<ManifestDirectory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<ManifestHandover>,
+    /// For `cix ps --json`; missing in a generation of an older cix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<Vec<String>>,
 }
 
 /// `handover` as it applies: `within` is the compose field, or else the item's
@@ -142,6 +145,25 @@ pub enum DirectoryBackingKind {
 pub struct BuiltGeneration {
     pub store_path: PathBuf,
     pub manifest: Manifest,
+}
+
+/// What the sandbox of a service leaves open, by the names of `CLAIM`, whether the item
+/// claims it or the compose file opens it.
+fn opened(service: &crate::resolve::CheckedService) -> Vec<String> {
+    let named = [
+        ("egress", service.egress),
+        ("gpu", service.spec.has_claim("gpu")),
+        ("jit", service.spec.has_claim("jit")),
+        // In a pod it is the loopback of the pod, never of the host.
+        ("loopback", service.loopback && service.pod.is_none()),
+    ];
+    let devices = service.spec.device_claims();
+    named
+        .iter()
+        .filter(|(_, open)| *open)
+        .map(|(name, _)| name.to_string())
+        .chain(devices.map(|device| format!("device {}", device.display())))
+        .collect()
 }
 
 pub fn build_generation(
@@ -833,6 +855,7 @@ fn render_units(
                     .iter()
                     .map(|claim| manifest_directory(composite, service_name, claim))
                     .collect(),
+                claims: Some(opened(checked_service)),
                 handover: declaration
                     .handover
                     .as_ref()

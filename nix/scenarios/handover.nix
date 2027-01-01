@@ -412,6 +412,10 @@ scenario.nodeWith {
       ps = machine.succeed("cix ps")
       print(ps)
       assert "cix run: a (green, target)" in ps and "cix run: b (blue, target)" in ps, ps
+      rows = {row["unit"]: row for row in json.loads(machine.succeed("cix ps --json"))}
+      for name, instance in [("a", "green"), ("b", "blue")]:
+          row = rows[unit("pair", name, instance)]
+          assert row["item"] and row["since"] and row["claims"] == [], row
       reboot()
       mark("pair", "a", "boot")
       mark("pair", "b", "boot")

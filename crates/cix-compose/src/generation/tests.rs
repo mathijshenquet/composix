@@ -912,6 +912,17 @@ fn compose_services_stamp_selectors_and_opt_into_a_log_namespace() {
 }
 
 #[test]
+fn the_loopback_of_a_pod_is_not_reported_as_that_of_the_host() {
+    let (_directory, mut checked, _) = fixture();
+    let web = checked.services.get_mut("web").unwrap();
+    web.egress = true;
+    web.loopback = true;
+    assert_eq!(opened(web), ["egress", "loopback"]);
+    web.pod = Some(String::new());
+    assert_eq!(opened(web), ["egress"]);
+}
+
+#[test]
 fn pod_units_attach_members_render_egress_and_choose_publish_tiers() {
     let (directory, mut checked, compose_path) = fixture();
     checked.pods.insert(
