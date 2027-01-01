@@ -173,13 +173,14 @@ cat: …: No such file or directory
 ## What a service can reach
 
 `cix enter` is not needed to check this; `nsenter` looks through the eyes of the
-running process.
+running process. That process has none of the host's programs, so `bash` comes
+from the Nix store and the rest from the service itself.
 
 The secret belongs to `alerts` only, and neither service sees your home
 directory:
 
 ```console
-$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- /run/current-system/sw/bin/bash -c "$2"; }; \
+$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- $(readlink -f /run/current-system/sw/bin/bash) -c "PATH=/bin; $2"; }; \
   see alerts 'cat /run/credentials/*/token'; see station 'cat /run/credentials/*/token'; see station 'ls /root/weather'
 example-token
 cat: …: No such file or directory
@@ -190,7 +191,7 @@ ls: …
 Both see the shared value. The host and everybody else do not:
 
 ```console
-$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- /run/current-system/sw/bin/bash -c "$2"; }; \
+$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- $(readlink -f /run/current-system/sw/bin/bash) -c "PATH=/bin; $2"; }; \
   see alerts 'cat /dev/shm/wind'; echo; cat /dev/shm/wind
 12
 cat: /dev/shm/wind: No such file or directory

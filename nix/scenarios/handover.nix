@@ -122,7 +122,7 @@ scenario.nodeWith {
       return name
 
   def up(file):
-      return machine.execute(env + f"cix up /tmp/scenario/" + file + ".json 2>&1")
+      return machine.execute(env + "cix up /tmp/scenario/" + file + ".json 2>&1")
 
   def up_in_background(file):
       # The driver runs each command with set -e, which the subshell would inherit.
