@@ -36,6 +36,8 @@ pub struct HostCapabilities {
     pub user_private_devices: Capability,
     pub unsupported_directives: BTreeMap<String, String>,
     pub systemd_version: u32,
+    /// Whether systemd is built with `+BPF_FRAMEWORK`, which `SocketBindAllow=`/`Deny=` need.
+    pub bpf_framework: bool,
 }
 
 impl HostCapabilities {
@@ -45,6 +47,7 @@ impl HostCapabilities {
             user_private_devices: Capability::Supported,
             unsupported_directives: BTreeMap::new(),
             systemd_version: 257,
+            bpf_framework: true,
         }
     }
 
@@ -56,6 +59,7 @@ impl HostCapabilities {
             user_private_devices: Capability::Supported,
             unsupported_directives: BTreeMap::new(),
             systemd_version: 257,
+            bpf_framework: true,
         }
     }
 
@@ -67,6 +71,7 @@ impl HostCapabilities {
             },
             unsupported_directives: BTreeMap::new(),
             systemd_version: 257,
+            bpf_framework: true,
         }
     }
 
@@ -97,9 +102,11 @@ impl HostCapabilities {
         let version_output = String::from_utf8(systemctl.stdout)
             .context("systemctl --version returned non-UTF-8 output")?;
         let version = parse_systemd_version(&version_output)?;
+        let bpf_framework = parse_bpf_framework(&version_output);
         if version < 257 {
             return Ok(Self {
                 systemd_version: version,
+                bpf_framework,
                 ..Self::private_pids_with_persistent_directories_unsupported(
                 format!(
                     "systemd {version} predates PrivatePIDs= support; capability probe was not realized"
@@ -110,6 +117,7 @@ impl HostCapabilities {
 
         let mut capabilities = realize_private_pids_probe(version)?;
         capabilities.systemd_version = version;
+        capabilities.bpf_framework = bpf_framework;
         Ok(capabilities)
     }
 
@@ -162,10 +170,10 @@ fn with_systemd_version(mut capabilities: HostCapabilities) -> Result<HostCapabi
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    capabilities.systemd_version = parse_systemd_version(
-        &String::from_utf8(output.stdout)
-            .context("systemctl --version returned non-UTF-8 output")?,
-    )?;
+    let version_output = String::from_utf8(output.stdout)
+        .context("systemctl --version returned non-UTF-8 output")?;
+    capabilities.systemd_version = parse_systemd_version(&version_output)?;
+    capabilities.bpf_framework = parse_bpf_framework(&version_output);
     Ok(capabilities)
 }
 
@@ -195,6 +203,13 @@ fn user_capabilities_from_override(value: Option<&str>) -> Result<Option<HostCap
             "{PRIVATE_DEVICES_PROBE_OVERRIDE} must be auto, supported, or unsupported, not {value:?}"
         ),
     }
+}
+
+/// Only an explicit `-BPF_FRAMEWORK` counts as missing: older builds do not list the feature.
+fn parse_bpf_framework(output: &str) -> bool {
+    !output
+        .split_whitespace()
+        .any(|feature| feature == "-BPF_FRAMEWORK")
 }
 
 fn parse_systemd_version(output: &str) -> Result<u32> {
@@ -453,6 +468,12 @@ mod tests {
             parse_systemd_version("systemd 261 (261.1)\n+PAM").unwrap(),
             261
         );
+        assert!(parse_bpf_framework(
+            "systemd 262 (262.2)\n+PAM +BPF_FRAMEWORK -BTF"
+        ));
+        assert!(!parse_bpf_framework(
+            "systemd 262 (262.2)\n+PAM -BPF_FRAMEWORK -BTF"
+        ));
     }
 
     #[test]

@@ -650,39 +650,9 @@ impl Parser<'_> {
     }
 
     fn validate_systemd_size(size: &str, line: usize, source: &str) -> Result<(), ParseError> {
-        let digits = size.bytes().take_while(u8::is_ascii_digit).count();
-        let suffix = size.get(digits..).unwrap_or_default().to_ascii_uppercase();
-        let valid = digits > 0
-            && matches!(
-                suffix.as_str(),
-                "" | "B"
-                    | "K"
-                    | "KB"
-                    | "KIB"
-                    | "M"
-                    | "MB"
-                    | "MIB"
-                    | "G"
-                    | "GB"
-                    | "GIB"
-                    | "T"
-                    | "TB"
-                    | "TIB"
-                    | "P"
-                    | "PB"
-                    | "PIB"
-                    | "E"
-                    | "EB"
-                    | "EIB"
-            );
-        if !valid {
-            return Err(ParseError::new(
-                line,
-                source,
-                "SHM size must use systemd size syntax, for example 64M or 1G",
-            ));
-        }
-        Ok(())
+        cix_manifest::parse_size_bytes(size)
+            .map(|_| ())
+            .map_err(|error| ParseError::new(line, source, format!("SHM {error}")))
     }
 }
 fn known_signal(signal: &str) -> bool {

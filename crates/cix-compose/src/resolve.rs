@@ -159,8 +159,10 @@ fn check_with_calendar(
                 ));
             }
         } else if service.egress && !loopback {
+            cix_run::network::refuse_closed_loopback_probe(&service.spec)
+                .with_context(|| format!("children.{path}"))?;
             warnings.push(format!(
-                "children.{path}: egress outside a pod dials out over the host network; it binds only its declared ports and cannot reach host loopback or cix's pods, unless the item declares CLAIM loopback or compose gives it \"loopback\": true; the host's other addresses and abstract unix sockets stay reachable, so a service that must be kept from them belongs in a pod (CIP-115)"
+                "children.{path}: egress outside a pod dials out over the host network; it binds only its declared ports and cannot reach host loopback or cix's pods, unless the item declares CLAIM loopback or compose gives it \"loopback\": true; the host's other addresses and abstract unix sockets stay reachable, so a service that must be kept from them belongs in a pod without egress (CIP-115)"
             ));
         }
     }
@@ -664,6 +666,18 @@ fn reject_secret_env_delivery(
 }
 
 fn validate_shm_groups(services: &BTreeMap<String, CheckedService>) -> Result<()> {
+    for (path, service) in services {
+        let Some(group) = service.shm_group.as_deref() else {
+            continue;
+        };
+        // The holder's unit is cix-<compose>-shm-<group>, the name a service at shm/<group> has.
+        let clash = format!("shm/{group}");
+        if services.contains_key(&clash) {
+            bail!(
+                "children.{path}.shm.group: the group {group:?} needs the unit name that children.{clash} already has; rename the group or the compose group \"shm\""
+            );
+        }
+    }
     let mut sizes: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for (path, service) in services {
         let (Some(group), Some(size)) = (
@@ -1427,6 +1441,52 @@ mod tests {
             checked.warnings,
             ["children.client.loopback: the item already declares CLAIM loopback, so this adds nothing"]
         );
+    }
+
+    #[test]
+    fn a_probe_on_closed_host_loopback_is_refused_at_check_and_the_grant_opens_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let egress = write_item(
+            directory.path(),
+            "probed",
+            &item_spec(
+                r#""start":["/nix/store/fake/bin/app"],"claims":["egress"],"ports":{"http":{"value":8080,"protocol":"tcp"}},"readiness":{"type":"http","target":"http://127.0.0.1:8080/healthz","timeout":"10s"}"#,
+            ),
+        );
+        let error = format!(
+            "{:#}",
+            check_children(&egress, r#"{"web":{"item":"probed:v1"}}"#).unwrap_err()
+        );
+        assert!(
+            error.starts_with("children.web: READINESS probes"),
+            "{error}"
+        );
+        assert!(error.contains(r#""loopback": true in compose"#), "{error}");
+        check_children(&egress, r#"{"web":{"item":"probed:v1","loopback":true}}"#).unwrap();
+        check_children(
+            &egress,
+            r#"{"pod":{"network":"pod","children":{"web":{"item":"probed:v1"}}}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_shm_group_cannot_take_the_unit_name_of_a_service() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = write_item(
+            directory.path(),
+            "server",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"]"#),
+        );
+        let error = check_children(
+            &server,
+            r#"{"a":{"item":"server:v1","shm":{"group":"bus"}},
+               "shm":{"children":{"bus":{"item":"server:v1"}}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("children.a.shm.group"), "{error}");
+        assert!(error.contains("children.shm/bus"), "{error}");
     }
 
     #[test]

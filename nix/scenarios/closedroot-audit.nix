@@ -433,12 +433,15 @@ let
     children = {
       postgres.item = "closedroot-mastodon-postgres:v1";
       redis.item = "closedroot-mastodon-redis:v1";
+      # Both probe 127.0.0.1 and claim egress, which closes host loopback (CIP-115 §3.4).
       web = {
         item = "closedroot-mastodon-web:v1";
+        loopback = true;
         dirs."/mastodon/public/system".shared = "public-system";
       };
       sidekiq = {
         item = "closedroot-mastodon-sidekiq:v1";
+        loopback = true;
         dirs."/mastodon/public/system".shared = "public-system";
       };
       streaming.item = "closedroot-mastodon-streaming:v1";

@@ -347,6 +347,7 @@ pub(crate) fn build_app_unit(
     unit_name: &str,
 ) -> Result<UnitDefinition> {
     let mut options = UnitCompileOptions::cix_run_app(service_name);
+    options.resolver_source = Some(crate::network::uplink_resolver_source());
     if closed_root {
         let root = options_for_unit(unit_name, mode != UnitMode::System)?;
         prepare(&root)?;
@@ -361,10 +362,10 @@ pub(crate) fn build_app_unit(
         &options,
         &HostCapabilities::all_supported(),
     )?;
-    let capabilities = if mode == UnitMode::UserFull {
-        user_capabilities(service, &baseline.properties)?
-    } else {
-        HostCapabilities::all_supported()
+    let capabilities = match mode {
+        UnitMode::UserFull => user_capabilities(service, &baseline.properties)?,
+        UnitMode::System => HostCapabilities::probe()?,
+        UnitMode::UserDegraded => HostCapabilities::all_supported(),
     };
     build_unit_with_options(
         output,

@@ -35,9 +35,12 @@ let
             time.sleep(60)
 
     while True:
+        # The usual "create or attach" open: with fs.protected_regular=2 the kernel refuses
+        # O_CREAT on another user's file in a sticky group-writable directory.
         try:
-            with open("/dev/shm/cix-probe", "rb") as handle:
-                posix = handle.read().decode()
+            descriptor = os.open("/dev/shm/cix-probe", os.O_RDWR | os.O_CREAT, 0o666)
+            with os.fdopen(descriptor, "rb") as handle:
+                posix = handle.read().decode() or "missing-empty"
         except OSError as error:
             posix = "missing-" + str(error.errno)
         ident = libc.shmget(KEY, 0, 0)
@@ -69,7 +72,8 @@ let
     }
   '';
 in
-scenario.node ''
+# Level 2 refuses O_CREAT on another user's file in a sticky group-writable directory.
+scenario.nodeWith { boot.kernel.sysctl."fs.protected_regular" = 2; } ''
   env = "CIX_STATE_DIR=/var/lib/cix-index "
 
   def fields(line):

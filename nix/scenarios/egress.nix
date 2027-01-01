@@ -82,6 +82,20 @@ let
     EOF
   '';
   closed = client "closed" ''["egress"]'';
+  # An APP under cix run gets the same network: it resolves through the uplink resolver and
+  # exits 0 only when DNS and TCP out work.
+  app = pkgs.runCommand "scenario-egress-app" { } ''
+    mkdir -p "$out/opt/egress"
+    cat > "$out/opt/egress/app.py" <<'PY'
+    import socket
+    address = socket.getaddrinfo("egress-target.test", 7000, socket.AF_INET)[0][4][0]
+    with socket.create_connection((address, 7000), timeout=5) as connection:
+        print("egress-app " + address + " " + connection.recv(64).decode(), flush=True)
+    PY
+    cat > "$out/cix-manifest.json" <<EOF
+    {"cixManifest":0,"kind":"app","start":["${pkgs.python3}/bin/python3","opt/egress/app.py"],"mounts":["/opt/egress"],"claims":["egress"]}
+    EOF
+  '';
   open = client "open" ''["egress","loopback"]'';
   compose = pkgs.writeText "scenario-egress.json" ''
     {
@@ -210,10 +224,17 @@ scenario.nodeWith {
       assert ran["pods"].startswith("refused "), ran
       machine.succeed(f"systemctl stop {unit}")
 
+  with subtest("an app under cix run resolves through the uplink resolver"):
+      app_item = machine.succeed("nix-store --add ${app}").strip()
+      ran = machine.succeed(f"cix run {app_item} 2>&1")
+      print(ran)
+      machine.succeed("journalctl --no-pager -o cat | grep -qx 'egress-app 10.99.0.1 tcp-pong'")
+
   with subtest("a resolver only on loopback makes cix ask for CLAIM loopback"):
       machine.succeed("echo 'nameserver 127.0.0.1' > /tmp/loopback-resolv.conf")
       machine.succeed("mount --bind /tmp/loopback-resolv.conf /run/systemd/resolve/resolv.conf")
       refused = machine.fail(f"cix run {closed_item} --detach 2>&1")
+      assert "declare CLAIM loopback in the item" in machine.fail(f"cix run {app_item} 2>&1")
       print(refused)
       assert "declare CLAIM loopback in the item or give the service \"loopback\": true in compose" in refused, refused
       unit = machine.succeed(f"cix run {open_item} --detach").strip()

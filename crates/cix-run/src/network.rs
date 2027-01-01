@@ -65,6 +65,7 @@ pub(crate) fn add_properties(
         return Ok(());
     }
     if egress && !loopback {
+        refuse_closed_loopback_probe(service)?;
         properties.push(("IPAddressDeny".into(), "localhost".into()));
         if let Some(source) = &options.resolver_source {
             require_uplink_nameserver(source)?;
@@ -78,6 +79,52 @@ pub(crate) fn add_properties(
     }
     properties.push(("IPAddressDeny".into(), POD_ADDRESS_RANGE.into()));
     Ok(())
+}
+
+/// Refuses a probe on host loopback for an `egress` service on the host network whose loopback
+/// is closed: the probe runs in the service's cgroup, so its packets would be dropped and the
+/// service would never become healthy. The caller checks that loopback is closed.
+pub fn refuse_closed_loopback_probe(service: &Service) -> Result<()> {
+    let probes = [
+        (
+            "READINESS",
+            service.readiness.as_ref().map(|readiness| &readiness.probe),
+        ),
+        (
+            "LIVENESS",
+            service.liveness.as_ref().map(|liveness| &liveness.probe),
+        ),
+    ];
+    for (directive, probe) in probes {
+        let Some(target) = probe.and_then(|probe| probe.target.as_deref()) else {
+            continue;
+        };
+        if target_is_loopback(target) {
+            bail!(
+                "{directive} probes {target} on host loopback, but CLAIM egress closes host loopback outside a pod, so the probe could never reach the service; declare CLAIM loopback in the item or give the service \"loopback\": true in compose"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn target_is_loopback(target: &str) -> bool {
+    let Ok(url) = url::Url::parse(target) else {
+        return false;
+    };
+    match url.host() {
+        // A tcp:// URL is not special, so its host stays a string even when it is an address.
+        Some(url::Host::Domain(name)) => match name.parse::<IpAddr>() {
+            Ok(address) => address.is_loopback(),
+            Err(_) => {
+                let name = name.to_ascii_lowercase();
+                name == "localhost" || name.ends_with(".localhost")
+            }
+        },
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// The resolv.conf that names the host's uplink resolvers: systemd-resolved's
@@ -147,6 +194,26 @@ fn add_socket_bind_restrictions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_targets_are_named_by_address_or_localhost() {
+        for target in [
+            "http://127.0.0.1:8080/healthz",
+            "tcp://127.0.0.9:5432",
+            "http://[::1]:8080/",
+            "http://localhost:8080/",
+            "tcp://db.localhost:5432",
+        ] {
+            assert!(target_is_loopback(target), "{target}");
+        }
+        for target in [
+            "http://192.0.2.1:8080/",
+            "tcp://example.test:80",
+            "tcp://[2001:db8::1]:80",
+        ] {
+            assert!(!target_is_loopback(target), "{target}");
+        }
+    }
 
     #[test]
     fn egress_needs_a_resolver_off_loopback() {
