@@ -12,8 +12,8 @@ questions live in `cips/draft/` — this file only points at them.
 
 - [host-lifecycle](draft/host-lifecycle.md) — NixOS, reboot, crash, failed
   `cix up`, limits, and egress without a pod; blocks the first dogfood trial.
-- [blue-green](draft/blue-green.md) — two colours of one service, where the
-  service itself decides which one is active.
+- [blue-green](draft/blue-green.md) — two versions of one service overlap; the
+  program decides when the new one takes over, cix only keeps the target.
 - [nodes-and-edges](draft/nodes-and-edges.md) — the language epoch:
   argv-first steps (one command per node), heredoc-only shell,
   LET/ARG + per-node WITH edges (builder-ENV banned, leaf-ENV stays),

@@ -17,7 +17,7 @@ running on a real host. Measured on `0457cec0`:
 | P4 | **One failed `cix up` blocks the next one and `cix rollback`.** The profile moves before the units are linked. The retry then sees links of an older generation and refuses them as "unmanaged". `compose diff` says `no changes` while the old version still runs | VM, `.dev/probes/failed-activation.nix` |
 | P5 | `egress` outside a pod gives no network at all (`PrivateNetwork=yes`), while the warning calls it a "host-network no-op" | VM and code |
 | P6 | There are no limits for memory, CPU or open files (known gap, D30) | code |
-| P7 | Without `SHM` a service sees the host's `/dev/shm`, so two strangers can share memory there | VM |
+| P7 | Without `SHM` a service sees the host's `/dev/shm`, so two strangers can share memory there. With `SHM` it gets one it cannot write to | VM, transient unit |
 | P8 | The GC roots of every generation are kept forever; no command prunes them | code |
 | P9 | Two `cix up` runs at the same time are not excluded; they share the IPAM and profile state | code |
 
@@ -103,12 +103,34 @@ out.
             "cpus": "1-2,9-10", "nice": 10, "files": 65536 }
 ```
 
-They map one to one onto systemd and need no manifest field.
+They map one to one onto systemd. They depend on the host, so there is no
+Cixfile directive and no manifest field for them.
 
-### 3.6 Private `/dev/shm` by default
+### 3.6 Shared memory is private, and can be shared by name
 
-Every service gets its own. Sharing goes through a declared edge or a shared
-directory, which a VM test showed to work for live shared memory.
+Linux has two kinds, and both are open between services today (tested):
+
+| kind | private | shared within a group |
+| --- | --- | --- |
+| POSIX, files in `/dev/shm` | a tmpfs per service | one directory mounted on `/dev/shm` |
+| System V | `PrivateIPC=yes` | `IPCNamespacePath=` of a small holder unit |
+
+Both become private by default. Services that name the same group share both:
+
+```json
+"shm": { "group": "bus", "size": "1G" }
+```
+
+`JoinsNamespaceOf=` would share System V memory too, but it also joins `/tmp`
+and the private network, which is more than the group asked for. The holder
+unit is not tested yet.
+
+Sharing memory does not share process ids: each service still sees itself as
+pid 1.
+
+This also repairs `SHM` itself. Today it mounts a tmpfs that only root may
+write, so a service under its own user cannot use it. The mount needs
+`mode=1777`, and the test must write a file instead of reading the size.
 
 ### 3.7 Stages
 

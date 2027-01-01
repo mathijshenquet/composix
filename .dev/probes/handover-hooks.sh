@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Prototype of the target rules in cips/draft/blue-green.md: can systemd hooks keep them without a daemon?
+# Runs throwaway units on this host (needs sudo, about 15 s), asserts each step, and removes everything it made.
+set -euo pipefail
+name=cixhook$$; dir=/run/$name; bin=/run/current-system/sw/bin; fail=0
+cleanup() {
+  sudo -n systemctl stop "$name@blue" "$name@green" 2>/dev/null || true
+  sudo -n rm -f "/run/systemd/system/${name:?}@.service"; sudo -n systemctl daemon-reload
+  sudo -n systemctl reset-failed "$name@*" 2>/dev/null || true
+  sudo -n rm -rf "/run/${name:?}"
+}
+trap cleanup EXIT
+sudo -n mkdir -p "$dir"
+sudo -n tee "$dir/hook" >/dev/null <<EOF
+export PATH=$bin; cd $dir; exec 9>lock; flock 9
+me=\$2; [ \$me = blue ] && other=green || other=blue
+target=\$(cat target); candidate=\$(cat candidate 2>/dev/null)
+case \$1 in
+  condition) [ "\$target" = \$me ] || [ "\$candidate" = \$me ] ;;
+  ready) [ "\$target" = \$me ] || { echo \$me >target; rm -f candidate; } ;;
+  stopped)
+    [ "\$candidate" = \$me ] && rm -f candidate
+    alive=\$(systemctl show -P ActiveState $name@\$other); job=\$(systemctl show -P Job $name@\$me)
+    echo "\$me \$SERVICE_RESULT \$EXIT_CODE/\$EXIT_STATUS other=\$alive job=\$job" >>log
+    # A job means somebody asked for the stop: an operator, or a shutdown. An exit before READY is a "protocol" failure to systemd.
+    if [ "\$target" = \$me ] && [ "\$EXIT_CODE/\$EXIT_STATUS" = exited/0 ] && [[ \$alive = activ* ]] &&
+      { [ -z "\$job" ] || [ "\$SERVICE_RESULT" = protocol ]; }; then echo \$other >target; rm -f candidate; fi ;;
+esac
+EOF
+sudo -n tee "$dir/app" >/dev/null <<EOF
+export PATH=$bin; cd $dir; trap 'exit 0' TERM
+while :; do
+  if [ -e \$1.ready ]; then rm \$1.ready; systemd-notify --ready; fi
+  if [ -e \$1.exit ]; then code=\$(cat \$1.exit); rm \$1.exit; exit \$code; fi
+  sleep 0.1
+done
+EOF
+sudo -n tee "/run/systemd/system/$name@.service" >/dev/null <<EOF
+[Service]
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=infinity
+ExecCondition=$bin/bash $dir/hook condition %i
+ExecStart=$bin/bash $dir/app %i
+ExecStartPost=$bin/bash $dir/hook ready %i
+ExecStopPost=$bin/bash $dir/hook stopped %i
+Restart=on-failure
+RestartSec=300ms
+EOF
+sudo -n systemctl daemon-reload
+put() { echo "${2:-}" | sudo -n tee "$dir/$1" >/dev/null; }
+run() { sudo -n systemctl start --no-block "$name@$1"; sleep .6; }
+candidate() { put candidate "$1"; run "$1"; }
+is() { # WHAT TARGET BLUE GREEN
+  local got; got="$(cat "$dir/target") $(systemctl is-active "$name@blue" || true) $(systemctl is-active "$name@green" || true)"
+  if [ "$got" = "$2 $3 $4" ]; then echo "ok    $1"; else echo "WRONG $1: $got, expected $2 $3 $4"; fail=1; fi
+}
+put target blue; run blue; put blue.ready; sleep .5;   is "first start" blue active inactive
+candidate green;                                       is "candidate catches up" blue active activating
+put blue.exit 1; sleep 1; put blue.ready; sleep .5;    is "target crashed meanwhile and came back" blue active activating
+put green.ready; sleep .6;                             is "candidate READY: it is the target" green active active
+put blue.exit 1; sleep 1;                              is "old one crashed while watching: stays down" green inactive active
+candidate blue; put blue.exit 1; sleep 1;              is "candidate crashed: stays down" green inactive active
+candidate blue; put blue.ready; sleep .6;              is "next handover" blue active active
+put blue.exit 1; sleep .9; put blue.exit 0; sleep 1;   is "new one crashed, came back, lease was taken, exit 0" green inactive active
+candidate blue; put green.exit 0; sleep .6;            is "old one gone just before READY" blue activating inactive
+put blue.ready; sleep .5; candidate green; put green.ready; sleep .6
+sudo -n systemctl stop "$name@green"; sleep .4;        is "operator stops the target: it stays the target" green active inactive
+cat "$dir/log"; exit $fail

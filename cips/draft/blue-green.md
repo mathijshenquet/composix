@@ -1,85 +1,164 @@
 # blue-green — replace a running service without a gap
 
-Status: **draft** (2027-01-01; Mathijs wants blue/green clean in cix,
-"ofwel een clean seam aan cix te geven ofwel natively te supporten").
-Needs [host-lifecycle](host-lifecycle.md) first.
+Status: **draft** (2027-01-01, rewritten the same day after Mathijs's
+review). Needs [host-lifecycle](host-lifecycle.md) first.
 
 ## 1. The problem
 
-`cix up` stops a changed service and starts the new one. For a service that
-needs minutes to catch up, or that must never run twice as the active one,
-that gap is expensive. A service can solve the hard half itself:
+`cix up` stops a changed service and starts the new one. That gap is
+expensive for a service that needs minutes to catch up, that holds many
+network connections, or that must never be active twice.
 
-- two instances, `blue` and `green`, share one state directory and its secrets;
-- a kernel `flock` in that directory decides which one is active;
-- the new one starts passive, catches up in seconds to minutes, and asks the
-  active one over a unix socket to hand over;
-- the old one watches for a minute, can take back, and exits with status 0.
+Such services can often do the hard half themselves: two versions run side by
+side, and one *lease* decides which is active. The lease can be a port, a file
+lock, a set of open sockets, or a record at a third party. There is no end to
+what it can be, so cix should not know it.
 
-Such a service needs a place to do this. Today cix has no second instance of a service,
-and after a reboot nothing knows which colour was active.
+What they lack is a place to do this. cix has no second instance of a service,
+and after a reboot nothing knows which version was active.
 
 ## 2. Prior work
 
-- **Kubernetes** rolling updates and **Kamal** start the new one, wait for a
-  health check, move the traffic and stop the old one. The platform decides.
-  That is wrong here: an answer on a port does not say who is active.
-- **nginx** and **HAProxy** reloads, and systemd's file descriptor store,
-  hand over sockets. They do not cover application state or a lock.
+- **Kubernetes** rolling updates and **Kamal** start the new version, wait for
+  a health check, move the traffic and stop the old one. The platform decides,
+  and it has to own the traffic for that.
+- **nginx** and **HAProxy** reloads hand over sockets between two processes.
+  The program decides; the init system barely knows.
 - **Leader election** (etcd, Kubernetes leases) has the right shape: the
-  application holds the lease and the platform only reads it.
+  program holds the lease, the platform only looks.
+- **systemd** already has the two signals needed: `READY=1` and the exit
+  status.
 
 ## 3. Recommendation
 
-Support it natively, with the service as the only one that decides.
+Two versions of one service may overlap, and the program decides when the new
+one takes over. cix offers two seams.
+
+### 3.1 Seam one: one service, several instances
+
+The service owns the shared things: identity, secrets, durable directories,
+shared memory ([host-lifecycle](host-lifecycle.md) §3.6) and declared ports.
+Every instance gets those, so a `flock`, a unix socket or a passed file
+descriptor works between two instances.
+
+An instance owns its version, its files, its process ids and its `RUNDIR`.
+Claims belong to a version: if v2 asks for more, v1 does not get it.
+
+The instances are called `blue` and `green`. Each is told who it is and why it
+was started:
+
+| variable | value |
+| --- | --- |
+| `CIX_INSTANCE` | `blue` or `green` |
+| `CIX_ROLE` | `target` or `candidate` |
+
+### 3.2 Seam two: one target, and the rest is transient
+
+> Each place has exactly one **target**. Any other instance is transient: it
+> becomes the target or it goes away.
+
+cix keeps this, and nobody else writes it. It is a map, so replicas can become
+more places later. The first version has one place, `main`, and at most one
+candidate.
 
 ```json
-"api": { "item": "api:v2", "handover": { "within": "5min" } }
+{ "main": { "target": "blue", "candidate": "green" } }
 ```
 
-1. **Two instances.** cix makes `api@blue` and `api@green`, each with its
-   own version. They share the identity, the secrets and the durable
-   directories. One identity means one file owner, so `flock` and the files
-   work for both. `RUNDIR` stays per instance. Each gets `CIX_COLOUR`.
-2. **One fact, owned by the service.** The service writes its colour to
-   `$CIX_HANDOVER_DIR/active` when it takes the lease, by an atomic rename.
-   cix reads that file and never writes it, except at the very first start
-   and when an operator asks.
-3. **`cix up` with a new version** starts the colour that is not active and
-   waits until `active` names it. The running one is not touched. `within`
-   sets how long that may take; it has no upper limit, since catching up can
-   take many minutes. Then the deploy is done. The old one leaves by itself with status 0 and stays down.
-4. **When the time passes**, `cix up` exits non-zero and says which colour is
-   active. It kills nothing, because the new one might be taking the lease at
-   that moment. `cix handover abort api` asks the passive one to stop.
-5. **A second `cix up` while both colours run** is refused, with the reason.
-6. **After a reboot** cix starts only the colour in `active`.
-7. **After a crash** the same colour restarts. Whether it may be active again
-   is for the service and its lock.
-8. **`cix rollback`** is a handover to the version before. Within the watch
-   time the service can take back by itself.
+Only these events change anything:
 
-Changes that apply to both colours, such as limits, take effect at the next
-handover. A changed secret does not restart the active colour; `cix up`
-says that a handover is needed.
+| event | result |
+| --- | --- |
+| the candidate says `READY` | it becomes the target |
+| the target exits with status 0 and the other one lives | the other becomes the target |
+| the target crashes | it restarts, and stays the target |
+| an instance that is not the target exits or crashes | it stays down |
+| an operator stops it, or the host shuts down | the target does not change |
 
-Receipts: a VM scenario with a small test service that uses a real `flock`.
-It covers a good handover, a new version that never gets ready, a crash in
-each phase, and a reboot in each phase. In every case at most one instance is
-active, which the test reads from a log both write to.
+After a reboot only the target starts.
+
+### 3.3 The contract
+
+**The program promises:**
+
+1. It says `READY=1` when it holds the lease, and not before.
+2. As `candidate` it waits for the lease, or asks the holder for it.
+3. As `target` it takes the lease if it is free. If another instance holds
+   it, it exits with status 0. It never asks a living holder for it.
+4. It exits with status 0 when it has given the lease away and is done
+   watching.
+5. It makes sure by itself that two instances are never active together.
+6. Its lease ends when the holder dies. A kernel lock or a port does this by
+   itself. A lease that is only a record on disk does not: after a reboot cix
+   may start the one that the record does not name, and then nobody is active.
+
+**cix promises:**
+
+1. It starts at most one candidate beside the target.
+2. It never stops an instance during a deploy, unless `retire` is set.
+3. It sets no start timeout on a candidate. A timeout that kills could hit the
+   moment in which it takes the lease.
+4. It restarts nothing but the target.
+
+Rule 3 of the program matters most. Without it, an old instance that restarts
+after a crash asks a healthy new one for the lease, and the two pass it back
+and forth. Rule 4 of cix prevents most of these cases, and rule 3 the rest.
+
+cix does not know the lease and decides nothing about it. The target only
+answers "which one do I start?". If it lags, for example after a power cut
+during a handover, the older version may start. Two active ones cannot follow
+from that.
+
+### 3.4 In compose
+
+```json
+"api": { "item": "api:v2", "handover": { "within": "15min", "retire": "5min" } }
+```
+
+- **`within`** is how long `cix up` waits for `READY`. It has no upper limit.
+  When it passes, `cix up` fails and names the target; both instances keep
+  running. The operator waits longer, or runs `cix handover abort api`.
+- **`cix up` fails at once** when the candidate exits before `READY`.
+- **`retire`** is optional. That long after `READY`, an old instance that still
+  runs gets its stop signal. This serves a program that does not leave by
+  itself, and a stateless one: a web server with an HTTP `READINESS` fits the
+  contract with `retire` alone.
+- **An overlap shows** in `cix ps`, with a warning when it lasts longer than
+  `within` or `retire`.
+- **A `cix up` during an overlap** is refused.
+- **`cix rollback`** is a handover to the version before.
+- Limits count per instance, so an overlap can use twice the memory.
+- New limits or secrets take effect at the next handover. `cix up` says so.
+
+### 3.5 How it works without a daemon
+
+Each instance is a `Type=notify` unit with three hooks: `ExecCondition=` (may I
+start?), `ExecStartPost=` (runs after `READY`) and `ExecStopPost=` (runs after
+any exit, with its status). `.dev/probes/handover-hooks.sh` is a prototype; it
+passes all ten steps on systemd 262. Two things it taught:
+
+- An exit with status 0 *before* `READY` counts as a failure for systemd
+  (`protocol`), which then restarts the unit. `ExecCondition=` catches that,
+  because by then the other one is the target.
+- A requested stop can be told from an exit by itself through the unit's
+  pending job. So an operator's stop leaves the target alone. A real shutdown
+  should look the same, but is not tested yet.
+
+Receipts for the build: a VM scenario with a service that uses a real `flock`.
+It covers a good handover, one that never gets ready, a crash and a reboot in
+each phase, and a shutdown during an overlap. Both instances write to one log,
+which must never show two active at once.
 
 ## 4. Open questions
 
-1. **Native, or only the seam?** The seam is points 1, 2 and 6; a script of
-   the operator then does the rest. Lean: native. The extra part is small,
-   and it is the part every user would otherwise write again.
-2. **Who owns the word "active"?** Lean: the service, through the file. The
-   alternative is a command, `cix handover claim`, which would put the cix
-   binary and a socket inside the sandbox.
-3. **Services without a lock of their own**, such as a stateless web server:
-   should readiness count as taking over? Lean: not in the first version.
-   Socket activation covers many of those already.
+1. **Two versions at most?** Lean: yes. With a third, every program must also
+   know who may take back from whom.
+2. **`retire` off by default?** Lean: yes. Only the program knows when leaving
+   is safe.
 
 ## Changelog
 
-- 2027-01-01: drafted.
+- 2027-01-01: drafted; `within` has no upper limit.
+- 2027-01-01: rewritten around two seams and one contract. The file the
+  service wrote is gone: `READY=1` and the exit status replace it, and cix
+  alone keeps the target.
