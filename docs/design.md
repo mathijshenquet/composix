@@ -255,13 +255,17 @@ future declarative init-shim grant, not a reason to weaken the default.
 - Transient unit via the system manager (`systemd-run` semantics over D-Bus):
   `cix-run-<service>-<nonce>.service` in `cix-run.slice`. Foreground: stream journal, ctrl-C stops
   unit. `--detach` prints unit name; `cix ps` lists `cix-*` units.
-- Probe first, start once (CIP-115 review, 2027-01-01): before `cix run` or `cix debug` starts a
-  program, it starts the same sandbox around a command of its own that does nothing, with a
-  control process before and after it as the real unit has. What the probe cannot do is dropped
-  loudly (`warning: dropped …`), one part at a time, with the D13 degraded unit as the last step
-  under `--user`; the decision is cached per boot, systemd version and property set. Then the
-  program starts exactly once and its result is the run's: a failed unit is never started again,
-  because a unit can fail after its program ran.
+- Probe first, start once (CIP-115 review, 2027-01-01): before `cix run`, `cix run --schedule`
+  or `cix debug` starts a program, it starts the same sandbox around the store's `true`, with
+  the unit's control processes and one after the start. The probe tests isolation, not the
+  item: it leaves out the managed directories, the binds of the item and the operator, and the
+  log fields, so it cannot touch a running instance and a missing path cannot weaken the
+  sandbox. What the probe cannot do is dropped loudly (`warning: dropped …`), one part at a
+  time, with the D13 degraded unit as the last step under `--user`; a weaker result counts only
+  when the full sandbox fails a second probe, and a probe that did not run stops the run. The
+  decision is cached per boot, systemd version and probe unit, except the degraded unit. Then
+  the program starts exactly once and its result is the run's: a failed unit is never started
+  again, because a unit can fail after its program ran.
 
 ### Spec v2 (decided 2026-07-28, after the nginx/postgres dogfood round)
 
@@ -1335,7 +1339,9 @@ flip, D26/D27 named networks and `talks-to`, the publish era, and the reconciler
   machinery. The gap this closes: **`cix run` registers a unit-lifetime GC
   root** — an indirect root `/run/cix/gcroots/<unit>.root → <item>` (user
   mode: the XDG_RUNTIME_DIR analogue) created at start, removed by an
-  injected `ExecStopPost=` (D48e-transparent). /run is tmpfs, so reboot
+  injected `ExecStopPost=` (D48e-transparent). Under `--user` there is none (a user manager
+  fails it next to a mount namespace): cix removes the root itself and sweeps roots whose unit
+  is gone (CIP-115 review, 2027-01-01). /run is tmpfs, so reboot
   self-heals stale roots; a dangling auto-side link is pruned by nix itself.
   Why needed: nix's /proc-scan runtime roots protect only currently-mapped/
   open paths — the restart path (the loaded ExecStart= string, an un-run

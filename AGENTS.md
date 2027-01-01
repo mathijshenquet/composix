@@ -36,7 +36,7 @@ Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numb
 ## Facts agents got wrong before
 - A failed transient unit does not mean its program did not run. A systemd user manager can run
   the main process and then fail a control process next to it (a readiness probe next to
-  `PrivateIPC=yes`, the `ExecStopPost=+` GC-root cleanup next to a private `/dev/shm`). So cix
+  `PrivateIPC=yes`, an `ExecStopPost=+` command next to a private `/dev/shm` or a bind). So cix
   probes the sandbox with a harmless command first and then starts the program exactly once; it
   never decides from a failed real unit whether to start the program again. Duplicated program
   output is this class, not output read twice.
