@@ -115,7 +115,9 @@ lease. An HTTP or TCP probe would not do, since both versions share the
 network and the old one answers it too; cix refuses `handover` with one.
 
 `handover` in the compose file turns this way of updating on. `within` is how
-long `cix up` waits for the new version.
+long `cix up` waits for the new version. Turning it on for a service that runs
+already has a gap, once: cix stops the service and then starts it as blue.
+`cix up` and `cix compose diff` say so.
 
 #### `compose.json`
 

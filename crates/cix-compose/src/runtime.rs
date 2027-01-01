@@ -125,6 +125,11 @@ pub fn up(
     if history.last() != Some(&generation) {
         history.push(generation.clone());
     }
+    if let Some(active) = active_generation(&name)? {
+        for service in handover_turned_on(&load_manifest(&active)?, &built.manifest) {
+            eprintln!("note: {service}: {}", handover_gap());
+        }
+    }
     for service in &rotated {
         if built
             .manifest
@@ -883,7 +888,36 @@ fn compare_generations(
             ));
         }
     }
+    if let Some(old) = &old_manifest {
+        report.extend(
+            handover_turned_on(old, &new_manifest)
+                .into_iter()
+                .map(|service| format!("service {service}: {}", handover_gap())),
+        );
+    }
     Ok(report)
+}
+
+/// The services that run without `handover` in `old` and have it in `new`.
+fn handover_turned_on<'a>(
+    old: &crate::generation::Manifest,
+    new: &'a crate::generation::Manifest,
+) -> Vec<&'a str> {
+    new.services
+        .iter()
+        .filter(|(name, service)| {
+            service.handover.is_some()
+                && old
+                    .services
+                    .get(*name)
+                    .is_some_and(|old| old.handover.is_none())
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+fn handover_gap() -> &'static str {
+    "handover turns on: cix stops the service, then starts it as blue, so this one change has a gap"
 }
 
 #[cfg(test)]
@@ -973,6 +1007,35 @@ mod tests {
                 "unit changed: cix-stack-web.service",
                 "service web: /nix/store/old-web -> /nix/store/new-web",
             ]
+        );
+    }
+
+    #[test]
+    fn diff_says_that_turning_handover_on_has_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = generation(directory.path(), "/nix/store/web", "service", None);
+        let new = directory.path().join("handover");
+        fs::create_dir_all(new.join("units")).unwrap();
+        fs::copy(
+            old.join("units/cix-stack-web.service"),
+            new.join("units/cix-stack-web.service"),
+        )
+        .unwrap();
+        let mut manifest = load_manifest(&old).unwrap();
+        manifest.services.get_mut("web").unwrap().handover =
+            Some(crate::generation::ManifestHandover {
+                within: "10s".into(),
+                retire: None,
+            });
+        fs::write(
+            new.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let report = compare_generations(Some(&old), &new, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            report,
+            ["service web: handover turns on: cix stops the service, then starts it as blue, so this one change has a gap"]
         );
     }
 
