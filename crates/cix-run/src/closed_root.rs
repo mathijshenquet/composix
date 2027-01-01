@@ -87,8 +87,13 @@ pub fn prepare(options: &ClosedRootOptions) -> Result<()> {
     fs::create_dir_all(&nss)
         .with_context(|| format!("creating closed-root directory {}", nss.display()))?;
     let hosts = etc.join("hosts");
-    fs::write(&hosts, HOSTS_SKELETON_V1)
-        .with_context(|| format!("writing closed-root hosts skeleton {}", hosts.display()))?;
+    // A unit is built more than once per run, and a sealed file cannot be written again
+    // without root.
+    if fs::read(&hosts).ok().as_deref() != Some(HOSTS_SKELETON_V1.as_bytes()) {
+        let _ = fs::remove_file(&hosts);
+        fs::write(&hosts, HOSTS_SKELETON_V1)
+            .with_context(|| format!("writing closed-root hosts skeleton {}", hosts.display()))?;
+    }
     fs::set_permissions(&hosts, fs::Permissions::from_mode(0o444))
         .with_context(|| format!("sealing closed-root hosts skeleton {}", hosts.display()))?;
     for name in ["passwd", "group"] {
@@ -235,6 +240,7 @@ mod tests {
         };
 
         prepare(&options).unwrap();
+        prepare(&options).expect("a second preparation of the same root succeeds");
 
         assert!(options.gc_root_directory.is_dir());
         assert!(options.root_directory.join("nss/passwd").is_file());
