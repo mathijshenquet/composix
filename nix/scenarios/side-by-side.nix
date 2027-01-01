@@ -30,6 +30,9 @@ scenario.node ''
   machine.succeed("test ! -e /run/cix-collision-edge-database")
   assert machine.succeed("systemctl show -p ActiveEnterTimestampMonotonic --value cix-alpha-api.service cix-alpha-api-http.socket") == since
   machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18081/ | grep -Fx side:PONG")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down alpha; CIX_STATE_DIR=/var/lib/cix-index cix down beta")
+  # Both use the edge path /run/db: removing one leaves the other's mount.
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down beta")
+  machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18081/ | grep -Fx side:PONG")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down alpha")
   machine.succeed("systemctl reset-failed 'cix-*' || true")
 ''
