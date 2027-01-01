@@ -623,6 +623,9 @@ fn a_first_up_that_never_says_ready_ends_after_within() {
         format!("{error:#}").contains(&format!("{BLUE} did not say READY within 3s")),
         "{error:#}"
     );
+    // Nothing ran before it, so the failed first up stops it, as without handover.
+    assert_eq!(active_state(BLUE), "inactive");
+    assert!(!Path::new("/run/systemd/system").join(BLUE).exists());
 }
 
 #[test]
