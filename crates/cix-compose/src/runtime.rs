@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::{
-    activation::{self, load_manifest, service_unit_name, Layout, Mode},
+    activation::{self, load_manifest, service_unit_name, Layout, Mode, Outcome},
     build_generation_with_closed_root,
     cli::CleanWhat,
     generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
@@ -20,7 +20,7 @@ use crate::{
         self, active_generation, composite_directory, require_root, systemctl,
         validate_composite_name, Lock,
     },
-    load_and_check, names,
+    instances, load_and_check, names,
     network::PodLease,
     Compose, UpdateRequest,
 };
@@ -85,7 +85,7 @@ pub fn up(
     require_root("cix up")?;
     let name = Compose::load(compose_path)?.name;
     validate_composite_name(&name)?;
-    let _composite = Lock::composite(&name)?;
+    let composite = Lock::composite(&name)?;
     let checked = load_and_check(store, compose_path, update)?;
     warn_check_warnings(&checked);
     validate_host_backing_exists(&checked)?;
@@ -110,6 +110,7 @@ pub fn up(
         &resolver_source,
     );
     let host = Lock::host()?;
+    activation::complete(&Layout::system(), &name)?;
     let built = match built {
         Ok(built) => built,
         Err(error) => {
@@ -123,6 +124,16 @@ pub fn up(
     if history.last() != Some(&generation) {
         history.push(generation.clone());
     }
+    for service in &rotated {
+        if built
+            .manifest
+            .services
+            .get(service)
+            .is_some_and(|service| service.handover.is_some())
+        {
+            eprintln!("note: the new secrets of {service} take effect at its next handover");
+        }
+    }
     let result =
         host::register_generation_gc_roots(&name, &generation, &built.manifest).and_then(|()| {
             activation::transition(
@@ -132,22 +143,83 @@ pub fn up(
                 &generation,
                 &rotated,
                 Mode::Transaction,
-                || {
-                    save_secret_state(&name, &secret_state)?;
-                    host::commit_active(&name, &generation, &history)
-                },
+                &history,
+                || save_secret_state(&name, &secret_state),
             )
         });
-    if let Err(error) = result {
-        let in_use = activation::in_use(&Layout::system(), &name)?;
-        host::drop_unreferenced_gc_roots(&name, &generation, &in_use)?;
-        if active_generation(&name)?.as_deref() != Some(generation.as_path()) {
-            release_ipam(&new_leases)?;
+    let handovers = match result {
+        Ok(Outcome::Done) => {
+            println!("activated {name} from {}", generation.display());
+            return Ok(());
         }
-        return Err(error.context(format!("cix up {name} failed")));
-    }
+        Ok(Outcome::HandingOver(handovers)) => handovers,
+        Err(error) => {
+            let in_use = activation::in_use(&Layout::system(), &name)?;
+            host::drop_unreferenced_gc_roots(&name, &generation, &in_use)?;
+            if active_generation(&name)?.as_deref() != Some(generation.as_path()) {
+                release_ipam(&new_leases)?;
+            }
+            return Err(error.context(format!("cix up {name} failed")));
+        }
+    };
+    drop(host);
+    drop(composite);
+    watch_handovers(&name, &generation, &built.manifest, &handovers)
+        .with_context(|| format!("cix up {name} failed"))?;
     println!("activated {name} from {}", generation.display());
     Ok(())
+}
+
+/// Waits without a lock until the `READY` hooks complete the handovers, for
+/// the longest `within` of them (CIP-116 §3.4). A candidate that exits
+/// before `READY` fails it at once, and the composite returns to `active`.
+fn watch_handovers(
+    name: &str,
+    goal: &Path,
+    manifest: &crate::generation::Manifest,
+    services: &BTreeSet<String>,
+) -> Result<()> {
+    let limit = services
+        .iter()
+        .filter_map(|service| manifest.services.get(service)?.handover.as_ref())
+        .map(|handover| cix_manifest::parse_duration(&handover.within))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    eprintln!(
+        "handing over {} of {name}; waiting up to {} for READY",
+        services.iter().cloned().collect::<Vec<_>>().join(", "),
+        cix_manifest::format_duration(limit)
+    );
+    let started = std::time::Instant::now();
+    loop {
+        if active_generation(name)?.as_deref() == Some(goal) {
+            return Ok(());
+        }
+        for service in services {
+            let place = instances::read_record(name, service)?
+                .with_context(|| format!("the record of {service} is gone"))?;
+            if place.candidate.is_none() && place.generation[&place.target] != goal {
+                let _composite = Lock::composite(name)?;
+                let host = Lock::host()?;
+                let active = activation::return_to_active(&Layout::system(), &host, name)?;
+                bail!(
+                    "the new instance of {service} exited before it said READY; {} stays the target, and {name} returned to the active generation {}",
+                    place.target,
+                    active.display()
+                );
+            }
+            if started.elapsed() > limit {
+                bail!(
+                    "{service} did not say READY within {}: {} is still its target and both instances keep running; wait for it, or run cix rollback {name} to stop the new one",
+                    cix_manifest::format_duration(limit),
+                    place.target
+                );
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 fn warn_check_warnings(checked: &crate::CheckResult) {
@@ -371,8 +443,17 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
 pub fn rollback(name: &str) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
-    let _composite = Lock::composite(name)?;
+    let composite = Lock::composite(name)?;
     let host = Lock::host()?;
+    let layout = Layout::system();
+    activation::complete(&layout, name)?;
+    if let Some(active) = activation::abort(&layout, &host, name)? {
+        println!(
+            "stopped the new instances of {name}; it stays at {}",
+            active.display()
+        );
+        return Ok(());
+    }
     let mut history = host::history(name)?;
     let index = host::rollback_target(&history).with_context(|| match history.last() {
         Some(last) => format!(
@@ -383,16 +464,23 @@ pub fn rollback(name: &str) -> Result<()> {
     })?;
     history.truncate(index + 1);
     let previous = history[index].clone();
-    activation::transition(
-        &Layout::system(),
+    let outcome = activation::transition(
+        &layout,
         &host,
         name,
         &previous,
         &BTreeSet::new(),
         Mode::Transaction,
-        || host::commit_active(name, &previous, &history),
+        &history,
+        || Ok(()),
     )
     .with_context(|| format!("cix rollback {name} failed"))?;
+    if let Outcome::HandingOver(handovers) = outcome {
+        drop(host);
+        drop(composite);
+        watch_handovers(name, &previous, &load_manifest(&previous)?, &handovers)
+            .with_context(|| format!("cix rollback {name} failed"))?;
+    }
     println!("rolled back {name} to {}", previous.display());
     Ok(())
 }
@@ -449,6 +537,7 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
         let result = (|| {
             let _composite = Lock::composite(name)?;
             let host = Lock::host()?;
+            activation::complete(&layout, name)?;
             let generation = active_generation(name)?
                 .with_context(|| format!("composite {name:?} has no active generation"))?;
             // A generation of an older cix has no roots for what its units name.
@@ -466,6 +555,7 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
                 &generation,
                 &BTreeSet::new(),
                 Mode::Activate,
+                &[],
                 || Ok(()),
             )?;
             Ok::<_, anyhow::Error>(generation)
@@ -719,6 +809,7 @@ mod tests {
                     nar_hash: service_path.into(),
                     shm: None,
                     directories: Vec::new(),
+                    handover: None,
                 },
             )]),
             pods: BTreeMap::new(),

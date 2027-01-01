@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     generation::{Manifest, UnitKind},
     host::{command, jobs_of, parse_time_span, systemctl, unit_properties, Lock},
-    unit_path,
+    instances, unit_path,
 };
 
 /// A started service counts as up once it has run for one restart delay, and
@@ -92,6 +92,24 @@ impl Links {
 struct Journal {
     generations: BTreeSet<PathBuf>,
     stopped: BTreeSet<String>,
+    /// What to commit when the last handover of this change is done (CIP-116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    generation: PathBuf,
+    history: Vec<PathBuf>,
+}
+
+/// Whether an activation brought every unit up, or left handovers open that the
+/// `READY` hooks complete.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Done,
+    HandingOver(BTreeSet<String>),
 }
 
 /// Whether `target` is `<store>/<hash>-cix-compose-<name>-generation/<kind>/<file>`.
@@ -199,9 +217,11 @@ fn open_change(layout: &Layout, name: &str, goal: &Path) -> Result<Journal> {
         None => Journal {
             generations: BTreeSet::new(),
             stopped: stopped(&units)?,
+            pending: None,
         },
     };
     journal.generations.extend(now.generations());
+    journal.generations.extend(instances::generations(name)?);
     journal.generations.insert(goal.to_path_buf());
     write_journal(layout, name, &journal)?;
     Ok(journal)
@@ -244,7 +264,7 @@ pub(crate) fn load_manifest(generation: &Path) -> Result<Manifest> {
 /// A unit file without its `Before=` lines: edge, shared-directory and netns
 /// units list their members there, and a new member alone must not restart
 /// the others. The daemon reload applies the new order.
-fn unit_text(generation: &Path, unit: &str) -> Result<Vec<String>> {
+pub(crate) fn unit_text(generation: &Path, unit: &str) -> Result<Vec<String>> {
     let path = generation.join("units").join(unit);
     Ok(fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?
@@ -288,9 +308,12 @@ pub(crate) enum Mode {
 }
 
 /// Brings composite `name` to generation `goal`, restarting also the services
-/// in `rotated`, then runs `commit`, which moves `active` to `goal`. On a
-/// failure in either it returns to `active`. The journal goes only once the
-/// host is at `active`.
+/// in `rotated`, then runs `prepare` and commits `goal` with `history` as the
+/// history of active generations. A service with `handover` whose instance
+/// changed gets a candidate instead: then the commit waits in the journal for
+/// the last `READY` (CIP-116). On a failure it returns to `active`. The
+/// journal goes only once the host is at `active`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transition(
     layout: &Layout,
     host: &Lock,
@@ -298,8 +321,9 @@ pub(crate) fn transition(
     goal: &Path,
     rotated: &BTreeSet<String>,
     mode: Mode,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+    history: &[PathBuf],
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<Outcome> {
     refuse_legacy_links(layout, name)?;
     verify_generation(goal)?;
     let manifest = load_manifest(goal)?;
@@ -310,6 +334,7 @@ pub(crate) fn transition(
             manifest.name
         );
     }
+    instances::refuse_overlap(name)?;
     if mode == Mode::Activate
         && read_journal(layout, name)?.is_none()
         && linked(layout, name)?
@@ -319,9 +344,10 @@ pub(crate) fn transition(
     {
         let clean = Journal {
             generations: BTreeSet::from([goal.to_path_buf()]),
-            stopped: BTreeSet::new(),
+            ..Journal::default()
         };
-        return converge(layout, host, name, goal, &clean, rotated, false);
+        converge(layout, host, name, goal, &clean, rotated, false)?;
+        return Ok(Outcome::Done);
     }
     let mut journal = open_change(layout, name, goal)?;
     if mode == Mode::Activate {
@@ -329,20 +355,43 @@ pub(crate) fn transition(
         repair(layout, host, name, &mut journal).context(
             "activation failed; run cix up or cix rollback to repair what it left behind",
         )?;
-        return clear_journal(layout, name);
+        clear_journal(layout, name)?;
+        return Ok(Outcome::Done);
     }
     // What was stopped counts only on the way back to active: an up or a
     // rollback starts every unit of its goal.
     let forward = Journal {
         generations: journal.generations.clone(),
-        stopped: BTreeSet::new(),
+        ..Journal::default()
     };
-    let error =
-        match converge(layout, host, name, goal, &forward, rotated, true).and_then(|()| commit()) {
-            Ok(()) => return clear_journal(layout, name),
-            Err(error) => error,
-        };
-    match repair(layout, host, name, &mut journal) {
+    let result =
+        converge(layout, host, name, goal, &forward, rotated, true).and_then(|handovers| {
+            prepare()?;
+            if handovers.is_empty() {
+                instances::advance(name, goal, &manifest)?;
+                crate::host::commit_active(name, goal, history)?;
+                clear_journal(layout, name)?;
+                return Ok(Outcome::Done);
+            }
+            journal.pending = Some(Pending {
+                generation: goal.to_path_buf(),
+                history: history.to_vec(),
+            });
+            write_journal(layout, name, &journal)?;
+            instances::advance(name, goal, &manifest)?;
+            let candidates = instances::begin(name, goal, &handovers)?;
+            link_instances(layout, name, &candidates)?;
+            systemctl(&["daemon-reload"])?;
+            let units = candidates.keys().cloned().collect::<BTreeSet<_>>();
+            reset_failed(&units)?;
+            host.released(|| start(&units))??;
+            Ok(Outcome::HandingOver(handovers))
+        });
+    let error = match result {
+        Ok(outcome) => return Ok(outcome),
+        Err(error) => error,
+    };
+    match abort_handovers(host, name).and_then(|()| repair(layout, host, name, &mut journal)) {
         Ok(active) => {
             clear_journal(layout, name)?;
             Err(error.context(match active {
@@ -357,6 +406,119 @@ pub(crate) fn transition(
             "activation failed, and returning to the active generation failed too: {repair_error:#}; run cix up or cix rollback again to repair"
         ))),
     }
+}
+
+/// Stops every candidate of `name`. It stops being one first, under its
+/// service's lock, so that a `READY` after that makes it nothing: a race with
+/// `READY` never stops the target.
+pub(crate) fn abort_handovers(host: &Lock, name: &str) -> Result<()> {
+    let candidates = instances::withdraw(name)?;
+    stop(host, &candidates)
+}
+
+/// Returns an open handover of `name` to `active`: stops the candidates, and
+/// repairs what the change left. `None` when no handover was open.
+pub(crate) fn abort(layout: &Layout, host: &Lock, name: &str) -> Result<Option<PathBuf>> {
+    let candidates = instances::withdraw(name)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    stop(host, &candidates)?;
+    return_to_active(layout, host, name).map(Some)
+}
+
+/// Repairs composite `name` back to `active`, as after a failed activation.
+pub(crate) fn return_to_active(layout: &Layout, host: &Lock, name: &str) -> Result<PathBuf> {
+    abort_handovers(host, name)?;
+    let active =
+        crate::host::active_generation(name)?.context("a handover needs an active generation")?;
+    let mut journal = open_change(layout, name, &active)?;
+    repair(layout, host, name, &mut journal)?;
+    clear_journal(layout, name)?;
+    Ok(active)
+}
+
+/// Rule 1 of CIP-116: when no service of `name` has a candidate left and
+/// every target runs the generation the open change waits for (and said
+/// `READY` in its current run), that generation becomes active. Without an
+/// open change, as after a reboot, the records alone decide. Needs the
+/// composite's and the host's locks; commands run it before they read
+/// `active` or its history.
+pub(crate) fn complete(layout: &Layout, name: &str) -> Result<()> {
+    let Some((generation, history)) = completed(layout, name)? else {
+        return Ok(());
+    };
+    if crate::host::active_generation(name)?.as_deref() != Some(generation.as_path()) {
+        crate::host::commit_active(name, &generation, &history)?;
+    }
+    if read_journal(layout, name)?.is_some_and(|journal| journal.pending.is_some()) {
+        clear_journal(layout, name)?;
+    }
+    Ok(())
+}
+
+fn completed(layout: &Layout, name: &str) -> Result<Option<(PathBuf, Vec<PathBuf>)>> {
+    let records = instances::records(name)?;
+    if records.is_empty() || records.values().any(|place| place.candidate.is_some()) {
+        return Ok(None);
+    }
+    let targets = records
+        .values()
+        .map(|place| place.generation[&place.target].clone())
+        .collect::<BTreeSet<_>>();
+    let pending = read_journal(layout, name)?.and_then(|journal| journal.pending);
+    let active = crate::host::active_generation(name)?;
+    match pending {
+        Some(pending) => {
+            let ready = records.iter().try_fold(true, |ready, (service, place)| {
+                Ok::<_, anyhow::Error>(
+                    ready
+                        && instances::runs(name, service)?
+                            .get(&place.target)
+                            .is_some_and(|run| run.ready),
+                )
+            })?;
+            Ok(
+                (targets == BTreeSet::from([pending.generation.clone()]) && ready)
+                    .then_some((pending.generation, pending.history)),
+            )
+        }
+        None => {
+            if targets.len() != 1 {
+                return Ok(None);
+            }
+            let generation = targets.into_iter().next().expect("one target generation");
+            if active.as_ref() == Some(&generation) || active.is_none() {
+                return Ok(None);
+            }
+            let mut history = crate::host::history(name)?;
+            history.push(generation.clone());
+            Ok(Some((generation, history)))
+        }
+    }
+}
+
+/// Completes a handover whose last `READY` came while someone held the
+/// composite's lock: every holder runs this after it lets go, and so do the
+/// hooks. Whoever holds the lock when a record changes thus sees the change
+/// after it lets go, or a later holder does.
+pub(crate) fn complete_after_release(name: &str) {
+    let layout = Layout::system();
+    match completed(&layout, name) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("warning: could not tell whether {name} completed a handover: {error:#}");
+            return;
+        }
+    }
+    let Ok(Some(lock)) = Lock::try_composite(name) else {
+        return;
+    };
+    if let Err(error) = Lock::host().and_then(|_host| complete(&layout, name)) {
+        eprintln!("warning: could not complete the handover of {name}: {error:#}");
+    }
+    drop(lock);
 }
 
 /// Returns composite `name` to `active`, or with nothing active removes it.
@@ -384,6 +546,11 @@ fn repair(
 /// starts the others except those that were stopped, and with `wait` checks
 /// that they are up. Holds the host lock while links change, and lets go of
 /// it while units stop or start.
+///
+/// Instances follow their records instead (CIP-116): converge restarts and
+/// stops none of them, and starts only the targets. It returns the services
+/// whose instance in `goal` differs from their target's: an up hands those
+/// over; on the way back to `active` they keep what their record names.
 fn converge(
     layout: &Layout,
     host: &Lock,
@@ -392,11 +559,12 @@ fn converge(
     journal: &Journal,
     rotated: &BTreeSet<String>,
     wait: bool,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let manifest = load_manifest(goal)?;
     apply_sysusers(name, goal)?;
     prepare_closed_roots(&manifest)?;
     let now = linked(layout, name)?;
+    let plan = instances::plan(name, goal, &manifest)?;
     let mut foreign = now.units.keys().cloned().collect::<BTreeSet<_>>();
     for generation in journal
         .generations
@@ -414,8 +582,11 @@ fn converge(
         unlink(&layout.units, unit)?;
     }
     for unit in manifest.units.keys() {
-        link(layout, &layout.units, name, "units", unit, goal)?;
+        if manifest.units[unit].kind != UnitKind::Instance {
+            link(layout, &layout.units, name, "units", unit, goal)?;
+        }
     }
+    link_instances(layout, name, &plan.links)?;
     for fragment in now.network.keys() {
         if !manifest.network_files.contains(fragment) {
             unlink(&layout.network, fragment)?;
@@ -443,14 +614,21 @@ fn converge(
     let (mut infrastructure, mut services) = restart_plan(name, &manifest, &differing, rotated);
     infrastructure.retain(|unit| !halted.contains(unit));
     services.retain(|unit| !halted.contains(unit));
+    instances::refuse_restarts_under(&plan, &infrastructure)?;
+    let halted = halted
+        .into_iter()
+        .chain(journal.stopped.intersection(&plan.targets).cloned())
+        .collect::<BTreeSet<_>>();
     let starting = wanted
         .iter()
+        .chain(&plan.targets)
         .filter(|unit| {
             !halted.contains(*unit) && !infrastructure.contains(*unit) && !services.contains(*unit)
         })
         .cloned()
         .collect::<BTreeSet<_>>();
-    let long = long_running(&manifest);
+    let mut long = long_running(&manifest);
+    long.extend(plan.targets.iter().cloned());
     let before = unit_properties(
         &as_strs(&long),
         &["ActiveState", "ExecMainStartTimestampMonotonic"],
@@ -512,7 +690,15 @@ fn converge(
             );
         }
         Ok(())
-    })?
+    })??;
+    Ok(plan.handovers)
+}
+
+fn link_instances(layout: &Layout, name: &str, links: &BTreeMap<String, PathBuf>) -> Result<()> {
+    for (unit, generation) in links {
+        link(layout, &layout.units, name, "units", unit, generation)?;
+    }
+    Ok(())
 }
 
 fn long_running(manifest: &Manifest) -> Vec<String> {
@@ -542,7 +728,7 @@ fn is_started_by_target(manifest: &Manifest, unit: &str) -> bool {
         .units
         .get(unit)
         .is_some_and(|entry| match entry.kind {
-            UnitKind::Slice | UnitKind::Target => false,
+            UnitKind::Slice | UnitKind::Target | UnitKind::Instance => false,
             UnitKind::Service => !entry.scheduled,
             _ => true,
         })
@@ -617,13 +803,18 @@ fn restart_plan(
             UnitKind::Netns => {
                 infrastructure.insert(unit.clone());
                 if let Some(pod) = manifest.pods.values().find(|pod| pod.unit == *unit) {
-                    services.extend(pod.members.iter().cloned());
+                    services.extend(
+                        pod.members
+                            .iter()
+                            .filter(|member| manifest.units.contains_key(*member))
+                            .cloned(),
+                    );
                 }
             }
             UnitKind::Service if !entry.scheduled => {
                 services.insert(unit.clone());
             }
-            UnitKind::Service | UnitKind::Slice | UnitKind::Target => {}
+            UnitKind::Service | UnitKind::Slice | UnitKind::Target | UnitKind::Instance => {}
         }
     }
     for service in rotated {
@@ -672,7 +863,10 @@ fn settle_failures(
     let units = manifest
         .units
         .keys()
-        .filter(|unit| is_started_by_target(manifest, unit) && !halted.contains(*unit))
+        .filter(|unit| {
+            (is_started_by_target(manifest, unit) || started.contains_key(*unit))
+                && !halted.contains(*unit)
+        })
         .cloned()
         .collect::<Vec<_>>();
     let properties = [
@@ -806,6 +1000,7 @@ pub(crate) fn teardown(layout: &Layout, host: &Lock, name: &str) -> Result<Links
     refuse_legacy_links(layout, name)?;
     let journal = read_journal(layout, name)?.unwrap_or_default();
     let links = remove_all(layout, host, name, &journal)?;
+    instances::forget(name)?;
     clear_journal(layout, name)?;
     Ok(links)
 }
@@ -817,6 +1012,7 @@ pub(crate) fn in_use(layout: &Layout, name: &str) -> Result<BTreeSet<PathBuf>> {
     if let Some(journal) = read_journal(layout, name)? {
         generations.extend(journal.generations);
     }
+    generations.extend(instances::generations(name)?);
     Ok(generations)
 }
 
@@ -1045,6 +1241,7 @@ mod tests {
                     nar_hash: "web".into(),
                     shm: None,
                     directories: Vec::new(),
+                    handover: None,
                 },
             )]),
             pods: BTreeMap::new(),
@@ -1199,6 +1396,7 @@ mod tests {
         let journal = Journal {
             generations: BTreeSet::from([one.clone()]),
             stopped: BTreeSet::from(["cix-a-web.service".to_owned()]),
+            pending: None,
         };
         write_journal(&layout, "a", &journal).unwrap();
         let extended = open_change(&layout, "a", &two).unwrap();

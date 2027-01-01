@@ -24,6 +24,7 @@ pub mod cli;
 mod directories;
 mod generation;
 mod host;
+mod instances;
 mod model;
 mod names;
 mod network;

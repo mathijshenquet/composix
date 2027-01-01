@@ -24,13 +24,27 @@ const COMPOSITE_LOCK_DIRECTORY: &str = "/run/cix-compose";
 /// An exclusive `flock`. The kernel drops it when the process dies, so a killed
 /// run never wedges one.
 ///
-/// Two kinds, always taken in this order: a composite's lock for the whole of
-/// a command on it, and the host lock only while links, records and shared
+/// Three kinds, always taken in this order: a composite's lock for the whole
+/// of a command on it, the host lock only while links, records and shared
 /// state change, so that one composite's wait for its services holds up no
-/// other composite.
+/// other composite, and a service's lock for the record of its instances
+/// (CIP-116). Nothing waits for a systemd job while it holds a service lock,
+/// and the instance hooks only ever try the composite lock.
 pub(crate) struct Lock {
     file: File,
     path: PathBuf,
+    /// For a composite's lock: on release it completes a handover that a hook
+    /// could not, because this lock was taken (CIP-116).
+    composite: Option<String>,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(name) = self.composite.take() {
+            let _ = self.file.unlock();
+            crate::activation::complete_after_release(&name);
+        }
+    }
 }
 
 impl Lock {
@@ -39,21 +53,48 @@ impl Lock {
     }
 
     pub(crate) fn composite(name: &str) -> Result<Self> {
-        fs::create_dir_all(COMPOSITE_LOCK_DIRECTORY)
-            .with_context(|| format!("creating {COMPOSITE_LOCK_DIRECTORY}"))?;
-        Self::acquire(
-            Path::new(COMPOSITE_LOCK_DIRECTORY).join(format!("{name}.lock")),
+        let mut lock = Self::acquire(
+            composite_lock_path(name)?,
             &format!("another cix operation on {name}"),
-        )
+        )?;
+        lock.composite = Some(name.to_owned());
+        Ok(lock)
+    }
+
+    /// The composite's lock if nobody holds it, without waiting.
+    pub(crate) fn try_composite(name: &str) -> Result<Option<Self>> {
+        let path = composite_lock_path(name)?;
+        let file = open_lock(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                file,
+                path,
+                composite: Some(name.to_owned()),
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    /// The lock of the record of a service's instances, in `directory`.
+    pub(crate) fn service(directory: &Path, file: &str) -> Result<Self> {
+        fs::create_dir_all(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        let path = directory.join(file);
+        let file = open_lock(&path)?;
+        file.lock()
+            .with_context(|| format!("waiting for lock {}", path.display()))?;
+        Ok(Self {
+            file,
+            path,
+            composite: None,
+        })
     }
 
     fn acquire(path: PathBuf, holder: &str) -> Result<Self> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("opening lock {}", path.display()))?;
+        let file = open_lock(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
@@ -65,7 +106,11 @@ impl Lock {
                 return Err(error).with_context(|| format!("locking {}", path.display()))
             }
         }
-        Ok(Self { file, path })
+        Ok(Self {
+            file,
+            path,
+            composite: None,
+        })
     }
 
     /// Runs `wait` without holding this lock, and takes it again afterwards.
@@ -79,6 +124,21 @@ impl Lock {
             .with_context(|| format!("taking lock {} again", self.path.display()))?;
         Ok(result)
     }
+}
+
+fn composite_lock_path(name: &str) -> Result<PathBuf> {
+    fs::create_dir_all(COMPOSITE_LOCK_DIRECTORY)
+        .with_context(|| format!("creating {COMPOSITE_LOCK_DIRECTORY}"))?;
+    Ok(Path::new(COMPOSITE_LOCK_DIRECTORY).join(format!("{name}.lock")))
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening lock {}", path.display()))
 }
 
 pub(crate) fn composite_directory(name: &str) -> PathBuf {

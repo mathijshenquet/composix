@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use cix_run::{
     capabilities::HostCapabilities,
     closed_root::options_for_unit,
@@ -20,7 +20,7 @@ use crate::{
         bind_value, collect_shared_directories, manifest_directory, private_service,
         render_shared_directory_unit, shared_group, DirectoryBacking, DirectoryRole,
     },
-    directory_segment,
+    directory_segment, instances,
     model::{Restart, DEFAULT_RESTART_WINDOW},
     network::{
         default_leases, filesystem_segment, namespace_name, netns_unit_name, parent_path,
@@ -77,6 +77,8 @@ pub enum UnitKind {
     Proxy,
     Slice,
     Target,
+    /// `blue` or `green` of a service with `handover` (CIP-116).
+    Instance,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -93,6 +95,18 @@ pub struct ManifestService {
     pub shm: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directories: Vec<ManifestDirectory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<ManifestHandover>,
+}
+
+/// `handover` as it applies: `within` is the compose field, or else the item's
+/// READINESS time (CIP-116 §3.4).
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestHandover {
+    pub within: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -709,39 +723,71 @@ fn render_units(
             .collect::<Vec<_>>();
         let text =
             add_unit_dependencies(&compiled.text, &target, &requires, &after, &unit_properties);
-        units.insert(service_unit.clone(), text);
-        manifest_units.insert(
-            service_unit.clone(),
-            ManifestUnit {
-                kind: UnitKind::Service,
-                service: Some(service_name.clone()),
-                scheduled: declaration.schedule.is_some(),
-            },
-        );
-        if let Some(schedule) = declaration.schedule.as_deref() {
-            let timer = format!("{prefix}-{service_segment}.timer");
-            units.insert(
-                timer.clone(),
-                render_timer_unit(
-                    service_name,
-                    &service_unit,
-                    &target,
-                    schedule,
-                    declaration.persistent,
-                    declaration.jitter.as_deref(),
-                ),
-            );
+        if declaration.handover.is_some() {
+            if closed_root {
+                bail!(
+                    "children.{service_name}.handover: two instances of different versions need two closed roots, which cix does not make yet; leave out the closed root or handover"
+                );
+            }
+            for instance in instances::INSTANCES {
+                let unit = instances::unit_name(&service_unit, instance);
+                units.insert(
+                    unit.clone(),
+                    instances::render(
+                        &text,
+                        &format!("{prefix}-{service_segment}"),
+                        &instances::env_file(composite, service_name, instance),
+                        &instances::hook_command(composite, service_name, instance)?,
+                        instance,
+                    ),
+                );
+                manifest_units.insert(
+                    unit,
+                    ManifestUnit {
+                        kind: UnitKind::Instance,
+                        service: Some(service_name.clone()),
+                        scheduled: false,
+                    },
+                );
+            }
+        } else {
+            units.insert(service_unit.clone(), text);
             manifest_units.insert(
-                timer.clone(),
+                service_unit.clone(),
                 ManifestUnit {
-                    kind: UnitKind::Timer,
+                    kind: UnitKind::Service,
                     service: Some(service_name.clone()),
-                    scheduled: false,
+                    scheduled: declaration.schedule.is_some(),
                 },
             );
-            target_wants.insert(timer);
-        } else {
-            target_wants.insert(service_unit.clone());
+        }
+        // cix starts the instance that the record names, not the composite's target.
+        if declaration.handover.is_none() {
+            if let Some(schedule) = declaration.schedule.as_deref() {
+                let timer = format!("{prefix}-{service_segment}.timer");
+                units.insert(
+                    timer.clone(),
+                    render_timer_unit(
+                        service_name,
+                        &service_unit,
+                        &target,
+                        schedule,
+                        declaration.persistent,
+                        declaration.jitter.as_deref(),
+                    ),
+                );
+                manifest_units.insert(
+                    timer.clone(),
+                    ManifestUnit {
+                        kind: UnitKind::Timer,
+                        service: Some(service_name.clone()),
+                        scheduled: false,
+                    },
+                );
+                target_wants.insert(timer);
+            } else {
+                target_wants.insert(service_unit.clone());
+            }
         }
 
         for (listener, address) in &checked_service.config.listeners {
@@ -773,6 +819,21 @@ fn render_units(
                     .iter()
                     .map(|claim| manifest_directory(composite, service_name, claim))
                     .collect(),
+                handover: declaration
+                    .handover
+                    .as_ref()
+                    .map(|handover| ManifestHandover {
+                        within: handover.within.clone().unwrap_or_else(|| {
+                            checked_service
+                                .spec
+                                .readiness
+                                .as_ref()
+                                .expect("check refuses handover without READINESS")
+                                .timeout
+                                .clone()
+                        }),
+                        retire: handover.retire.clone(),
+                    }),
             },
         );
     }
