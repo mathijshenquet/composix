@@ -54,6 +54,10 @@ pub enum Command {
     Rollback {
         /// Composite name.
         name: String,
+        /// With handover: stop the running version first, accepting a gap, for
+        /// one that never gives its lease away (CIP-116).
+        #[arg(long)]
+        stop_first: bool,
     },
     /// Start the active generation of composites again, without a build or
     /// network. Internal: cix-boot.service runs it (CIP-117).
@@ -74,6 +78,7 @@ pub enum Command {
         service: String,
         instance: String,
         event: String,
+        invocation: Option<String>,
     },
     /// Drop older generations and their GC roots; the active one always stays.
     Prune {
@@ -187,14 +192,21 @@ impl Command {
                 "cix recreate is refused: cix up converges without a writable container layer; use cix clean --what=cache for expendable state{}",
                 name.map(|name| format!(" in composite {name}")).unwrap_or_default()
             ),
-            Self::Rollback { name } => crate::rollback(&name),
+            Self::Rollback { name, stop_first } => crate::rollback(&name, stop_first),
             Self::Activate { names, all } => crate::activate(&names, all),
             Self::InstanceHook {
                 composite,
                 service,
                 instance,
                 event,
-            } => crate::instances::hook(&composite, &service, &instance, &event),
+                invocation,
+            } => crate::instances::hook(
+                &composite,
+                &service,
+                &instance,
+                &event,
+                invocation.as_deref(),
+            ),
             Self::Prune { name, keep } => crate::prune(name.as_deref(), keep),
         }
     }

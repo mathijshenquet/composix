@@ -444,20 +444,15 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
 
 /// Returns to the generation that was active before the active one; with
 /// nothing active, to the one before the newest.
-pub fn rollback(name: &str) -> Result<()> {
+pub fn rollback(name: &str, stop_first: bool) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
     let composite = Lock::composite(name)?;
     let host = Lock::host()?;
     let layout = Layout::system();
     activation::complete(&layout, name)?;
-    if let Some(active) = activation::abort(&layout, &host, name)? {
-        println!(
-            "stopped the new instances of {name}; it stays at {}",
-            active.display()
-        );
-        return Ok(());
-    }
+    let aborted = activation::abort(&layout, &host, name)?;
+    activation::stop_leaving(&host, name)?;
     let mut history = host::history(name)?;
     let index = host::rollback_target(&history).with_context(|| match history.last() {
         Some(last) => format!(
@@ -468,6 +463,20 @@ pub fn rollback(name: &str) -> Result<()> {
     })?;
     history.truncate(index + 1);
     let previous = history[index].clone();
+    if let Some((active, toward)) = aborted {
+        // A handover back that hangs on the lease goes on with --stop-first; any other
+        // abort has already returned to the version before.
+        if !(stop_first && toward.contains(&previous)) {
+            println!(
+                "stopped the new instances of {name}; it stays at {}",
+                active.display()
+            );
+            return Ok(());
+        }
+    }
+    if stop_first {
+        activation::stop_first(&host, name, &previous)?;
+    }
     let outcome = activation::transition(
         &layout,
         &host,
