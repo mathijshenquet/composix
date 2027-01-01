@@ -298,8 +298,36 @@ fn runs_path(composite: &str, service: &str) -> PathBuf {
     directory(composite).join(format!("{}.runs", unit_path(service)))
 }
 
-/// The instances that passed their condition and have not stopped since.
+/// The instances that passed their condition and still run in that invocation. A crash
+/// with `Restart=` runs no `ExecStopPost=` on systemd 261, so what the file says is
+/// checked against systemd.
 pub(crate) fn runs(composite: &str, service: &str) -> Result<BTreeMap<String, Run>> {
+    let unit = crate::activation::service_unit_name(composite, service);
+    let mut live = BTreeMap::new();
+    for (instance, run) in recorded_runs(composite, service)? {
+        let output = host::command(
+            "systemctl",
+            &[
+                "show",
+                "-P",
+                "InvocationID",
+                "-P",
+                "ActiveState",
+                &unit_name(&unit, &instance),
+            ],
+        )?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let mut lines = output.lines();
+        let (invocation, state) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        if invocation == run.invocation && !matches!(state, "inactive" | "failed" | "") {
+            live.insert(instance, run);
+        }
+    }
+    Ok(live)
+}
+
+/// The runs as the hooks wrote them, some perhaps ended without a hook.
+fn recorded_runs(composite: &str, service: &str) -> Result<BTreeMap<String, Run>> {
     let path = runs_path(composite, service);
     match fs::read(&path) {
         // A half-written file cannot be: it is replaced whole.
@@ -387,11 +415,21 @@ pub(crate) enum Condition {
 /// decided on for the process, and records the run.
 pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Result<Condition> {
     let _lock = lock(composite, service)?;
-    let place = read_record(composite, service)?
+    let mut place = read_record(composite, service)?
         .with_context(|| format!("no record of the instances of {service}"))?;
     let role = if place.target == instance {
         "target"
     } else if place.candidate.as_deref() == Some(instance) {
+        if recorded_runs(composite, service)?.contains_key(instance) {
+            // An earlier run of this candidate ended without its stopped hook, in a crash:
+            // it exited before READY, so it is no candidate any more.
+            place.candidate = None;
+            write_record(composite, service, &place)?;
+            let mut runs = recorded_runs(composite, service)?;
+            runs.remove(instance);
+            write_runs(composite, service, &runs)?;
+            return Ok(Condition::NotWanted);
+        }
         "candidate"
     } else {
         return Ok(Condition::NotWanted);
