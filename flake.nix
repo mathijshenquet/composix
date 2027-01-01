@@ -166,6 +166,10 @@
         scenario-steps-down = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).down;
         scenario-steps-boot = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).boot;
         scenario-host-switch = import ./nix/scenarios/host-switch.nix { inherit pkgs cix; };
+        scenario-restart = import ./nix/scenarios/restart.nix { inherit pkgs cix; };
+        scenario-egress = import ./nix/scenarios/egress.nix { inherit pkgs cix; };
+        scenario-limits = import ./nix/scenarios/limits.nix { inherit pkgs cix; };
+        scenario-shm = import ./nix/scenarios/shm.nix { inherit pkgs cix; };
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json
           test -L ${withSpecRedis}/etc/redis
