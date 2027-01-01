@@ -77,8 +77,8 @@ Only these events change anything:
 | event | result |
 | --- | --- |
 | the candidate says `READY` | it becomes the target |
-| the target exits with status 0 and the other one lives | the other becomes the target |
-| the target crashes, is stopped for lack of memory, or exits with status 0 while no other lives | it restarts, and stays the target |
+| the target exits with status 0 and a candidate lives | the candidate becomes the target |
+| the target crashes, is stopped for lack of memory, or exits with status 0 while no candidate lives | it restarts, and stays the target |
 | an instance that is not the target exits or crashes | it stays down |
 | an operator stops it, or the host shuts down | the target does not change |
 
@@ -138,8 +138,10 @@ from that.
 - **`cix up` fails at once** when the candidate exits before `READY`.
 - **`retire`** is optional. That long after `READY`, an old instance that still
   runs gets its stop signal. This serves a program that does not leave by
-  itself, and a stateless one: a web server with an HTTP `READINESS` fits the
-  contract with `retire` alone.
+  itself, and a stateless one: a web server that shares its port
+  (`SO_REUSEPORT`) and says `READY` fits the contract with `retire` alone.
+- **`handover` needs `READINESS notify`.** An HTTP or TCP probe is refused: the
+  old instance is on the same address and can answer for the new one.
 - **An overlap shows** in `cix ps`, with a warning when it lasts longer than
   `within` or `retire`.
 - **A `cix up` during an overlap** is refused.
@@ -216,3 +218,5 @@ off by default.
 - 2027-01-01: amended by CIP-117: `cix rollback` replaces `cix handover abort`.
 - 2027-01-01: §3.4 says what happens with a listener, with several services
   and without `within`.
+- 2027-01-01: after a code review: only `READINESS notify`, and a target that
+  leaves hands over to a candidate, not to an old instance that stays.
