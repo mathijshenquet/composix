@@ -36,7 +36,8 @@ in
       after = [ "systemd-journald.socket" ];
 
       serviceConfig = {
-        Type = "notify";
+        Type = "exec";
+        SuccessExitStatus = [ 78 ];
         ExecStart = "${cfg.package}/bin/cix refusals-helper";
         Restart = "on-failure";
         RestartSec = "5s";
@@ -47,7 +48,6 @@ in
         # UID 0 is required so systemd-journald trusts OBJECT_SYSTEMD_UNIT= for `journalctl -u`.
         User = "root";
         CapabilityBoundingSet = [ "CAP_BPF" "CAP_PERFMON" ];
-        AmbientCapabilities = [ "CAP_BPF" "CAP_PERFMON" ];
         NoNewPrivileges = true;
 
         ProtectSystem = "strict";
