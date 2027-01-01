@@ -1,7 +1,7 @@
-# blue-green — replace a running service without a gap
+# CIP-116: blue-green — replace a running service without a gap
 
-Status: **draft** (2027-01-01, rewritten the same day after Mathijs's
-review). Needs [host-lifecycle](host-lifecycle.md) first.
+Status: **accepted** (2027-01-01). Needs
+[CIP-115 host-lifecycle](0115-host-lifecycle.md) first.
 
 ## 1. The problem
 
@@ -37,7 +37,7 @@ one takes over. cix offers two seams.
 ### 3.1 Seam one: one service, several instances
 
 The service owns the shared things: identity, secrets, durable directories,
-shared memory ([host-lifecycle](host-lifecycle.md) §3.6) and declared ports.
+shared memory ([CIP-115](0115-host-lifecycle.md) §3.6) and declared ports.
 Every instance gets those, so a `flock`, a unix socket or a passed file
 descriptor works between two instances.
 
@@ -78,7 +78,7 @@ Only these events change anything:
 After a reboot only the target starts.
 
 So one instance always runs, or is being restarted, until an operator stops
-it. When restarts use up their burst limit (host-lifecycle §3.3) the unit ends
+it. When restarts use up their burst limit (CIP-115 §3.3) the unit ends
 as failed, which `cix ps` shows and an `OnFailure=` can report. An ordinary
 service without `handover` still stays down after status 0.
 
@@ -166,9 +166,15 @@ which must never show two active at once.
 2. **`retire` off by default?** Lean: yes. Only the program knows when leaving
    is safe.
 
+## 5. Decision
+
+Adopted 2027-01-01 (Mathijs), as recommended: two versions at most, `retire`
+off by default.
+
 ## Changelog
 
 - 2027-01-01: drafted; `within` has no upper limit.
 - 2027-01-01: rewritten around two seams and one contract. The file the
   service wrote is gone: `READY=1` and the exit status replace it, and cix
   alone keeps the target.
+- 2027-01-01: adopted as CIP-116.

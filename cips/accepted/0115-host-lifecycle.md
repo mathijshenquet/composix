@@ -1,8 +1,8 @@
-# host-lifecycle — a composite that survives its host
+# CIP-115: host-lifecycle — a composite that survives its host
 
-Status: **draft** (2027-01-01; what cix needs before it can run long-lived
-services on a NixOS host).
-Companion draft: [blue-green](blue-green.md).
+Status: **accepted** (2027-01-01; amends CIP-79, D30 and D43). What cix needs
+before it can run long-lived services on a NixOS host.
+Companion: [CIP-116 blue-green](0116-blue-green.md).
 
 ## 1. The problem
 
@@ -139,7 +139,7 @@ write, so a service under its own user cannot use it. The mount needs
    beside a running composite. The switch test also covers a host with
    `users.mutableUsers = false`, where cix's static users and groups may
    disappear; nobody has tried that yet.
-2. **Live services**: [blue-green](blue-green.md), a socket an operator group
+2. **Live services**: [CIP-116](0116-blue-green.md), a socket an operator group
    may use, `cix ps` as JSON (version, since when, claims), and a latency
    measurement of the sandbox. If one sandbox property costs measurable
    latency, compose gets a visible opt-out for that property.
@@ -161,10 +161,21 @@ taking over an existing directory (`host:` with a static `identity`).
 3. **Loopback closed under `egress`?** Lean: yes. It is stricter than docker
    and will surprise people once; the error can teach the claim.
 4. **Order against the epoch sweep and the rename.** Lean: this goes first.
-   The dogfood gate in [release-01-scope](release-01-scope.md) depends on
+   The dogfood gate in [release-01-scope](../draft/release-01-scope.md) depends on
    it. Unit names are then live on a host, so the `cix-*` or `composix-*`
-   choice in [naming-table](naming-table.md) is best made before the trial.
+   choice in [naming-table](../rejected/naming-table.md) is best made before the trial.
+
+## 5. Decision
+
+Adopted 2027-01-01 (Mathijs), as recommended:
+
+1. `SERVICE` restarts after a crash by default.
+2. A failed `cix up` returns to the old version by itself.
+3. `egress` outside a pod closes loopback; `CLAIM loopback` opens it.
+4. This goes before the epoch sweep. The name stays `cix`,
+   so unit names are settled and the rename is off.
 
 ## Changelog
 
 - 2027-01-01: drafted.
+- 2027-01-01: adopted as CIP-115.

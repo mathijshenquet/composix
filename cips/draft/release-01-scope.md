@@ -61,8 +61,8 @@ buckets:
    deep-route fallback open. Sweep-able in one small track.
 10. **Docs + naming**: full documentation redo PERSONALLY BY MATHIJS
     (recorded 2026-08-06 — the voice of 0.1 is his), naming settled
-    (companion naming-table draft; lean all-composix), rename inside
-    the epoch sweep.
+    (2027-01-01: everything typed stays `cix`), so no rename in the
+    epoch sweep.
 
 **C. Honest walls — presentable AS-IS by framing (no work, a
 framing rule):** dissolved twins following nixpkgs versions;

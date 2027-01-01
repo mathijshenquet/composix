@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prototype of the target rules in cips/draft/blue-green.md: can systemd hooks keep them without a daemon?
+# Prototype of the target rules in cips/accepted/0116-blue-green.md: can systemd hooks keep them without a daemon?
 # Runs throwaway units on this host (needs sudo, about 35 s), asserts each step, and removes everything it made.
 set -euo pipefail
 name=cixhook$$; dir=/run/$name; bin=/run/current-system/sw/bin; fail=0

@@ -428,7 +428,15 @@ pinned in `Cixfile.lock` (rev + narHash; created on first build, `--update-lock`
   hand-writing composites at scale. Symmetry worth naming: Cixfile : item :: your-generator :
   composite — human languages at the edges, JSON contracts throughout.
 
-## Building now (updated 2026-08-06)
+## Building now (updated 2027-01-01)
+
+**First: cix on a real host.** CIP-115 (host-lifecycle: NixOS, reboot, crash,
+failed updates, limits, egress outside a pod, private shared memory) and then
+CIP-116 (blue-green). CIP-115 amends D43 (outside a pod, `egress` dials out on
+the host network with loopback closed) and D30 (limits are in). The name stays
+`cix`. The epoch sweep below follows after these two.
+
+### The language epoch (state of 2026-08-06)
 
 The adopted board runs through CIP-113. **The LANGUAGE EPOCH is ADOPTED** (CIP-110
 fmt-key-neutrality as prerequisite; CIP-111 nodes-and-edges with juxtaposition

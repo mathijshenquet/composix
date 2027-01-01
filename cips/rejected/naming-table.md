@@ -1,6 +1,7 @@
 # naming-table — one name for everything, decided before 0.1
 
-Status: **draft** (2026-08-06; requested by Mathijs. Earlier rounds
+Status: **rejected** (2027-01-01, Mathijs keeps `cix`; the project stays
+composix, everything typed or generated stays `cix`. Drafted 2026-08-06; requested by Mathijs. Earlier rounds
 explored psychopomp/katharsis/pyxis families under systemd/nix
 aesthetics; Mathijs 2026-08-06: "ik leun naar alles composix noemen" —
 this draft works that lean out into a decidable table.)

@@ -136,3 +136,4 @@ raised during review is spun off to its own draft CIP
   clarified (§3), pull model for continuous readiness decided,
   vocabulary narrowed to §4.1. Adopted same day as CIP-79.
 - 2026-08-02: implemented READINESS/LIVENESS probes, rollout gating, bounded watchdog restarts, and structural readiness ordering.
+- 2027-01-01: amended by CIP-115: `LIVENESS` is no longer the restart opt-in. Every `SERVICE` restarts on failure; liveness only detects a hang.

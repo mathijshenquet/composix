@@ -1,4 +1,4 @@
-# What happens after a `cix up` that fails halfway? Prints PROBE lines, asserts nothing (cips/draft/host-lifecycle.md, P4).
+# What happens after a `cix up` that fails halfway? Prints PROBE lines, asserts nothing (cips/accepted/0115-host-lifecycle.md, P4).
 # nix build --impure --no-link -L -f .dev/probes/failed-activation.nix    (about 1 min, needs KVM)
 let
   flake = builtins.getFlake "git+file://${toString ../..}";
