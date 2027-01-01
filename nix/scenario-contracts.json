@@ -95,6 +95,14 @@
       ]
     },
     {
+      "surface": "runtime-refusals",
+      "paths": [
+        "crates/cix-run/src/refusals.rs",
+        "crates/cix-run/bpf/**",
+        "nix/refusals-bpf.nix"
+      ]
+    },
+    {
       "surface": "runtime-core",
       "paths": [
         "crates/cix-manifest/src/**",
@@ -192,6 +200,10 @@
       "compose-observability",
       "index-local",
       "runtime-core"
+    ],
+    "scenario-refusals": [
+      "runtime-core",
+      "runtime-refusals"
     ],
     "scenario-secrets": [
       "compose-core",
