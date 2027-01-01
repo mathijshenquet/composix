@@ -21,6 +21,19 @@ static NIX_SUBPROCESS_COUNT: AtomicU64 = AtomicU64::new(0);
 // Signal handlers can only communicate with foreground loops through an atomic flag.
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// Every path of the store that `text`, such as a unit file, names.
+pub fn store_paths(text: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    text.split("/nix/store/").skip(1).filter_map(|rest| {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && !"+-._?=".contains(c))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        let (hash, label) = name.split_once('-')?;
+        (hash.len() == 32 && !label.is_empty())
+            .then(|| std::path::Path::new("/nix/store").join(name))
+    })
+}
+
 pub fn reset_nix_subprocess_count() {
     NIX_SUBPROCESS_COUNT.store(0, Ordering::Relaxed);
 }
@@ -163,6 +176,21 @@ pub fn build_installable(installable: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::Ref;
+
+    #[test]
+    fn store_paths_are_found_in_unit_text() {
+        let hash = "a".repeat(32);
+        let text = format!(
+            "ExecStartPre=+\"/nix/store/{hash}-cix-0.1.0/bin/cix\" x\nBindReadOnlyPaths=/nix/store /nix/store/{hash}-b+c:/etc/b\n"
+        );
+        assert_eq!(
+            crate::store_paths(&text).collect::<Vec<_>>(),
+            [
+                std::path::PathBuf::from(format!("/nix/store/{hash}-cix-0.1.0")),
+                std::path::PathBuf::from(format!("/nix/store/{hash}-b+c")),
+            ]
+        );
+    }
 
     #[test]
     fn local_ref_requires_an_explicit_tag() {

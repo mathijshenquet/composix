@@ -59,4 +59,14 @@ scenario.node ''
   with subtest("the state stays after down"):
       machine.succeed(env + "cix down names")
       machine.succeed("test $(cat /var/lib/private/cix-names-*/var/lib/data/name | wc -l) = 9")
+
+  with subtest("state under the name that an older cix used stops the up"):
+      machine.succeed("""jq 'del(.children.my)' ${compose} > /tmp/scenario/alone.json""")
+      machine.succeed("rm -r /var/lib/private/cix-names-my-api; mv /var/lib/private/cix-names-my+api /var/lib/private/cix-names-my-api")
+      output = machine.fail(env + "cix up /tmp/scenario/alone.json 2>&1")
+      move = "mv /var/lib/private/cix-names-my-api /var/lib/private/cix-names-my+api"
+      assert move in output, output
+      machine.succeed(move)
+      machine.succeed(env + "cix up /tmp/scenario/alone.json")
+      machine.wait_until_succeeds(f"journalctl --no-pager -o cat -u {units['hyphen']} | grep -Fx 'count 4'", timeout=30)
 ''

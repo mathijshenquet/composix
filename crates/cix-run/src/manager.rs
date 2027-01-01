@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -71,9 +72,10 @@ pub(crate) fn start_scheduled_app(
         (directory.join(&root_service), root_text),
     ];
     for (path, text) in &paths {
-        if let Err(error) = fs::write(path, text)
-            .with_context(|| format!("writing scheduled app unit {}", path.display()))
-        {
+        if let Err(error) = register_unit_gc_roots(&root, text).and_then(|()| {
+            fs::write(path, text)
+                .with_context(|| format!("writing scheduled app unit {}", path.display()))
+        }) {
             remove_gc_root(Some(&root));
             return Err(error);
         }
@@ -352,7 +354,35 @@ fn definition_with_gc_root(
         &format!("ExecStopPost={cleanup}\nExecStart="),
         1,
     );
+    if let Err(error) = register_unit_gc_roots(&link, &definition.text) {
+        remove_gc_root(Some(&link));
+        return Err(error);
+    }
     Ok((definition, Some(link)))
+}
+
+/// The links beside `link` for what else a unit names, such as this cix. Nix does not know that
+/// the unit needs them.
+fn unit_gc_roots(link: &Path) -> PathBuf {
+    link.with_extension("units")
+}
+
+fn register_unit_gc_roots(link: &Path, text: &str) -> Result<()> {
+    let paths = cix_common::store_paths(text).collect::<BTreeSet<_>>();
+    let mut arguments = vec!["--check-validity", "--print-invalid"];
+    arguments.extend(paths.iter().filter_map(|path| path.to_str()));
+    let output = nix_store_command(&arguments)?;
+    let invalid = String::from_utf8_lossy(&output.stdout);
+    let directory = unit_gc_roots(link);
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("creating GC root directory {}", directory.display()))?;
+    for path in &paths {
+        if !invalid.lines().any(|line| Path::new(line) == path) {
+            let name = path.file_name().context("a store path has no name")?;
+            register_gc_root(&directory.join(name), path)?;
+        }
+    }
+    Ok(())
 }
 
 /// A user link whose unit systemd no longer knows outlived a run that cix could not clean up
@@ -469,7 +499,8 @@ fn gc_root_cleanup_line(rm: &Path, link: &Path) -> Result<String> {
         .to_owned();
     // A user manager's ExecStopPost still has the caller's UID with `+`, but
     // runs outside PrivateUsers so it can unlink the caller-owned runtime root.
-    crate::host_command::host_command(&format!("{rm} -f {link}"))
+    let units = unit_gc_roots(Path::new(&link));
+    crate::host_command::host_command(&format!("{rm} -rf {link} {}", units.display()))
 }
 
 pub(crate) fn find_path_program(name: &str, store_only: bool) -> Result<PathBuf> {
@@ -487,6 +518,8 @@ pub(crate) fn find_path_program_in(
     directories: impl IntoIterator<Item = PathBuf>,
 ) -> Result<PathBuf> {
     for directory in directories {
+        let directory = std::path::absolute(&directory)
+            .with_context(|| format!("resolving {}", directory.display()))?;
         let candidate = directory.join(name);
         if candidate.is_file() {
             let Some(prefix) = required_prefix else {
@@ -519,6 +552,7 @@ fn remove_gc_root(link: Option<&PathBuf>) {
             );
         }
     }
+    let _ = fs::remove_dir_all(unit_gc_roots(link));
 }
 
 fn with_listener_dependencies(definition: &UnitDefinition, sockets: &[String]) -> UnitDefinition {
@@ -1075,7 +1109,7 @@ mod tests {
                 Path::new("/run/user/1001/cix/gcroots/cix-run-faithful.service.root"),
             )
             .unwrap(),
-            "+/usr/bin/rm -f /run/user/1001/cix/gcroots/cix-run-faithful.service.root"
+            "+/usr/bin/rm -rf /run/user/1001/cix/gcroots/cix-run-faithful.service.root /run/user/1001/cix/gcroots/cix-run-faithful.service.units"
         );
     }
 

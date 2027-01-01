@@ -76,6 +76,33 @@ pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) ->
     Ok(())
 }
 
+/// cix used to name the directory of `my-api` with the `\x2d` of its unit, which systemd read as
+/// a hyphen. Such a service would now start without its data.
+fn refuse_state_under_an_old_name(checked: &crate::CheckResult) -> Result<()> {
+    let composite = &checked.compose.name;
+    for service in checked.services.keys().filter(|name| name.contains('-')) {
+        let name = |segment: &str| format!("cix-{composite}-{segment}");
+        let (old, new) = (
+            name(&service.replace('/', "-")),
+            name(&crate::directory_segment(service)),
+        );
+        let other = checked
+            .services
+            .keys()
+            .any(|other| name(&crate::directory_segment(other)) == old);
+        for root in ["/var/lib/private", "/var/lib"] {
+            let (old, new) = (Path::new(root).join(&old), Path::new(root).join(&new));
+            if !other && old.is_dir() && !new.exists() {
+                bail!(
+                    "services.{service}: its data is in {}, the name that an older cix used; stop the service and move it with: mv {} {}",
+                    old.display(), old.display(), new.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn up(
     store: &cix_index::Store,
     compose_path: &Path,
@@ -89,6 +116,7 @@ pub fn up(
     let checked = load_and_check(store, compose_path, update)?;
     warn_check_warnings(&checked);
     validate_host_backing_exists(&checked)?;
+    refuse_state_under_an_old_name(&checked)?;
     let (secret_state, rotated) = secret_state(&checked)?;
     let lock_path = Compose::lock_path(compose_path);
     checked.lock.write(&lock_path)?;
@@ -448,6 +476,14 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
             let host = Lock::host()?;
             let generation = active_generation(name)?
                 .with_context(|| format!("composite {name:?} has no active generation"))?;
+            // A generation of an older cix has no roots for what its units name.
+            for kept in host::history(name)?.iter().chain([&generation]) {
+                let roots = load_manifest(kept)
+                    .and_then(|manifest| host::register_generation_gc_roots(name, kept, &manifest));
+                if let Err(error) = roots {
+                    eprintln!("warning: keeping {}: {error:#}", kept.display());
+                }
+            }
             activation::transition(
                 &layout,
                 &host,
