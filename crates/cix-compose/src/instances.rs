@@ -279,15 +279,25 @@ pub(crate) fn read_record(composite: &str, service: &str) -> Result<Option<Place
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let mut places: BTreeMap<String, Place> = serde_json::from_slice(&bytes).with_context(|| {
+    // cix writes the file, so only a hand or a broken disk makes it unreadable.
+    let what_to_do = || {
         format!(
-            "{} is not a record of instances; cix writes it, so restore it or remove it to start again from blue",
+            "restore it, or move it aside to start {service} afresh as blue: mv {} {}.broken",
+            path.display(),
             path.display()
         )
-    })?;
+    };
+    let mut places: BTreeMap<String, Place> =
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} is not a record of instances; {}",
+                path.display(),
+                what_to_do()
+            )
+        })?;
     let place = places
         .remove(MAIN)
-        .with_context(|| format!("{} has no place {MAIN:?}", path.display()))?;
+        .with_context(|| format!("{} has no place {MAIN:?}; {}", path.display(), what_to_do()))?;
     if !INSTANCES.contains(&place.target.as_str())
         || place
             .candidate
@@ -295,7 +305,11 @@ pub(crate) fn read_record(composite: &str, service: &str) -> Result<Option<Place
             .is_some_and(|candidate| candidate == place.target || !INSTANCES.contains(&candidate))
         || !place.generation.contains_key(&place.target)
     {
-        bail!("{} names instances that cannot be", path.display());
+        bail!(
+            "{} names instances that cannot be; {}",
+            path.display(),
+            what_to_do()
+        );
     }
     Ok(Some(place))
 }
