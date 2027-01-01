@@ -219,7 +219,7 @@ ready; `systemctl start --no-block` returns at once.
 A rollback is a handover too, in the other direction:
 
 ```console
-$ cix rollback weather > /dev/null
+$ cix rollback weather > /dev/null 2>&1
 $ until grep -q 'two passive' /var/lib/cix-weather-alerts/var/lib/alerts/log; do sleep 1; done; \
   sort -s -n /var/lib/cix-weather-alerts/var/lib/alerts/log | grep -v sends | tail -2 | cut -d' ' -f2-
 two passive
