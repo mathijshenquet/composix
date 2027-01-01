@@ -36,7 +36,7 @@ START true
 SERVICE observer
 IMPORT ${pkgs.bash} ${pkgs.coreutils}
 COPY observer.sh /bin/runtime-observer
-START runtime-observer
+START sh /bin/runtime-observer
 ```
 
 #### `server.py`
@@ -160,7 +160,7 @@ $ cix inspect --runtime --user "$unit" | jq '{unit, state, properties:{PrivateNe
   },
   "properties": {
     "PrivateNetwork": "no",
-    "ProtectSystem": "no",
+    "ProtectSystem": "strict",
     "StateDirectory": "cix-run-web/var/lib/runtime-guide"
   }
 }
