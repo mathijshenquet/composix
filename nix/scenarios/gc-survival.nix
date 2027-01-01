@@ -33,6 +33,11 @@ scenario.node ''
       # As for a generation of a cix that did not keep them: cix activate adds the roots.
       root = machine.succeed("ls -d /var/lib/cix-compose/gcroots/gc/*/*-cix-old.root").strip()
       machine.succeed(f"rm {root}; CIX_STATE_DIR=/var/lib/cix-index cix activate gc; test -e {root}")
+      # A boot does not make again the roots that are there.
+      inodes = "stat -c '%n %i' /var/lib/cix-compose/gcroots/gc/*/*.root"
+      before = machine.succeed(inodes)
+      machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix activate gc")
+      assert before == machine.succeed(inodes), before
       machine.succeed("nix-collect-garbage")
       machine.succeed("systemctl restart cix-gc-api.service")
       machine.wait_until_succeeds("curl --max-time 5 --fail --silent http://127.0.0.1:18084/ | grep PONG", timeout=60)

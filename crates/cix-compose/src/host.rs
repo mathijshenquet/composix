@@ -285,24 +285,35 @@ pub(crate) fn register_generation_gc_roots(
     let directory = generation_root_directory(name, generation)?;
     fs::create_dir_all(&directory)
         .with_context(|| format!("creating compose GC-root directory {}", directory.display()))?;
-    add_gc_root(&directory.join("generation.root"), generation)?;
+    // `cix activate` comes here for the whole history at every boot, and each root costs a process.
+    let root = |name: String, path: &Path| {
+        let link = directory.join(name);
+        if fs::read_link(&link).is_ok_and(|target| target == path) && path.exists() {
+            return Ok(());
+        }
+        add_gc_root(&link, path)
+    };
+    root("generation.root".into(), generation)?;
     for (service, entry) in &manifest.services {
-        add_gc_root(
-            &directory.join(format!("{}.root", unit_path(service))),
+        root(
+            format!("{}.root", unit_path(service)),
             Path::new(&entry.store_path),
         )?;
     }
-    for path in unit_store_paths(generation)? {
-        let name = path.file_name().and_then(|name| name.to_str());
-        let name = name.context("a store path in a unit has no name")?;
-        add_gc_root(&directory.join(format!("{name}.root")), &path)?;
+    for path in unit_store_paths(generation, &directory)? {
+        root(unit_root_name(&path), &path)?;
     }
     Ok(())
 }
 
-/// The store paths that the units of `generation` name, such as the cix that runs
-/// their helpers. Nix does not know them: `nix store add-path` records no references.
-fn unit_store_paths(generation: &Path) -> Result<BTreeSet<PathBuf>> {
+fn unit_root_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    format!("{}.root", name.to_string_lossy())
+}
+
+/// The store paths that the units of `generation` name and `directory` has no root for, such
+/// as the cix that runs their helpers. Nix does not know them: `nix store add-path` records no references.
+fn unit_store_paths(generation: &Path, directory: &Path) -> Result<BTreeSet<PathBuf>> {
     let units = generation.join("units");
     let mut paths = BTreeSet::new();
     for entry in fs::read_dir(&units).with_context(|| format!("reading {}", units.display()))? {
@@ -310,6 +321,10 @@ fn unit_store_paths(generation: &Path) -> Result<BTreeSet<PathBuf>> {
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         paths.extend(cix_common::store_paths(&text));
+    }
+    paths.retain(|path| !path.exists() || !directory.join(unit_root_name(path)).is_symlink());
+    if paths.is_empty() {
+        return Ok(paths);
     }
     // A unit can also name a path that is not in the store, and that cannot be kept.
     let mut arguments = vec!["--check-validity", "--print-invalid"];

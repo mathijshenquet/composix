@@ -64,9 +64,17 @@ scenario.node ''
       machine.succeed("""jq 'del(.children.my)' ${compose} > /tmp/scenario/alone.json""")
       machine.succeed("rm -r /var/lib/private/cix-names-my-api; mv /var/lib/private/cix-names-my+api /var/lib/private/cix-names-my-api")
       output = machine.fail(env + "cix up /tmp/scenario/alone.json 2>&1")
-      move = "mv /var/lib/private/cix-names-my-api /var/lib/private/cix-names-my+api"
+      move = "mv '/var/lib/private/cix-names-my-api' '/var/lib/private/cix-names-my+api'"
       assert move in output, output
       machine.succeed(move)
       machine.succeed(env + "cix up /tmp/scenario/alone.json")
       machine.wait_until_succeeds(f"journalctl --no-pager -o cat -u {units['hyphen']} | grep -Fx 'count 4'", timeout=30)
+
+  with subtest("a composite does not get the unit, the user and the data of another"):
+      machine.succeed("""jq '.name = "names-my" | .children = {api: .children.my.children.api}' ${compose} > /tmp/scenario/clash.json""")
+      output = machine.fail(env + "cix up /tmp/scenario/clash.json 2>&1")
+      assert "which composite names uses" in output, output
+      machine.succeed(env + "cix down names --purge --yes; cix prune names --keep 0")
+      machine.succeed(env + "cix up /tmp/scenario/clash.json")
+      machine.wait_until_succeeds("grep -cx nested /var/lib/private/cix-names-my-api/var/lib/data/name | grep -Fx 1", timeout=30)
 ''
