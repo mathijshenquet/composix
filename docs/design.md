@@ -255,6 +255,13 @@ future declarative init-shim grant, not a reason to weaken the default.
 - Transient unit via the system manager (`systemd-run` semantics over D-Bus):
   `cix-run-<service>-<nonce>.service` in `cix-run.slice`. Foreground: stream journal, ctrl-C stops
   unit. `--detach` prints unit name; `cix ps` lists `cix-*` units.
+- Probe first, start once (CIP-115 review, 2027-01-01): before `cix run` or `cix debug` starts a
+  program, it starts the same sandbox around a command of its own that does nothing, with a
+  control process before and after it as the real unit has. What the probe cannot do is dropped
+  loudly (`warning: dropped …`), one part at a time, with the D13 degraded unit as the last step
+  under `--user`; the decision is cached per boot, systemd version and property set. Then the
+  program starts exactly once and its result is the run's: a failed unit is never started again,
+  because a unit can fail after its program ran.
 
 ### Spec v2 (decided 2026-07-28, after the nginx/postgres dogfood round)
 

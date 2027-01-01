@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 
 pub const PRIVATE_PIDS_PROBE_OVERRIDE: &str = "CIX_PRIVATE_PIDS_PROBE";
-pub const PRIVATE_DEVICES_PROBE_OVERRIDE: &str = "CIX_PRIVATE_DEVICES_PROBE";
 
 // This process-local cache avoids repeat manager probes; the key includes the
 // manager identity and version, so no capability result crosses managers.
@@ -33,11 +32,6 @@ impl Capability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCapabilities {
     pub private_pids_with_persistent_directories: Capability,
-    pub user_private_devices: Capability,
-    /// Whether the user manager can give a unit its private `/dev/shm` next to cix's `+`
-    /// cleanup. Where it cannot, systemd runs the main process but fails that cleanup, so
-    /// the unit fails after the program ran.
-    pub user_private_shm: Capability,
     pub unsupported_directives: BTreeMap<String, String>,
     pub systemd_version: u32,
     /// Whether systemd is built with `+BPF_FRAMEWORK`, which `SocketBindAllow=`/`Deny=` need.
@@ -48,8 +42,6 @@ impl HostCapabilities {
     pub fn all_supported() -> Self {
         Self {
             private_pids_with_persistent_directories: Capability::Supported,
-            user_private_devices: Capability::Supported,
-            user_private_shm: Capability::Supported,
             unsupported_directives: BTreeMap::new(),
             systemd_version: 257,
             bpf_framework: true,
@@ -61,21 +53,6 @@ impl HostCapabilities {
             private_pids_with_persistent_directories: Capability::Unsupported {
                 reason: reason.into(),
             },
-            user_private_devices: Capability::Supported,
-            user_private_shm: Capability::Supported,
-            unsupported_directives: BTreeMap::new(),
-            systemd_version: 257,
-            bpf_framework: true,
-        }
-    }
-
-    pub fn user_private_devices_unsupported(reason: impl Into<String>) -> Self {
-        Self {
-            private_pids_with_persistent_directories: Capability::Supported,
-            user_private_devices: Capability::Unsupported {
-                reason: reason.into(),
-            },
-            user_private_shm: Capability::Supported,
             unsupported_directives: BTreeMap::new(),
             systemd_version: 257,
             bpf_framework: true,
@@ -128,20 +105,8 @@ impl HostCapabilities {
         Ok(capabilities)
     }
 
-    pub fn probe_user() -> Result<Self> {
-        if let Some(capabilities) = user_capabilities_from_override(
-            env::var(PRIVATE_DEVICES_PROBE_OVERRIDE).ok().as_deref(),
-        )? {
-            return with_systemd_version(capabilities);
-        }
-
-        let mut capabilities = realize_user_private_devices_probe()?;
-        capabilities.user_private_shm = realize_user_private_shm_probe()?;
-        Ok(capabilities)
-    }
-
     pub fn probe_user_directives(properties: &[(String, String)]) -> Result<Self> {
-        let mut capabilities = with_systemd_version(Self::probe_user()?)?;
+        let mut capabilities = with_systemd_version(Self::all_supported())?;
         let key = format!(
             "uid:{}:systemd:{}",
             unsafe { libc::geteuid() },
@@ -197,19 +162,6 @@ fn capabilities_from_override(value: Option<&str>) -> Result<Option<HostCapabili
         )),
         Some(value) => bail!(
             "{PRIVATE_PIDS_PROBE_OVERRIDE} must be auto, supported, or unsupported, not {value:?}"
-        ),
-    }
-}
-
-fn user_capabilities_from_override(value: Option<&str>) -> Result<Option<HostCapabilities>> {
-    match value {
-        None | Some("") | Some("auto") => Ok(None),
-        Some("supported") => Ok(Some(HostCapabilities::all_supported())),
-        Some("unsupported") => Ok(Some(HostCapabilities::user_private_devices_unsupported(
-            format!("forced unsupported by {PRIVATE_DEVICES_PROBE_OVERRIDE}"),
-        ))),
-        Some(value) => bail!(
-            "{PRIVATE_DEVICES_PROBE_OVERRIDE} must be auto, supported, or unsupported, not {value:?}"
         ),
     }
 }
@@ -292,117 +244,6 @@ fn realize_private_pids_probe(version: u32) -> Result<HostCapabilities> {
         output.status,
         probe_failure.trim()
     )
-}
-
-fn realize_user_private_devices_probe() -> Result<HostCapabilities> {
-    let shell = probe_shell("user-manager PrivateDevices")?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_nanos();
-    let unit = format!(
-        "cix-private-devices-probe-{}-{nonce}.service",
-        std::process::id()
-    );
-    let output = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--quiet",
-            "--collect",
-            "--wait",
-            "--pipe",
-            "--service-type=exec",
-            "--unit",
-            &unit,
-            "--property",
-            "PrivateDevices=yes",
-            "--",
-            shell,
-            "-c",
-            "true",
-        ])
-        .output()
-        .context(
-            "failed to realize the user-manager PrivateDevices capability probe with systemd-run",
-        )?;
-
-    if output.status.success() {
-        return Ok(HostCapabilities::all_supported());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let probe_failure = format!("{stdout}\n{stderr}");
-    let lowered = probe_failure.to_ascii_lowercase();
-    if output.status.code() == Some(218)
-        || lowered.contains("privatedevices")
-        || lowered.contains("capabilities")
-        || lowered.contains("operation not permitted")
-        || lowered.contains("not supported")
-    {
-        return Ok(HostCapabilities::user_private_devices_unsupported(
-            "user manager failed the PrivateDevices=yes realization probe".to_owned(),
-        ));
-    }
-
-    bail!(
-        "user-manager PrivateDevices capability probe unit {unit} failed unexpectedly (status {}): {}",
-        output.status,
-        probe_failure.trim()
-    )
-}
-
-/// Runs the shape of a cix user unit: PrivateUsers, a tmpfs on /dev/shm, and the GC-root
-/// cleanup as an ExecStopPost=+ command, which runs outside PrivateUsers. systemd 262 on a user
-/// manager without mount rights starts the main process, then fails the cleanup at
-/// NAMESPACE, so only the unit's result shows it.
-fn realize_user_private_shm_probe() -> Result<Capability> {
-    let shell = probe_shell("user-manager private /dev/shm")?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_nanos();
-    let unit = format!(
-        "cix-private-shm-probe-{}-{nonce}.service",
-        std::process::id()
-    );
-    let output = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--quiet",
-            "--collect",
-            "--wait",
-            "--pipe",
-            "--service-type=oneshot",
-            "--unit",
-            &unit,
-            "--property",
-            "PrivateUsers=yes",
-            "--property",
-            "ProtectSystem=strict",
-            "--property",
-            "ProtectHome=yes",
-            "--property",
-            "PrivateTmp=yes",
-            "--property",
-            "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev",
-            "--property",
-            &format!("ExecStopPost=+{shell} -c true"),
-            "--",
-            shell,
-            "-c",
-            "true",
-        ])
-        .output()
-        .context(
-            "failed to realize the user-manager private /dev/shm capability probe with systemd-run",
-        )?;
-    if output.status.success() {
-        return Ok(Capability::Supported);
-    }
-    Ok(Capability::Unsupported {
-        reason: "the user manager fails a unit with a private /dev/shm after its program ran; this service shares the host's /dev/shm".into(),
-    })
 }
 
 fn verify_directives(properties: &[(String, String)]) -> Result<BTreeMap<String, String>> {
@@ -539,17 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn probe_override_injects_both_paths() {
+    fn probe_override_injects_the_private_pids_result() {
         assert_eq!(
             capabilities_from_override(Some("supported")).unwrap(),
             Some(HostCapabilities::all_supported())
-        );
-        let unsupported = user_capabilities_from_override(Some("unsupported"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            unsupported.user_private_devices.unsupported_reason(),
-            Some("forced unsupported by CIX_PRIVATE_DEVICES_PROBE")
         );
         let unsupported = capabilities_from_override(Some("unsupported"))
             .unwrap()
@@ -565,10 +399,6 @@ mod tests {
     #[test]
     fn probe_override_rejects_unknown_values() {
         assert!(capabilities_from_override(Some("maybe"))
-            .unwrap_err()
-            .to_string()
-            .contains("must be auto, supported, or unsupported"));
-        assert!(user_capabilities_from_override(Some("maybe"))
             .unwrap_err()
             .to_string()
             .contains("must be auto, supported, or unsupported"));

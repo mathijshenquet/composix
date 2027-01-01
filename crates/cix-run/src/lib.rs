@@ -17,6 +17,7 @@
 //! - `ipc`: owns shared-memory and System V IPC projection.
 //! - `manager`: owns persistent units, listeners, GC roots, and journal control.
 //! - `network`: owns network sandbox projection.
+//! - `preflight`: probes a unit's sandbox with a harmless command before the one real start.
 //! - `probe`: owns readiness and liveness probe execution.
 //! - `refusals`: observes refused socket binds live via BPF.
 //! - `runtime`: validates run options and conducts service selection.
@@ -38,6 +39,7 @@ mod health;
 mod ipc;
 mod manager;
 pub mod network;
+mod preflight;
 pub mod probe;
 pub mod refusals;
 pub mod runtime;
