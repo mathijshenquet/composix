@@ -414,10 +414,17 @@ pub(crate) fn hook(
 /// systemd 261 runs a `+` command in the unit's mount namespace, though without its
 /// other restrictions: there a hook sees the unit's `/var/lib`, not the host's, and so no
 /// record. It joins the mount namespace of PID 1 first; it is still one thread then, as
-/// `setns` needs.
+/// `setns` needs. A pidfd reaches PID 1 where `/proc/1` is hidden: in a closed root, and
+/// under ProtectProc. The program of the unit gets EPERM from the same setns.
 fn enter_host_mounts() -> Result<()> {
-    use std::os::fd::AsRawFd;
-    let host = fs::File::open("/proc/1/ns/mnt").context("opening the mount namespace of PID 1")?;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pidfd_open takes two integers and returns a new descriptor or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, 1, 0) };
+    if pidfd < 0 {
+        return Err(std::io::Error::last_os_error()).context("opening PID 1 as a pidfd");
+    }
+    // SAFETY: the descriptor is new and owned by nobody else.
+    let host = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
     // SAFETY: setns only reads the descriptor, which stays open for the call.
     if unsafe { libc::setns(host.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
         return Err(std::io::Error::last_os_error())

@@ -107,10 +107,12 @@ let
   # A handover program (CIP-116) that logs `<time> <instance> <VERSION> <event>`
   # to its state. The test gives every sign: a candidate warms up until the
   # test writes `warm-<version>`, and an old instance with LINGER stays until
-  # `leave-<version>`; `hog-<instance>` makes it eat memory.
+  # `leave-<version>`; `hog-<instance>` makes it eat memory. It logs what setns
+  # to PID 1's mount namespace gives it, which must be EPERM.
   lease = pkgs.runCommand "handover-lease" { } ''
     mkdir -p "$out/opt/lease"
     cat > "$out/opt/lease/lease.py" <<'PY'
+    import errno
     import fcntl
     import os
     import signal
@@ -157,6 +159,12 @@ let
     # With IGNORE_TERM it acts as process 1 without a handler does: the stop signal does nothing.
     signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ["IGNORE_TERM"] else stop)
     log("starts " + role)
+    # The route of cix's hooks to the host must stay closed to the program.
+    try:
+        os.setns(os.pidfd_open(1), os.CLONE_NEWNS)
+        log("joins the host's mounts")
+    except OSError as error:
+        log("host mounts " + errno.errorcode[error.errno])
     lease = open(f"{STATE}/lease", "a")
     asked = f"{STATE}/asked"
     if role == "candidate":
