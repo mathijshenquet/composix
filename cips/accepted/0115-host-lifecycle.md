@@ -68,6 +68,9 @@ P1 to P5 block even a trial with one listener that holds no key.
 - "Up" means: with `READINESS`, it passed. Without, the service ran for longer
   than one restart delay and did not restart. Waiting for a restart is a
   failure.
+- An `up` or `rollback` that succeeds has started every unit of its
+  generation, also one the operator had stopped with `systemctl`. After a
+  failed one, such a unit stays down.
 - cix records an open change before it touches the first link. The next command
   that gets the lock repairs what a killed one left behind. `active` is the
   only truth; `rollback` goes to the version before `active`.
@@ -212,3 +215,4 @@ Adopted 2027-01-01 (Mathijs), as recommended:
   recorded, no burst limit by default, no exception for a resolver on loopback.
 - 2027-01-01: amended by [CIP-117](0117-fewer-new-commands.md) (`activate` is internal),
   [CIP-118](0118-network-reach.md) and [CIP-119](0119-host-lifecycle-details.md).
+- 2027-01-01: §3.2 says what `up` does with a service the operator had stopped.
