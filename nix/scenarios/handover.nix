@@ -241,7 +241,7 @@ scenario.nodeWith {
       lines = machine.succeed(f"sort -n {state(composite, service)}/log").splitlines()
       for line in lines:
           _, who, _, event = line.split(" ", 3)
-          if who == "-":
+          if who == "test":
               if event == "boot" or event == "killed " + str(holder):
                   holder = None
           elif event == "active":
