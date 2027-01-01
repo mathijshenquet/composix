@@ -108,10 +108,14 @@ out.
   pod.
 - One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
   libraries do that. Such a service has to declare a UDP port.
-- A refused bind must be visible in the journal, with the unit, the protocol
-  and the port. systemd logs nothing: the program only gets `EPERM`, and one
-  that merely probes an address then drops it in silence. How to report it
-  (probably a small BPF program beside systemd's own) is part of the build.
+- The operator can open loopback too, with `"loopback": true` on a service in
+  compose. Whether the resolver lives on loopback is a fact of the host, and
+  the maker of the item cannot know it.
+- A refused bind is silent: the program only gets `EPERM`, and systemd logs
+  nothing. `cix ps` shows which ports a service may bind. `cix refusals` shows
+  refused binds live, with the unit, the protocol and the port, for as long as
+  it runs. Always watching would need a permanent root process that hooks a
+  kernel function without a stable interface, so cix does not do that.
 
 ### 3.5 Limits are operator policy, in compose
 
@@ -191,6 +195,8 @@ Adopted 2027-01-01 (Mathijs), as recommended:
 3. `egress` outside a pod closes loopback; `CLAIM loopback` opens it.
 4. This goes before the epoch sweep. The name stays `cix`,
    so unit names are settled and the rename is off.
+5. The operator may open loopback in compose (same day).
+6. Refused binds are watched on demand, not always (same day).
 
 ## Changelog
 
