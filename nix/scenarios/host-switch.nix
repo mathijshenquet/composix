@@ -50,14 +50,23 @@ scenario.nodeWith {
   assert since() == started
   machine.succeed("curl --max-time 5 --fail --silent http://127.0.0.1:18080/ | grep -Fx v1:PONG")
 
+  # FRONTIER (CIP-115 §3.7, mutableUsers = false): the switch drops the groups
+  # that systemd-sysusers created from /etc/group but leaves them in /etc/gshadow.
+  # What runs keeps running; a restart fails at step GROUP, and cix cannot create
+  # the groups again, because systemd-sysusers refuses the stale gshadow entry.
+  assert present == []
   status, output = machine.execute("systemctl restart cix-switch-api.service cix-switch-db.service 2>&1")
   print("REPORT restart without the groups: exit " + str(status) + " :: " + output.strip())
+  assert status != 0
   report("after restarting the services")
-  print("REPORT api journal :: " + machine.execute("journalctl -u cix-switch-api.service -n 5 --no-pager")[1].replace("\n", " | "))
-
-  machine.succeed("systemctl restart cix-boot.service")
-  present_after = report("after cix-boot.service ran again")
-  assert present_after == groups
-  machine.succeed("systemctl restart cix-switch-api.service cix-switch-db.service")
-  machine.wait_until_succeeds("curl --max-time 5 --fail --silent http://127.0.0.1:18080/ | grep -Fx v1:PONG")
+  journal = machine.succeed("journalctl -u cix-switch-api.service -n 5 --no-pager")
+  print("REPORT api journal :: " + journal.replace("\n", " | "))
+  assert "Failed at step GROUP" in journal
+  for group in groups:
+      machine.succeed("grep -q '^" + group + ":' /etc/gshadow")
+  status, output = machine.execute("systemctl restart cix-boot.service 2>&1")
+  boot_log = machine.succeed("journalctl -u cix-boot.service -n 5 --no-pager")
+  print("REPORT cix-boot.service again: exit " + str(status) + " :: " + boot_log.replace("\n", " | "))
+  assert status != 0 and "already exists" in boot_log
+  report("after cix-boot.service ran again")
 ''
