@@ -28,6 +28,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivatePIDs=yes
+ProtectProc=invisible
 PrivateDevices=yes
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes

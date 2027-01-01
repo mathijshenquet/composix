@@ -633,6 +633,9 @@ capabilities in a user namespace, where `CAP_NET_BIND_SERVICE` cannot authorize 
 host network namespace. Use an unprivileged port or declare a named `LISTENER` so systemd owns
 the privileged socket; cix rejects the ineffective direct-capability combination at compile time.
 
+A service keeps its user, and so its files, when it moves into a closed root or out of it. The
+choice belongs to one `cix up`: one without the flag opens the root again.
+
 There is no raw-host opt-out. Host data, shared surfaces, devices, and network egress enter only
 through their declared directory/materialization/claim channels. `--user --closed-root` attempts
 the same filesystem world for dev/prod parity and uses the existing loud D13 degradation when a

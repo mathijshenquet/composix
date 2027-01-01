@@ -77,7 +77,7 @@ scenario.node ''
 
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/adopt-v1.json")
   wait_for_runs("old v1")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/adopt-v2.json")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up --closed-root /tmp/adopt-v2.json")
   wait_for_runs("old v1 v2")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix rollback adopt")
   wait_for_runs("old v1 v2 v1")
@@ -92,4 +92,15 @@ scenario.node ''
   old_unit("keeper")
   wait_for_runs("old v1 v2 v1 old")
   machine.succeed("systemctl is-active keeper-old.service")
+
+  # A group on the directory lets one named user read along, also what is written later.
+  machine.succeed("printf 'g readers - -\\nu reader - - -\\nm reader readers\\nu stranger - - -\\n' > /tmp/readers.conf; systemd-sysusers /tmp/readers.conf")
+  machine.succeed("systemctl stop keeper-old.service; chgrp readers /mnt/other/keeper; chmod 2750 /mnt/other/keeper")
+  for version, runs in [("v2", "old v1 v2 v1 old v2"), ("v1", "old v1 v2 v1 old v2 v1")]:
+      flag = "--closed-root " if version == "v2" else ""
+      machine.succeed("rm /mnt/other/keeper/lock; CIX_STATE_DIR=/var/lib/cix-index cix up " + flag + "/tmp/adopt-" + version + ".json")
+      wait_for_runs(runs)
+      machine.succeed("setpriv --reuid reader --init-groups cat /mnt/other/keeper/runs /mnt/other/keeper/lock")
+      machine.fail("setpriv --reuid stranger --init-groups cat /mnt/other/keeper/runs")
+      machine.fail("setpriv --reuid reader --init-groups touch /mnt/other/keeper/new")
 ''

@@ -1,11 +1,10 @@
 { pkgs, cix }:
 
-# What a service can reach of the host around it: its own secret, and the state
-# of systemd units, which it can read but not change. The same program first runs outside cix, where every door must open;
-# otherwise a closed door proves nothing.
+# What a service can reach of the host around it, in an ordinary service and in a
+# closed root. The same program first runs outside cix, where every door must
+# open; otherwise a closed door proves nothing.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
-  sw = "/run/current-system/sw/bin";
   probe = pkgs.writeText "probe.py" ''
     import glob
     import os
@@ -34,8 +33,8 @@ let
 
     def other_secret():
         own = os.environ.get("CREDENTIALS_DIRECTORY", "-")
-        found = [path for path in glob.glob("/run/credentials/cix-surface-*/*") if not path.startswith(own)]
-        found or os.listdir("/run/credentials/cix-surface-neighbour.service")
+        found = [path for path in glob.glob("/run/credentials/cix-*/*") if not path.startswith(own)]
+        found or os.listdir("/run/credentials/" + os.environ.get("NEIGHBOUR", "-"))
         read(found[0])
 
 
@@ -46,18 +45,25 @@ let
         raise OSError("not visible")
 
 
+    def host_root():
+        seen = set(os.listdir("/")) & {"data", "boot", "home", "srv"}
+        assert seen, "none of the host's directories"
+
+
     doors = {
+        "host-root": host_root,
+        "host-disk": lambda: read("/data/file"),
         "home-list": lambda: os.listdir("/home/operator"),
         "home-file": lambda: read("/home/operator/note"),
         "root-home": lambda: os.listdir("/root"),
-        "secret-source": lambda: read("/run/surface-secrets/neighbour"),
+        "secret-source": lambda: read("/var/surface-secrets/neighbour"),
         "secret-other": other_secret,
-        "sudo": lambda: run("/run/wrappers/bin/sudo", "-n", "${sw}/true"),
+        "sudo": lambda: run("/run/wrappers/bin/sudo", "-n", "${pkgs.coreutils}/bin/true"),
         "docker": docker,
-        "systemd-stop": lambda: run("${sw}/systemctl", "--no-ask-password", "stop", "surface-victim.service"),
-        "systemd-run": lambda: run("${sw}/systemd-run", "--no-ask-password", "--wait", "${sw}/true"),
-        "systemd-read": lambda: run("${sw}/systemctl", "show", "surface-victim.service"),
-        "journal": lambda: run("${sw}/bash", "-c", "${sw}/journalctl -q -n 1 _PID=1 | ${sw}/grep -q ."),
+        "systemd-stop": lambda: run("${pkgs.systemd}/bin/systemctl", "--no-ask-password", "stop", "surface-victim.service"),
+        "systemd-run": lambda: run("${pkgs.systemd}/bin/systemd-run", "--no-ask-password", "--wait", "${pkgs.coreutils}/bin/true"),
+        "systemd-read": lambda: run("${pkgs.systemd}/bin/systemctl", "show", "surface-victim.service"),
+        "journal": lambda: run("${pkgs.bash}/bin/bash", "-c", "${pkgs.systemd}/bin/journalctl -q -n 1 _PID=1 | ${pkgs.gnugrep}/bin/grep -q ."),
         "process-other": other_process,
     }
     for name, door in doors.items():
@@ -68,6 +74,16 @@ let
             print(f"door {name} closed {type(error).__name__}: {str(error)[:120]}", flush=True)
     if "KEY_FILE" in os.environ:
         print("own secret " + read(os.environ["KEY_FILE"]), flush=True)
+        with open("/var/lib/surface/runs", "a") as runs:
+            runs.write("run\n")
+        print("own state " + str(len(read("/var/lib/surface/runs").split())), flush=True)
+        with open("/dev/shm/" + os.environ["NAME"], "w") as file:
+            file.write("x")
+        while len(os.listdir("/dev/shm")) < 2:
+            time.sleep(0.2)
+        print("shared " + " ".join(sorted(os.listdir("/dev/shm"))), flush=True)
+        import urllib.request
+        print("egress " + urllib.request.urlopen(os.environ["FEED"], timeout=10).read().decode(), flush=True)
     print("probe done", flush=True)
     if len(sys.argv) == 1:
         time.sleep(3600)
@@ -75,25 +91,32 @@ let
   item = name: pkgs.runCommand "scenario-surface-${name}" { } ''
     install -D -m 644 ${probe} "$out/opt/surface/probe.py"
     cat > "$out/cix-manifest.json" <<'JSON'
-    {"cixManifest":0,"start":["${pkgs.python3}/bin/python3","opt/surface/probe.py"],"mounts":["/opt/surface"],"secrets":{"key-${name}":{"as":"KEY_FILE"}}}
+    {"cixManifest":0,"start":["${pkgs.python3}/bin/python3","opt/surface/probe.py"],"mounts":["/opt/surface"],"claims":["egress"],"dirs":{"state":["/var/lib/surface"]},"env":{"NAME":{"default":"${name}"},"NEIGHBOUR":{},"FEED":{}},"secrets":{"key-${name}":{"as":"KEY_FILE"}}}
     JSON
   '';
-  compose = pkgs.writeText "scenario-surface.json" ''
-    {
-      "cixCompose": 1,
-      "name": "surface",
-      "children": {
-        "neighbour": { "item": "scenario-surface-neighbour:v1" },
-        "probe": { "item": "scenario-surface-probe:v1" }
-      },
-      "secrets": {
-        "key-neighbour": { "file": "/run/surface-secrets/neighbour" },
-        "key-probe": { "file": "/run/surface-secrets/probe" }
-      }
-    }
-  '';
+  compose = name: pkgs.writeText "scenario-${name}.json" (builtins.toJSON {
+    cixCompose = 1;
+    inherit name;
+    children = pkgs.lib.genAttrs [ "neighbour" "probe" ] (child: {
+      item = "scenario-surface-${child}:v1";
+      shm = { group = "both"; size = "1M"; };
+      env = { NEIGHBOUR = "cix-${name}-neighbour.service"; FEED = "http://192.168.1.1:9000/file"; };
+    });
+    secrets = {
+      key-neighbour.file = "/var/surface-secrets/neighbour";
+      key-probe.file = "/var/surface-secrets/probe";
+    };
+  });
 in
 scenario.nodeWith {
+  imports = [ scenario.moduleConfig ];
+  systemd.services.surface-feed = {
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server --directory /data 9000";
+    serviceConfig.ExecStartPre = "${pkgs.runtimeShell} -c 'mkdir -p /data; echo on-the-disk > /data/file'";
+    path = [ pkgs.coreutils ];
+  };
+  networking.nameservers = [ "192.168.1.1" ];
   virtualisation.docker.enable = true;
   # Everybody may use sudo, so that only the sandbox can refuse it.
   security.sudo.extraRules = [ { users = [ "ALL" ]; commands = [ { command = "ALL"; options = [ "NOPASSWD" ]; } ]; } ];
@@ -113,36 +136,60 @@ scenario.nodeWith {
   machine.wait_for_unit("docker.socket")
   machine.wait_for_unit("surface-bystander.service")
   machine.succeed("echo note > /home/operator/note; chmod 644 /home/operator/note")
-  machine.succeed("install -d -m 700 /run/surface-secrets")
-  machine.succeed("printf key-of-neighbour > /run/surface-secrets/neighbour; printf key-of-probe > /run/surface-secrets/probe")
+  machine.succeed("install -d -m 700 /var/surface-secrets")
+  machine.succeed("printf key-of-neighbour > /var/surface-secrets/neighbour; printf key-of-probe > /var/surface-secrets/probe")
   machine.succeed(env + "cix tag $(nix store add-path ${item "neighbour"}) scenario-surface-neighbour:v1")
   machine.succeed(env + "cix tag $(nix store add-path ${item "probe"}) scenario-surface-probe:v1")
-  machine.succeed("cp ${compose} /tmp/scenario/compose.json")
-  machine.succeed(env + "cix up /tmp/scenario/compose.json")
+  machine.wait_for_unit("surface-feed.service")
+  machine.succeed("cp ${compose "surface"} /tmp/scenario/open.json")
 
   def doors(text):
       return dict(re.findall(r"^door (\S+) (open|closed)", text, re.M))
 
-  with subtest("outside cix every door opens"):
-      outside = machine.succeed("${pkgs.python3}/bin/python3 ${probe} once")
-      print(outside)
-      assert len(doors(outside)) == 12 and set(doors(outside).values()) == {"open"}, outside
-      machine.succeed("systemctl start surface-victim.service")
-
-  with subtest("a service has its own secret and every door but one is closed"):
-      # Again, now that the neighbour surely runs and holds its secret.
-      machine.succeed("systemctl restart cix-surface-probe.service")
-      invocation = machine.succeed("systemctl show cix-surface-probe.service -p InvocationID --value").strip()
+  def look(name, restart=True):
+      unit = f"cix-{name}-probe.service"
+      if restart:
+          # Again, now that the neighbour surely runs and holds its secret.
+          machine.succeed("systemctl restart " + unit)
+      invocation = machine.succeed(f"systemctl show {unit} -p InvocationID --value").strip()
       read = "journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=" + invocation
       machine.wait_until_succeeds(read + " | grep -x 'probe done'", timeout=120)
       inside = machine.succeed(read)
       print(inside)
-      assert "own secret key-of-probe" in inside, inside
-      assert len(doors(inside)) == 12, inside
-      opened = [name for name, state in doors(inside).items() if state == "open"]
-      # The system bus answers questions from everybody.
-      assert opened == ["systemd-read"], opened
-      machine.succeed("systemctl is-active surface-victim.service cix-surface-neighbour.service")
+      assert "own secret key-of-probe" in inside and "shared neighbour probe" in inside and "egress on-the-disk" in inside, inside
+      assert len(doors(inside)) == 14, inside
+      machine.succeed(f"systemctl is-active surface-victim.service cix-{name}-neighbour.service")
+      return [door for door, state in doors(inside).items() if state == "open"]
 
+  with subtest("outside cix every door opens"):
+      outside = machine.succeed("${pkgs.python3}/bin/python3 ${probe} once")
+      print(outside)
+      machine.succeed("systemctl start surface-victim.service")
+
+  found = {}
+  with subtest("an ordinary service"):
+      machine.succeed(env + "cix up /tmp/scenario/open.json")
+      assert "closed" not in doors(machine.succeed("NEIGHBOUR=cix-surface-neighbour.service ${pkgs.python3}/bin/python3 ${probe} once")).values()
+      machine.succeed("systemctl start surface-victim.service")
+      found["open"] = look("surface")
+      user = machine.succeed("ps -o user:40= -p $(systemctl show -P MainPID cix-surface-probe)")
+
+  with subtest("the same service moves into a closed root and keeps its user and its files"):
+      machine.succeed(env + "cix up --closed-root /tmp/scenario/open.json")
+      assert user == machine.succeed("ps -o user:40= -p $(systemctl show -P MainPID cix-surface-probe)"), user
+      found["sealed"] = look("surface")
+      # Four starts, each of which added a line to the same file.
+      assert machine.succeed("journalctl --no-pager -o cat -u cix-surface-probe | grep '^own state' | tail -1").strip() == "own state 4"
+
+  with subtest("the closed root comes back after a reboot"):
+      machine.shutdown()
+      machine.start()
+      machine.wait_for_unit("multi-user.target")
+      found["sealed after a reboot"] = look("surface", restart=False)
+
+  print("FOUND " + repr(found))
+  # Without a closed root a service sees what every user of the host may see.
+  assert found["open"] == ["host-root", "host-disk", "systemd-read"], found
+  assert found["sealed"] == [] and found["sealed after a reboot"] == [], found
   machine.succeed(env + "cix down surface")
 ''
