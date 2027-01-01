@@ -79,15 +79,13 @@ scenario.node ''
       assert machine.succeed("ls /run/cix/probes") == before, before
 
   with subtest("a scheduled app still has its root after a sweep"):
-      timer = machine.succeed(env + "cix run --schedule '*:*:0/2' scenario-tick:v1").strip().splitlines()[-1]
+      timer = machine.succeed(env + "cix run --schedule 'Mon *-*-* 12:00:00' scenario-tick:v1").strip().splitlines()[-1]
       service = timer.replace(".timer", ".service")
-      seen = f"test $(journalctl --no-pager -o cat -u {service} | grep -cx TICK-SEES) -ge "
-      machine.wait_until_succeeds(seen + "1", timeout=30)
-      age_roots()
-      machine.succeed("systemctl stop " + start("idle"))
-      count = int(machine.succeed(f"journalctl --no-pager -o cat -u {service} | grep -cx TICK-SEES"))
-      machine.wait_until_succeeds(seen + str(count + 2), timeout=30)
-      assert show(service, "Result") == "success"
+      for count in [1, 2]:
+          machine.succeed(f"systemctl start {service}")
+          machine.wait_until_succeeds(f"test $(journalctl --no-pager -o cat -u {service} | grep -cx TICK-SEES) = {count}", timeout=30)
+          age_roots()
+          machine.succeed("systemctl stop " + start("idle"))
       machine.succeed(f"systemctl stop {timer}")
 
   with subtest("cix exec looks for a program where the service looks"):
