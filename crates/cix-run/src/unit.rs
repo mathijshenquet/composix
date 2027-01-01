@@ -702,6 +702,24 @@ fn apply_host_capabilities(
         }
     }
 
+    if mode == UnitMode::UserFull {
+        if let Some(reason) = capabilities.user_private_shm.unsupported_reason() {
+            let private_shm = |name: &str, value: &str| {
+                name == "TemporaryFileSystem" && value.starts_with("/dev/shm:")
+            };
+            for (name, value) in properties
+                .iter()
+                .filter(|(name, value)| private_shm(name, value))
+            {
+                degradations.push(UnitDegradation {
+                    property: format!("{name}={value}"),
+                    reason: reason.into(),
+                });
+            }
+            properties.retain(|(name, value)| !private_shm(name, value));
+        }
+    }
+
     for (name, minimum, needs_bpf_framework, consequence) in ISOLATION_DIRECTIVES {
         let reason = if capabilities.systemd_version < *minimum {
             format!(

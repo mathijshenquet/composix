@@ -100,7 +100,9 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
     if !options.user {
         let name = debug_name(&target.name);
         let result = run_attempt(name.clone(), false, &definition, interactive)?;
+        // A command that ran is never run again; only a failed setup is retried.
         if result.status.success()
+            || result.main_started == Some(true)
             || !namespace_failure(&anyhow!(
                 "debug unit {name} failed: {}",
                 result.stderr.trim()
@@ -121,9 +123,10 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
         );
     }
 
-    let (status, error) = failed_attempt(debug_name(&target.name), true, &definition, interactive)?;
-    if status.success() {
-        return Ok(());
+    let (status, error, started) =
+        failed_attempt(debug_name(&target.name), true, &definition, interactive)?;
+    if status.success() || started == Some(true) {
+        return finish(status);
     }
     if capability_failure(&error) {
         eprintln!("warning: user manager rejected capability controls ({error:#})");
@@ -131,14 +134,14 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
             "warning: retrying after dropping AmbientCapabilities, CapabilityBoundingSet, ProtectKernelModules, ProtectKernelLogs, and PrivateDevices"
         );
         let without_capabilities = without_user_capability_controls(&definition);
-        let (retry_status, retry_error) = failed_attempt(
+        let (retry_status, retry_error, retry_started) = failed_attempt(
             debug_name(&target.name),
             true,
             &without_capabilities,
             interactive,
         )?;
-        if retry_status.success() {
-            return Ok(());
+        if retry_status.success() || retry_started == Some(true) {
+            return finish(retry_status);
         }
         if !namespace_failure(&retry_error) {
             return finish(retry_status);
@@ -214,14 +217,14 @@ fn failed_attempt(
     user: bool,
     definition: &UnitDefinition,
     interactive: bool,
-) -> Result<(ExitStatus, anyhow::Error)> {
+) -> Result<(ExitStatus, anyhow::Error, Option<bool>)> {
     let result = run_attempt(name.clone(), user, definition, interactive)?;
     let error = with_unit_diagnostics(
         anyhow!("debug unit {name} failed: {}", result.stderr.trim()),
         &name,
         user,
     );
-    Ok((result.status, error))
+    Ok((result.status, error, result.main_started))
 }
 
 fn finish(status: ExitStatus) -> Result<()> {

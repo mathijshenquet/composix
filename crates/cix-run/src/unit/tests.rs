@@ -483,6 +483,47 @@ fn unsupported_user_host_drops_private_devices_once() {
 }
 
 #[test]
+fn a_user_host_that_fails_private_shm_drops_only_the_shm_tmpfs() {
+    let (spec, config) = fixture();
+    let mut capabilities = HostCapabilities::all_supported();
+    capabilities.user_private_shm = crate::capabilities::Capability::Unsupported {
+        reason: "synthetic private /dev/shm failure".into(),
+    };
+    let compiled = compile_unit_for_host(
+        Path::new("/nix/store/00000000000000000000000000000000-web"),
+        "web",
+        service(&spec),
+        &config,
+        UnitMode::UserFull,
+        &UnitCompileOptions::cix_run("web"),
+        &capabilities,
+    )
+    .unwrap();
+
+    assert!(!compiled.text.contains("TemporaryFileSystem=/dev/shm"));
+    assert!(compiled.text.contains("PrivateIPC=yes"));
+    assert_eq!(
+        compiled.degradations,
+        vec![UnitDegradation {
+            property: "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev".into(),
+            reason: "synthetic private /dev/shm failure".into(),
+        }]
+    );
+
+    let system = compile_unit_for_host(
+        Path::new("/nix/store/00000000000000000000000000000000-web"),
+        "web",
+        service(&spec),
+        &config,
+        UnitMode::System,
+        &UnitCompileOptions::cix_run("web"),
+        &capabilities,
+    )
+    .unwrap();
+    assert!(system.text.contains("TemporaryFileSystem=/dev/shm"));
+}
+
+#[test]
 fn verify_rejection_drops_only_its_directive() {
     let (spec, config) = fixture();
     let mut capabilities = HostCapabilities::all_supported();
