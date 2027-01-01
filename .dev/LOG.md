@@ -1,5 +1,33 @@
 # composix work log
 
+## 2027-01-01 evening (CIP-115 on main; CIP-116 in PR 8)
+
+- **Merged**: PR 1 activation (units in /run, `active`, journal, repair, boot),
+  PR 3 units (restart, egress, limits, shared memory, probe first), PR 5
+  refusals service, PR 6 data on another disk, PR 4 the guide for a real host.
+  `70c6ec16` is the first commit with all of it: 43 flake checks exit 0 here,
+  380 workspace tests pass on the same Rust code, CI green.
+- **Decided** (Mathijs): CIP-115 to CIP-119. `cix rollback` replaces
+  `handover abort`, `activate` is internal, `prune` stays. Small rules added to
+  CIP-116 §3.4 by the orchestrator: no `handover` with a LISTENER, several
+  services hand over each on their own, without `within` the READINESS limit.
+- **CI** runs the flake checks on four machines: about 11 min, was 28.
+- **Lessons**. A test service that dies by design must die on a sign from the
+  test: main went red because `cix up` was still looking on a slow machine.
+  Look at main's own CI before the next merge, not only at the PR's. The test
+  VM drops PrivatePIDs for a DynamicUser with a StateDirectory; use a static
+  `identity` in a scenario that must cover it.
+- **Open with Mathijs**: close the system bus for services by default (a
+  service can now read, not change, the state of units); delete four old
+  Actions runs; from before: 0.1 scope, naming table, k8s wave, ribbon trio,
+  tour read.
+- **Open for agents**: CIP-116 (PR 8): an overlap after READY, handover.nix,
+  retire, `--stop-first`. Then CIP-115 stage 2: a socket for an operator group,
+  `cix ps` as JSON, latency measurement. CIP-118: pod range closed for `egress`
+  in a pod. CIP-119: groups in /run/userdb. Small: `pod_resolver_source` in
+  compose `runtime.rs` doubles cix-run `network.rs`; the "transaction is
+  destructive" race with `cix-run.slice`.
+
 ## 2027-01-01 (new orchestrator; host-lifecycle and blue-green drafts; review after five idle months)
 
 - **Two drafts**, `host-lifecycle` and `blue-green`: what cix needs to run
