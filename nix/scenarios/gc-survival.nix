@@ -24,4 +24,14 @@ scenario.node ''
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix index history scenario-api > /tmp/scenario/history-after")
   machine.succeed("test -s /tmp/scenario/history-after")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down gc")
+
+  with subtest("a service restarts after the cix that made its unit was replaced"):
+      machine.succeed("mkdir -p /tmp/old/bin; cp ${cix}/bin/.cix-wrapped /tmp/old/bin/cix")
+      old = machine.succeed("nix store add-path --name cix-old /tmp/old").strip()
+      machine.succeed(f"CIX_STATE_DIR=/var/lib/cix-index {old}/bin/cix up --closed-root /tmp/scenario/compose.json")
+      machine.succeed(f"grep -rF {old}/bin/cix $(readlink -f /nix/var/nix/profiles/cix-compose-gc)/units")
+      machine.succeed("nix-collect-garbage")
+      machine.succeed("systemctl restart cix-gc-api.service")
+      machine.wait_until_succeeds("curl --max-time 5 --fail --silent http://127.0.0.1:18084/ | grep PONG", timeout=60)
+      machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down gc")
 ''
