@@ -187,8 +187,10 @@ Change one setting. Only the service that changed restarts:
 $ systemctl show -P MainPID cix-weather-station > /tmp/station.pid
 $ jq '.children.alerts.env.LIMIT = "10"' compose.json > next.json && mv next.json compose.json
 $ cix up compose.json > /dev/null
-$ [ $(cat /tmp/station.pid) = $(systemctl show -P MainPID cix-weather-station) ] && echo "station was left alone"
-station was left alone
+$ systemctl is-active cix-weather-station; \
+  [ $(cat /tmp/station.pid) = $(systemctl show -P MainPID cix-weather-station) ] && echo "the same process"
+active
+the same process
 $ sleep 2; sort -u /var/lib/cix-weather-alerts/alerts/sent
 wind 12 is over 10
 ```
@@ -241,7 +243,7 @@ $ cix down weather > /dev/null
 $ sudo reboot
 $ sleep 5; systemctl is-active cix-weather-station
 inactive
-[exit 3]
+[exit 4]
 ```
 
 Its data is still there for the next `cix up`:
