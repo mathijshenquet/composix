@@ -344,7 +344,13 @@ pub(crate) fn transition(
     instances::refuse_overlap(name)?;
     // Without a candidate no READY can change a record any more, so a handover that
     // finished while this run waited for the lock is committed before it builds on it.
-    complete(layout, name)?;
+    // An activation goes on without that: it returns to active, and commits nothing.
+    if let Err(error) = complete(layout, name) {
+        if mode == Mode::Transaction {
+            return Err(error);
+        }
+        eprintln!("warning: could not tell whether {name} completed a handover: {error:#}");
+    }
     if mode == Mode::Activate
         && read_journal(layout, name)?.is_none()
         && linked(layout, name)?
@@ -432,6 +438,8 @@ fn refuse_restarts_under_instances(
     manifest: &Manifest,
     rotated: &BTreeSet<String>,
 ) -> Result<()> {
+    // A record that cannot be read fails an up before anything changes.
+    instances::records(name)?;
     let mut generations = read_journal(layout, name)?
         .map(|journal| journal.generations)
         .unwrap_or_default();
@@ -756,6 +764,21 @@ fn converge(
         }
         Ok(())
     })??;
+    if !plan.unreadable.is_empty() {
+        bail!(
+            "the instances of {} did not start, and the rest did: {}",
+            plan.unreadable
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            plan.unreadable
+                .values()
+                .map(|error| format!("{error:#}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
     Ok(plan.handovers)
 }
 
