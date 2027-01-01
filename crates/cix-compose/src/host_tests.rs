@@ -368,6 +368,49 @@ fn an_up_whose_commit_fails_stays_at_active() {
 
 #[test]
 #[ignore = "a host test: scripts/host-tests.sh"]
+fn an_up_whose_commit_fails_after_active_moved_commits_nothing_older() {
+    reset();
+    let version = |n: u32, text: &str| {
+        generation(
+            n,
+            &[
+                (BLUE, "instance", SERVICE, "same"),
+                (GREEN, "instance", SERVICE, "same"),
+                ("cix-w-x.service", "service", "x", text),
+            ],
+        )
+    };
+    let (one, two) = (version(1, "one"), version(2, "two"));
+    active(&one, &[&one]);
+    linked(&one, &[BLUE, "cix-w-x.service"]);
+    running(&[("blue", true)]);
+    unit_state("cix-w-x.service", "ActiveState=active\n");
+    instances::write_record(COMPOSITE, SERVICE, &place("blue", None, &[("blue", &one)])).unwrap();
+    {
+        let _composite = Lock::composite(COMPOSITE).unwrap();
+        let host = host_lock();
+        // The disk is full at the second sync of the commit, after active moved to two.
+        fs::write("/run/cix-compose/fail-sync", "1").unwrap();
+        let _ = activation::transition(
+            &Layout::system(),
+            &host,
+            COMPOSITE,
+            &two,
+            &BTreeSet::new(),
+            Mode::Transaction,
+            &[one.clone(), two.clone()],
+            || Ok(()),
+        );
+    }
+    // The release of the lock completes from the records: they must not take it back to one.
+    let active = host::active_generation(COMPOSITE).unwrap().unwrap();
+    let linked = fs::read_link("/run/systemd/system/cix-w-x.service").unwrap();
+    assert_eq!(linked, active.join("units/cix-w-x.service"));
+    assert_eq!(record().generation["blue"], active);
+}
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
 fn a_rollback_that_meets_ready_goes_back_one_version() {
     reset();
     let (one, two, three) = three();
