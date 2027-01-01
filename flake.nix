@@ -79,6 +79,9 @@
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.coreutils pkgs.nix pkgs.strace ]} \
             --set CIX_RUNTIME_HELPER "$out/bin/cix" \
             --set CIX_REFUSALS_BPF "$out/share/cix/refusals.bpf.o"
+          mkdir -p "$out/libexec/cix"
+          ${pkgs.musl.dev}/bin/musl-gcc -static -O2 -Wall -Wextra -Werror \
+            -o "$out/libexec/cix/clean-exec" ${./crates/cix-run/launcher/clean-exec.c}
           install -Dm0644 ${./nix/cix-boot.service} "$out/lib/systemd/system/cix-boot.service"
           substituteInPlace "$out/lib/systemd/system/cix-boot.service" --subst-var out
         '';
@@ -143,6 +146,8 @@
           systemdPackage = systemd257;
         };
         scenario-secrets = import ./nix/scenarios/secrets.nix { inherit pkgs cix; };
+        scenario-service-names = import ./nix/scenarios/service-names.nix { inherit pkgs cix; };
+        scenario-root-helpers = import ./nix/scenarios/root-helpers.nix { inherit pkgs cix; };
         scenario-control-socket = import ./nix/scenarios/control-socket.nix { inherit pkgs cix; };
         scenario-host-surface = import ./nix/scenarios/host-surface.nix { inherit pkgs cix; };
         scenario-adopt-state = import ./nix/scenarios/adopt-state.nix { inherit pkgs cix; };

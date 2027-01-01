@@ -40,3 +40,10 @@ Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numb
   probes the sandbox with a harmless command first and then starts the program exactly once; it
   never decides from a failed real unit whether to start the program again. Duplicated program
   output is this class, not output read twice.
+- A `+` command in a unit gets the environment of the unit, so also the ENV of the item, and that
+  ENV even overrides `SERVICE_RESULT` and `INVOCATION_ID`. Every `+` command that cix writes goes
+  through `cix_run::host_command`, which starts it with an empty environment.
+- Nix sees no references in a generation (`nix store add-path`). What its units name is kept only
+  because `register_generation_gc_roots` roots it.
+- systemd reads the `\x2d` of an escaped unit name in some settings that take a path, and not in
+  others, depending on its version. Paths use `directory_segment`, without a backslash.

@@ -309,7 +309,14 @@ fn unit_store_paths(generation: &Path) -> Result<BTreeSet<PathBuf>> {
         let path = entry?.path();
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        paths.extend(store_paths(&text).filter(|path| path.exists()));
+        paths.extend(store_paths(&text));
+    }
+    // A unit can also name a path that is not in the store, and that cannot be kept.
+    let mut arguments = vec!["--check-validity", "--print-invalid"];
+    arguments.extend(paths.iter().filter_map(|path| path.to_str()));
+    let output = with_default_profile_fallback("nix-store", &arguments)?;
+    for invalid in String::from_utf8_lossy(&output.stdout).lines() {
+        paths.remove(Path::new(invalid));
     }
     Ok(paths)
 }
@@ -561,14 +568,14 @@ pub(crate) fn parse_time_span(text: &str) -> Option<Duration> {
 }
 
 pub(crate) fn nix_env(arguments: &[&str]) -> Result<()> {
-    with_default_profile_fallback("nix-env", arguments)
+    with_default_profile_fallback("nix-env", arguments).map(|_| ())
 }
 
 pub(crate) fn nix_store(arguments: &[&str]) -> Result<()> {
-    with_default_profile_fallback("nix-store", arguments)
+    with_default_profile_fallback("nix-store", arguments).map(|_| ())
 }
 
-fn with_default_profile_fallback(program: &str, arguments: &[&str]) -> Result<()> {
+fn with_default_profile_fallback(program: &str, arguments: &[&str]) -> Result<Output> {
     match command(program, arguments) {
         Err(error)
             if error
@@ -579,9 +586,8 @@ fn with_default_profile_fallback(program: &str, arguments: &[&str]) -> Result<()
                 &format!("/nix/var/nix/profiles/default/bin/{program}"),
                 arguments,
             )
-            .map(|_| ())
         }
-        result => result.map(|_| ()),
+        result => result,
     }
 }
 
