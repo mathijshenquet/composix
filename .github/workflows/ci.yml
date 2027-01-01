@@ -33,6 +33,10 @@ jobs:
             sleep 1
           done
           XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-system-running || true
+      # The package brings these along. A bare cargo build needs them too: a closed root has no
+      # programs of the host, so cix probes the sandbox with the `true` of the store.
+      - name: Coreutils from the Nix store
+        run: echo "$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#coreutils' | head -1)/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: ./scripts/check-source-size.sh
       - run: cargo run -- fmt --check examples
