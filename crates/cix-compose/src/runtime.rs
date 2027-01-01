@@ -220,11 +220,14 @@ pub(crate) fn watch_handovers(
             if active_generation(name)?.as_deref() == Some(goal) {
                 return Ok(());
             }
-            // The hook of the last READY commits unless someone held the lock, and
-            // then that holder does; a commit that failed there is tried here once more.
-            let _composite = Lock::composite(name)?;
-            let _host = Lock::host()?;
-            activation::complete(&Layout::system(), name)?;
+            // The hook of the last READY commits, or whoever holds the lock does as it
+            // lets go; a commit that failed in the hook is tried here once more.
+            if let Some(_composite) = Lock::try_composite(name)? {
+                let _host = Lock::host()?;
+                activation::complete(&Layout::system(), name)?;
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
         if waiting.is_empty() {
