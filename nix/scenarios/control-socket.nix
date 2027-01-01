@@ -100,10 +100,9 @@ scenario.nodeWith {
       assert last("stranger") == "refused: PermissionError", last("stranger")
       assert last("console") == "answer: value from-the-console", last("console")
 
-  for flag in ["", "--closed-root "]:
-      with subtest("one group and one named service reach the socket " + flag):
-          machine.succeed(env + "cix up " + flag + "/tmp/scenario/control.json")
-          check()
+  with subtest("one group and one named service reach the socket"):
+      machine.succeed(env + "cix up /tmp/scenario/control.json")
+      check()
 
   with subtest("the same after a reboot"):
       machine.shutdown()

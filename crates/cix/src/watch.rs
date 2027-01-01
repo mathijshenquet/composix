@@ -268,14 +268,12 @@ fn run_compose_round(
             &cix_index::Store::open(context.state_directory.clone())?,
             compose_path,
             cix_compose::UpdateRequest::Paths(changed_services),
-            false,
         )?;
     } else if compose_changed {
         cix_compose::up(
             &cix_index::Store::open(context.state_directory.clone())?,
             compose_path,
             cix_compose::UpdateRequest::None,
-            false,
         )?;
     }
     Ok(())

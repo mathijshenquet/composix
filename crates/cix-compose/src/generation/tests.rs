@@ -12,6 +12,9 @@ use crate::{
 
 /// Compares with tests/fixtures/`name`; `CIX_BLESS=1` rewrites the fixture instead.
 fn assert_golden(actual: &str, name: &str) {
+    // In a test the cix that the units name is the test itself.
+    let this = std::env::current_exe().unwrap();
+    let actual = actual.replace(this.to_str().unwrap(), "/cix");
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
@@ -217,7 +220,7 @@ fn small_composite_units_match_golden_files() {
         assert_golden(&actual, name);
     }
     let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
-    assert!(!web.contains("RuntimeDirectory="));
+    assert!(!web.contains("RuntimeDirectory=cix-stack"));
     assert!(!web.contains("NetworkNamespacePath="));
 }
 
@@ -299,12 +302,11 @@ fn two_level_paths_name_units_and_nested_slice_snapshot() {
 fn closed_root_generation_marks_manifest_and_seals_each_service() {
     let (directory, checked, compose_path) = fixture();
     let generation = directory.path().join("closed-root-generation");
-    let manifest = render_generation_with_closed_root(
+    let manifest = render_generation(
         &checked,
         &compose_path,
         &generation,
         &HostCapabilities::all_supported(),
-        true,
     )
     .unwrap();
     assert!(manifest.closed_root);
@@ -335,12 +337,11 @@ fn closed_root_instances_have_a_root_each_and_the_user_of_the_service() {
         retire: None,
     }));
     let generation = directory.path().join("closed-root-generation");
-    render_generation_with_closed_root(
+    render_generation(
         &checked,
         &compose_path,
         &generation,
         &HostCapabilities::all_supported(),
-        true,
     )
     .unwrap();
     let nss = |unit: &str| {
@@ -657,7 +658,6 @@ fn host_egress_reads_the_uplink_resolver_and_asks_for_loopback_without_one() {
             &compose_path,
             &directory.path().join(name),
             &HostCapabilities::all_supported(),
-            false,
             &BTreeMap::new(),
             &resolv,
         )
@@ -668,9 +668,13 @@ fn host_egress_reads_the_uplink_resolver_and_asks_for_loopback_without_one() {
         fs::read_to_string(directory.path().join("uplink/units/cix-stack-web.service")).unwrap();
     assert!(
         web.contains(&format!(
-            "IPAddressDeny=localhost\nBindReadOnlyPaths={}:/etc/resolv.conf\nIPAddressDeny=10.231.0.0/16\n",
+            "BindReadOnlyPaths={}:/etc/resolv.conf\nBindReadOnlyPaths=-/etc/hosts\n",
             resolv.display()
         )),
+        "{web}"
+    );
+    assert!(
+        web.contains("IPAddressDeny=localhost\nIPAddressDeny=10.231.0.0/16\n"),
         "{web}"
     );
     assert!(!web.contains("IPAddressAllow"), "{web}");

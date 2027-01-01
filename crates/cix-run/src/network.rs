@@ -69,12 +69,6 @@ pub(crate) fn add_properties(
         properties.push(("IPAddressDeny".into(), "localhost".into()));
         if let Some(source) = &options.resolver_source {
             require_uplink_nameserver(source)?;
-            if options.closed_root.is_none() {
-                properties.push((
-                    "BindReadOnlyPaths".into(),
-                    format!("{}:/etc/resolv.conf", source.display()),
-                ));
-            }
         }
     }
     properties.push(("IPAddressDeny".into(), POD_ADDRESS_RANGE.into()));

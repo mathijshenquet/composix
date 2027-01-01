@@ -623,18 +623,15 @@ systemd.tmpfiles.rules = [ "d /run/control-server 2750 control-server control-op
 The service makes its socket in `/run/control` and gives it mode 0660. The `2` in 2750 gives what
 it makes there the group of the directory. Members of `control-operators` can connect, others
 cannot. Another service gets in with the same `dirs` line when its `identity` is a member of that
-group. Each identity needs a group of its own name, next to any other. This also works in a closed
-root. `nix/scenarios/control-socket.nix` tests all of it; `nix/scenarios/adopt-state.nix` does the
+group. Each identity needs a group of its own name, next to any other. `nix/scenarios/control-socket.nix` tests all of it; `nix/scenarios/adopt-state.nix` does the
 same for a directory with data.
 
 <a id="closed-root"></a>
 
-### Closed-root audit mode
+### Closed root
 
-`cix run --closed-root` and `cix up --closed-root` put every artifact process in a sealed
-filesystem root. This is CIP-84's phase-1 audit gate; the flag is deliberately off by default
-until the complete example/corpus tier is green, after which the sealed root becomes the only
-runtime rather than a permanent compatibility dial.
+Every process that `cix up`, `cix run` and `cix debug` start has a file system of its own, and
+there is no switch to turn that off.
 
 The root starts empty. cix mounts the API filesystems, the whole Nix store read-only, the item's
 declared runtime projections, role directories, and explicit compose/claim materializations.
@@ -647,7 +644,8 @@ Four host edges have narrow channels:
 - cix generates `/etc/passwd` and `/etc/group` containing exactly root, the unit identity, and
   nobody, and combines that database with `PrivateUsers=`. This covers DynamicUser and declared
   static identities without importing the host account database.
-- `CLAIM egress` brings in the host's `/etc/resolv.conf` verbatim. CA trust does not: `COPY`
+- `CLAIM egress` brings in the host's `/etc/resolv.conf`, and outside a pod also its
+  `/etc/hosts`. CA trust does not come along: `COPY`
   `${pkgs.cacert}` (or another declared trust bundle) into the artifact and point the application
   at it.
 - timezone selection is an ordinary `TZ` environment value. `/etc/localtime` is never injected.
@@ -660,18 +658,20 @@ that dependency when a declared executable uses an env shebang. `/bin/sh` is nev
 Import a shell and invoke it by bare name, for example `IMPORT ${pkgs.bash}` followed by
 `START sh /bin/start`; shell availability is part of the artifact contract, not NixOS host luck.
 
-Closed-root services cannot bind ports below 1024 directly. `PrivateUsers=` puts their
-capabilities in a user namespace, where `CAP_NET_BIND_SERVICE` cannot authorize a bind in the
-host network namespace. Use an unprivileged port or declare a named `LISTENER` so systemd owns
-the privileged socket; cix rejects the ineffective direct-capability combination at compile time.
+A service with a port below 1024 has no user namespace of its own (`PrivateUsers=`), because
+there the right to open such a port does not count for the network of the host. The rest of its
+root is the same. A named `LISTENER` avoids the exception: then systemd opens the port.
 
-A service keeps its user, and so its files, when it moves into a closed root or out of it. The
-choice belongs to one `cix up`: one without the flag opens the root again.
+A service keeps its user, and so its files, when an update moves it out of the open root that an
+older cix gave it. A rollback to a generation of that older cix brings the open root back.
 
-There is no raw-host opt-out. Host data, shared surfaces, devices, and network egress enter only
-through their declared directory/materialization/claim channels. `--user --closed-root` attempts
-the same filesystem world for dev/prod parity and uses the existing loud D13 degradation when a
-user manager or kernel cannot realize mount namespaces.
+Host data, shared surfaces, devices and the network enter only through their declared directory,
+materialization or claim. Under `--user` the same root is built; where the user manager or the
+kernel cannot do that, cix says so and runs without a sandbox.
+
+`cix exec` and `cix debug` see the same files, except `cix exec --user`, which runs next to the
+service and sees the host. A program of the host is not among them, so name
+one of the item or a path in `/nix/store`.
 
 <a id="restart"></a>
 

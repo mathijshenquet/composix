@@ -1,8 +1,7 @@
 { pkgs, cix }:
 
-# What a service can reach of the host around it, in an ordinary service and in a
-# closed root. The same program first runs outside cix, where every door must
-# open; otherwise a closed door proves nothing.
+# What a service can reach of the host around it. The same program first runs outside
+# cix, where every door must open; otherwise a closed door proves nothing.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
   probe = pkgs.writeText "probe.py" ''
@@ -141,7 +140,7 @@ scenario.nodeWith {
   machine.succeed(env + "cix tag $(nix store add-path ${item "neighbour"}) scenario-surface-neighbour:v1")
   machine.succeed(env + "cix tag $(nix store add-path ${item "probe"}) scenario-surface-probe:v1")
   machine.wait_for_unit("surface-feed.service")
-  machine.succeed("cp ${compose "surface"} /tmp/scenario/open.json")
+  machine.succeed("cp ${compose "surface"} /tmp/scenario/surface.json")
 
   def doors(text):
       return dict(re.findall(r"^door (\S+) (open|closed)", text, re.M))
@@ -167,29 +166,21 @@ scenario.nodeWith {
       machine.succeed("systemctl start surface-victim.service")
 
   found = {}
-  with subtest("an ordinary service"):
-      machine.succeed(env + "cix up /tmp/scenario/open.json")
+  with subtest("a service"):
+      machine.succeed(env + "cix up /tmp/scenario/surface.json")
       assert "closed" not in doors(machine.succeed("NEIGHBOUR=cix-surface-neighbour.service ${pkgs.python3}/bin/python3 ${probe} once")).values()
       machine.succeed("systemctl start surface-victim.service")
-      found["open"] = look("surface")
-      user = machine.succeed("ps -o user:40= -p $(systemctl show -P MainPID cix-surface-probe)")
+      found["up"] = look("surface")
+      # Two starts, each of which added a line to the same file.
+      assert machine.succeed("journalctl --no-pager -o cat -u cix-surface-probe | grep '^own state' | tail -1").strip() == "own state 2"
 
-  with subtest("the same service moves into a closed root and keeps its user and its files"):
-      machine.succeed(env + "cix up --closed-root /tmp/scenario/open.json")
-      assert user == machine.succeed("ps -o user:40= -p $(systemctl show -P MainPID cix-surface-probe)"), user
-      found["sealed"] = look("surface")
-      # Four starts, each of which added a line to the same file.
-      assert machine.succeed("journalctl --no-pager -o cat -u cix-surface-probe | grep '^own state' | tail -1").strip() == "own state 4"
-
-  with subtest("the closed root comes back after a reboot"):
+  with subtest("the same after a reboot"):
       machine.shutdown()
       machine.start()
       machine.wait_for_unit("multi-user.target")
-      found["sealed after a reboot"] = look("surface", restart=False)
+      found["reboot"] = look("surface", restart=False)
 
   print("FOUND " + repr(found))
-  # Without a closed root a service sees what every user of the host may see.
-  assert found["open"] == ["host-root", "host-disk", "systemd-read"], found
-  assert found["sealed"] == [] and found["sealed after a reboot"] == [], found
+  assert found == {"up": [], "reboot": []}, found
   machine.succeed(env + "cix down surface")
 ''

@@ -177,7 +177,7 @@ scenario.node ''
   for unit in ["cix-dirs2-host", "cix-dirs2-private", "cix-dirs2-nested", "cix-dirs2-arbitrary", "cix-dirs2-left", "cix-dirs2-right"]:
       machine.succeed("test $(systemctl show " + unit + ".service -p NRestarts --value) = 0")
   machine.succeed("test $(stat -c %a /var/lib/cix-compose/dirs2/shared/uploads) = 2770")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/dirs2-sealed.json --closed-root")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/dirs2-sealed.json")
   machine.succeed("systemctl is-active cix-dirs2-sealed-config.service cix-dirs2-sealed-localhost.service cix-dirs2-sealed-override.service")
   machine.wait_until_succeeds("journalctl --no-pager -u cix-dirs2-sealed-config.service | grep -F configdir-projected", timeout=60)
   machine.wait_until_succeeds("journalctl --no-pager -u cix-dirs2-sealed-localhost.service | grep -F localhost-skeleton", timeout=60)

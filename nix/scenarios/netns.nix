@@ -200,7 +200,7 @@ scenario.nodeWith {
   machine.succeed("test -z \"$(ip -n cix-netns-b-netns -o -6 address show scope link)\"")
 
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix down netns")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json --closed-root")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json")
   machine.wait_until_succeeds("test $(cat /run/cix-netns-a-allowed/run/netns-probe/result) = allowed")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18082 | grep -Fx edge-ok")
   machine.succeed("systemctl cat cix-netns-a-allowed.service | grep -F 'BindReadOnlyPaths=/run/systemd/resolve/resolv.conf:/etc/resolv.conf'")
@@ -210,12 +210,12 @@ scenario.nodeWith {
 
   lease = machine.succeed("jq -r '.leases[\"netns/a\"].host' /var/lib/cix-compose/ipam.json").strip()
   machine.succeed("sed -i 's/\\\"MESSAGE\\\": \\\"v1\\\"/\\\"MESSAGE\\\": \\\"v2\\\"/' /tmp/scenario/cix.json")
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json --closed-root")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080 | grep -Fx v2")
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix rollback netns")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080 | grep -Fx v1")
   machine.succeed("test $(jq -r '.leases[\"netns/a\"].host' /var/lib/cix-compose/ipam.json) = " + lease)
-  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json --closed-root")
+  machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/cix.json")
   machine.wait_until_succeeds("curl -fsS http://127.0.0.1:18080 | grep -Fx v2")
   machine.succeed("test $(jq -r '.leases[\"netns/a\"].host' /var/lib/cix-compose/ipam.json) = " + lease)
 

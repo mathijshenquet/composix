@@ -149,6 +149,7 @@
         scenario-secrets = import ./nix/scenarios/secrets.nix { inherit pkgs cix; };
         scenario-service-names = import ./nix/scenarios/service-names.nix { inherit pkgs cix; };
         scenario-root-helpers = import ./nix/scenarios/root-helpers.nix { inherit pkgs cix; };
+        scenario-run-roots = import ./nix/scenarios/run-roots.nix { inherit pkgs cix; };
         scenario-control-socket = import ./nix/scenarios/control-socket.nix { inherit pkgs cix; };
         scenario-host-surface = import ./nix/scenarios/host-surface.nix { inherit pkgs cix; };
         scenario-adopt-state = import ./nix/scenarios/adopt-state.nix { inherit pkgs cix; };

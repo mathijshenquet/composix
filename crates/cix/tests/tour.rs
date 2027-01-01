@@ -16,7 +16,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cix_common::Ref;
-use cix_test_support::{assert_generated_matches, write_generated_atomically, GeneratedFile};
+use cix_test_support::{
+    assert_generated_matches, packaged_cix, write_generated_atomically, GeneratedFile,
+};
 use regex::Regex;
 
 mod tour_scenarios;
@@ -54,27 +56,8 @@ static TOUR_RENDER_LOCK: Mutex<()> = Mutex::new(());
 static TOUR_RUNTIME_HELPER: OnceLock<PathBuf> = OnceLock::new();
 
 fn tour_runtime_helper() -> &'static PathBuf {
-    TOUR_RUNTIME_HELPER.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("cix crate has a workspace root");
-        let output = Command::new("nix")
-            .args(["build", "--no-link", "--print-out-paths", ".#cix"])
-            .current_dir(root)
-            .output()
-            .expect("building the store-backed cix probe helper");
-        assert!(
-            output.status.success(),
-            "building the store-backed cix probe helper failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let output = String::from_utf8(output.stdout)
-            .expect("store-backed cix helper path is UTF-8")
-            .trim()
-            .to_owned();
-        PathBuf::from(output).join("bin/cix")
-    })
+    TOUR_RUNTIME_HELPER
+        .get_or_init(|| packaged_cix().expect("building the store-backed cix probe helper"))
 }
 
 fn lock_tour_host_resources() -> fs::File {

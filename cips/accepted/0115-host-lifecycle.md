@@ -110,10 +110,9 @@ out.
 - Not closed: the host's other addresses, and abstract unix sockets. systemd
   has no setting for either. A service that must be kept from them belongs in a
   pod.
-- Not closed either, without `--closed-root` (CIP-84): what every user of the host
-  may see, such as readable files on a data disk and the state of systemd units.
-  A closed root closes those. `nix/scenarios/host-surface.nix` tries fourteen
-  doors in both.
+- What every user of the host may see, such as readable files on a data disk and
+  the state of systemd units, is closed by the root that every service has
+  (CIP-84). `nix/scenarios/host-surface.nix` tries fourteen doors.
 - One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
   libraries do that. Such a service has to declare a UDP port.
 - The operator can open loopback too, with `"loopback": true` on a service in

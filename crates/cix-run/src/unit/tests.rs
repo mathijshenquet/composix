@@ -153,13 +153,26 @@ fn closed_root_teaches_explicit_shell_and_env_dependencies() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("COPY ${pkgs.coreutils}/bin/env"), "{error}");
+    for (line, said) in [
+        ("#!/bin/sh", "START sh <path>"),
+        ("#! /bin/sh -e", "START sh <path>"),
+        ("#!\t/bin/bash", "names /bin/bash, a program of the host"),
+        ("#!/usr/bin/python3", "names /usr/bin/python3, a program"),
+    ] {
+        let script = output.path().join("script");
+        std::fs::write(&script, format!("{line}\n")).unwrap();
+        let error = validate_closed_root_executable(output.path(), script.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(said), "{line}: {error}");
+    }
     std::fs::create_dir_all(output.path().join("bin")).unwrap();
     std::fs::write(output.path().join("bin/env"), "env").unwrap();
     validate_closed_root_executable(output.path(), executable.to_str().unwrap()).unwrap();
 }
 
 #[test]
-fn closed_root_refuses_host_dependent_low_port_capabilities() {
+fn a_low_port_in_a_closed_root_keeps_the_user_namespace_of_the_host() {
     let spec = Spec::from_slice(
         br#"{"cixManifest":0,"start":["bin/app"],"ports":{"http":{"value":80,"protocol":"tcp"}}}"#,
     )
@@ -169,7 +182,7 @@ fn closed_root_refuses_host_dependent_low_port_capabilities() {
     let mut options = UnitCompileOptions::cix_run("low-port");
     options.closed_root =
         Some(crate::closed_root::options_for_unit("cix-low-port.service", false).unwrap());
-    let error = build_unit_with_options(
+    let unit = build_unit_with_options(
         Path::new("/nix/store/00000000000000000000000000000000-app"),
         "app",
         service,
@@ -178,12 +191,9 @@ fn closed_root_refuses_host_dependent_low_port_capabilities() {
         &options,
         &HostCapabilities::all_supported(),
     )
-    .unwrap_err();
-
-    assert_eq!(
-            error.to_string(),
-            "closed root cannot grant http port 80: PrivateUsers isolates capabilities from the host network namespace; use a port >= 1024 or a named LISTENER for systemd socket activation"
-        );
+    .unwrap();
+    let has = |name: &str| unit.properties.iter().any(|(property, _)| property == name);
+    assert!(has("RootDirectory") && has("AmbientCapabilities") && !has("PrivateUsers"));
 }
 
 #[test]
@@ -1119,7 +1129,7 @@ fn egress_unit(claims: &str, ports: &str, resolv_conf: Option<&str>) -> Result<C
 fn network_lines(unit: &CompiledUnit) -> Vec<String> {
     unit.properties
         .iter()
-        .filter(|(name, value)| {
+        .filter(|(name, _)| {
             matches!(
                 name.as_str(),
                 "RestrictAddressFamilies"
@@ -1129,7 +1139,7 @@ fn network_lines(unit: &CompiledUnit) -> Vec<String> {
                     | "IPAddressAllow"
                     | "IPAddressDeny"
                     | "NetworkNamespacePath"
-            ) || value.ends_with(":/etc/resolv.conf")
+            )
         })
         .map(|(name, value)| format!("{name}={value}"))
         .collect()
@@ -1149,7 +1159,6 @@ fn egress_outside_a_pod_dials_out_with_loopback_and_pods_closed() {
             "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
             "SocketBindDeny=any",
             "IPAddressDeny=localhost",
-            "BindReadOnlyPaths=/uplink/resolv.conf:/etc/resolv.conf",
             "IPAddressDeny=10.231.0.0/16",
         ]
     );

@@ -22,7 +22,7 @@ pub(crate) fn resolve_shell(env: &BTreeMap<String, String>) -> Result<Shell> {
     let (path, source) = resolve_bare_program("sh", env, OPERATOR_PATH.iter().map(Path::new))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no `sh` found on the service's recorded/generated PATH or operator fallback /usr/bin:/bin; pass an explicit command after `--`"
+                "there is no `sh` on the PATH of the service, and a service sees no programs of the host; pass a command after `--`: a program of the item or a path in /nix/store"
             )
         })?;
     Ok(Shell {
@@ -40,14 +40,14 @@ pub(crate) fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> 
         if is_executable(path) {
             return Ok(path.to_owned());
         }
-        bail!("command {program:?} is not an executable file");
+        bail!("command {program:?} is not an executable file that the service can see");
     }
 
     resolve_bare_program(program, env, OPERATOR_PATH.iter().map(Path::new))
         .map(|(path, _)| path)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "command {program:?} was not found on the service's recorded/generated PATH or operator fallback /usr/bin:/bin"
+                "command {program:?} is not on the PATH of the service, and a service sees no programs of the host; name a program of the item or a path in /nix/store"
             )
         })
 }

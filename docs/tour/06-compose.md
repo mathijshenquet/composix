@@ -384,7 +384,7 @@ service consumer: - -> /nix/store/…-cix-item-consumer
 service producer: - -> /nix/store/…-cix-item-producer-v1
 ```
 
-`cix run` is the one-service form of the same compiler: its installable becomes a single compose child `item`; `-e NAME=value`, `-p name=value`, and `--dir path=materialization` correspond to that child's `env`, `bind`, and `dirs` maps. `--schedule` maps to `schedule`, and `--closed-root` selects the same generation option. Compose additionally supplies stable child names, edges, shared data, secrets, and retained generations.
+`cix run` is the one-service form of the same compiler: its installable becomes a single compose child `item`; `-e NAME=value`, `-p name=value`, and `--dir path=materialization` correspond to that child's `env`, `bind`, and `dirs` maps. `--schedule` maps to `schedule`. Compose additionally supplies stable child names, edges, shared data, secrets, and retained generations.
 
 ```sh
 $ unit=$(cix run producer:current --user --detach); printf '%s\n' "$unit"

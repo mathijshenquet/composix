@@ -173,13 +173,14 @@ cat: …: No such file or directory
 ## What a service can reach
 
 `cix enter` is not needed to check this; `nsenter` looks through the eyes of the
-running process.
+running process. That process has none of the host's programs, so `bash` comes
+from the Nix store and the rest from the service itself.
 
 The secret belongs to `alerts` only, and neither service sees your home
 directory:
 
 ```console
-$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- /run/current-system/sw/bin/bash -c "$2"; }; \
+$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- $(readlink -f /run/current-system/sw/bin/bash) -c "PATH=/bin; $2"; }; \
   see alerts 'cat /run/credentials/*/token'; see station 'cat /run/credentials/*/token'; see station 'ls /root/weather'
 example-token
 cat: …: No such file or directory
@@ -190,18 +191,15 @@ ls: …
 Both see the shared value. The host and everybody else do not:
 
 ```console
-$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- /run/current-system/sw/bin/bash -c "$2"; }; \
+$ see() { nsenter -t $(systemctl show -P MainPID cix-weather-$1) -m -- $(readlink -f /run/current-system/sw/bin/bash) -c "PATH=/bin; $2"; }; \
   see alerts 'cat /dev/shm/wind'; echo; cat /dev/shm/wind
 12
 cat: /dev/shm/wind: No such file or directory
 [exit 1]
 ```
 
-Files of the host that every user may read stay readable for a service, such as
-those on a data disk. `cix up --closed-root compose.json` closes that too: the
-service then starts from an empty root with only its own things in it. Use it for
-a service that talks to strangers, and give the flag at every `cix up`, since the
-next one without it opens the root again. See
+The same holds for the files of the host, also those that every user may read: a
+service starts from an empty root with only its own things in it. See
 [Closed root](../cixfile.md#closed-root).
 
 ## A crash

@@ -288,10 +288,9 @@ v2 fields/changes (`"cixManifest": 2`; runner accepts 1 and 2; new fields reject
 3. Fixed-value ports: `{"value": 8080}` alongside the env form, for env-blind apps (nginx);
    `-p` override of a value port is a clear error.
 4. Declared port < 1024 ⇒ generator grants exactly `CAP_NET_BIND_SERVICE` (Ambient +
-   BoundingSet). No new field: the declaration is the grant. Under CIP-84 closed roots,
-   `PrivateUsers=` makes that capability ineffective against the host network namespace, so
-   compilation instead rejects the direct bind and teaches an unprivileged port or named
-   `LISTENER`; systemd socket activation owns privileged binds.
+   BoundingSet). No new field: the declaration is the grant. `PrivateUsers=` would
+   make that capability ineffective against the host network namespace, so such a service runs
+   without it (CIP-84); a named `LISTENER` leaves the privileged bind to systemd.
 5. `jit: true` ⇒ drop `MemoryDenyWriteExecute`. Semantic name, per D20a.
 6. **D11 narrowed**: a role's app path MUST live under that role's conventional root
    (state→`/var/lib`, cache→`/var/cache`, logs→`/var/log`, config→`/etc`, run→`/run`), one
@@ -465,8 +464,8 @@ complete; trace self-write hygiene closed; tour determinism closed (incl. the
 teardown race); corpus at 30→32 in flight; CIP-107's legacy-narHash inventory is
 down to 3 (2 filestash-walled, 1 pnpm-gated). Awaiting Mathijs: 0.1 scope +
 naming-table drafts (docs redo personally by Mathijs is a recorded 0.1 item),
-k8s wave 1, ribbon trio — and unchanged behind those: the phase-2 closed-root
-flip, D26/D27 named networks and `talks-to`, the publish era, and the reconciler.
+k8s wave 1, ribbon trio — and unchanged behind those:
+D26/D27 named networks and `talks-to`, the publish era, and the reconciler.
 
 - ✅ D29 — **spec v3**: (a) `listeners` field per the dstyle proposal — an activated-listener
   contract *distinct from* `ports` (fd-inherit means NO IP-socket grant; `FileDescriptorName=`

@@ -10,6 +10,16 @@ Type=exec
 Slice=cix-stack.slice
 LogExtraFields=CIX_COMPOSITE=stack CIX_SERVICE=web CIX_ITEM=/nix/store/00000000000000000000000000000000-web
 DynamicUser=yes
+RootDirectory=/run/cix/closed-roots/cix-stack-web.service
+MountAPIVFS=yes
+BindReadOnlyPaths=/nix/store
+BindPaths=/run/cix/closed-roots/cix-stack-web.service/nss/passwd:/etc/passwd
+BindPaths=/run/cix/closed-roots/cix-stack-web.service/nss/group:/etc/group
+User=cix-stack-web
+PrivateUsers=yes
+RuntimeDirectory=cix-nss-9039c4fc04302544
+RuntimeDirectoryMode=0700
+ExecStartPre=+"/cix" closed-root-nss "cix-stack-web" "/run/cix-nss-9039c4fc04302544" "/etc"
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

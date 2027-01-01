@@ -28,7 +28,7 @@ scenario.node ''
   with subtest("a service restarts after the cix that made its unit was replaced"):
       machine.succeed("cp -r ${cix} /tmp/old; chmod -R u+w /tmp/old; mv /tmp/old/bin/.cix-wrapped /tmp/old/bin/cix")
       old = machine.succeed("nix store add-path --name cix-old /tmp/old").strip()
-      machine.succeed(f"CIX_STATE_DIR=/var/lib/cix-index {old}/bin/cix up --closed-root /tmp/scenario/compose.json")
+      machine.succeed(f"CIX_STATE_DIR=/var/lib/cix-index {old}/bin/cix up /tmp/scenario/compose.json")
       machine.succeed(f"grep -rF {old}/bin/cix $(readlink -f /nix/var/nix/profiles/cix-compose-gc)/units")
       # As for a generation of a cix that did not keep them: cix activate adds the roots.
       root = machine.succeed("ls -d /var/lib/cix-compose/gcroots/gc/*/*-cix-old.root").strip()

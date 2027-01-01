@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 
 use crate::capabilities::HostCapabilities;
-use crate::closed_root::{options_for_unit, prepare};
+use crate::closed_root::{options_for_unit, prepare, prepare_for_user, ClosedRootOptions};
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
 use crate::runtime::RunOptions;
@@ -33,14 +33,14 @@ pub struct StartedUnit {
 }
 
 pub(crate) fn start_scheduled_app(
+    service: &str,
     output: &Path,
     app_name: &str,
     user: bool,
     schedule: &str,
     definition: &UnitDefinition,
 ) -> Result<()> {
-    let stem = format!("cix-run-{app_name}-{}", nonce());
-    let service = format!("{stem}.service");
+    let stem = service.strip_suffix(".service").unwrap_or(service);
     let timer = format!("{stem}.timer");
     let root_service = format!("{stem}-root.service");
     let root = gc_root_link(&timer, user)?;
@@ -60,14 +60,14 @@ pub(crate) fn start_scheduled_app(
     let timer_text = format!(
         "[Unit]\nDescription=cix scheduled app: {app_name}\nRequires={root_service}\nAfter={root_service}\n\n[Timer]\nOnCalendar={schedule}\nUnit={service}\n"
     );
-    let definition = with_log_unit_name(definition, &service);
+    let definition = with_log_unit_name(definition, service);
     let service_text = definition.text.replacen(
         "\n\n[Service]\n",
         &format!("\nPartOf={timer}\n\n[Service]\n"),
         1,
     );
     let paths = [
-        (directory.join(&service), service_text),
+        (directory.join(service), service_text),
         (directory.join(&timer), timer_text),
         (directory.join(&root_service), root_text),
     ];
@@ -108,7 +108,6 @@ pub(crate) fn run_resolved(
         &config,
         options.user,
         &unit_options,
-        options.closed_root,
     )?;
     if options.detach {
         println!("{}", started.name);
@@ -131,7 +130,6 @@ pub fn start_service(
         config,
         user,
         &UnitCompileOptions::cix_run(service_name),
-        false,
     )
 }
 
@@ -142,15 +140,11 @@ fn start_service_with_options(
     config: &ResolvedConfig,
     user: bool,
     unit_options: &UnitCompileOptions,
-    closed_root: bool,
 ) -> Result<StartedUnit> {
     let name = format!("cix-run-{service_name}-{}.service", nonce());
     let mut unit_options = unit_options.clone();
-    if closed_root {
-        let root = options_for_unit(&name, user)?;
-        prepare(&root)?;
-        unit_options.closed_root = Some(root);
-    }
+    unit_options.naming.unit = name.clone();
+    unit_options.closed_root = Some(prepared_root(&name, user)?);
     let mode = if user {
         UnitMode::UserFull
     } else {
@@ -189,6 +183,38 @@ fn start_service_with_options(
     })
 }
 
+pub(crate) fn prepared_root(unit: &str, user: bool) -> Result<ClosedRootOptions> {
+    let root = options_for_unit(unit, user)?;
+    if user {
+        prepare_for_user(&root)?;
+    } else {
+        prepare(&root)?;
+    }
+    // A root can be older than this start, which the sweep of another `cix run` must not take.
+    fs::File::open(root.root_directory())
+        .and_then(|directory| directory.set_modified(SystemTime::now()))
+        .with_context(|| format!("marking {} as in use", root.root_directory().display()))?;
+    if let Some(roots) = root.root_directory().parent() {
+        for left in without_unit(roots, "", user) {
+            let _ = fs::remove_dir_all(left);
+        }
+    }
+    Ok(root)
+}
+
+/// Removes the root of a unit that ended. systemd-run can end before its unit, and then the
+/// root stays for the sweep.
+pub(crate) fn remove_root(root: &ClosedRootOptions, name: &str, user: bool) {
+    let ended = systemctl_value(user, name, "ActiveState")
+        .is_ok_and(|state| matches!(state.as_str(), "inactive" | "failed"));
+    if !ended {
+        return;
+    }
+    if let Err(error) = crate::closed_root::remove(root) {
+        eprintln!("warning: {error:#}");
+    }
+}
+
 /// The options of an app's unit: it runs to completion, is never restarted, and resolves names
 /// through the uplink resolver.
 pub(crate) fn app_unit_options(service_name: &str) -> UnitCompileOptions {
@@ -216,15 +242,11 @@ pub(crate) fn build_app_unit(
     service: &Service,
     config: &ResolvedConfig,
     mode: UnitMode,
-    closed_root: bool,
     unit_name: &str,
 ) -> Result<UnitDefinition> {
     let mut options = app_unit_options(service_name);
-    if closed_root {
-        let root = options_for_unit(unit_name, mode != UnitMode::System)?;
-        prepare(&root)?;
-        options.closed_root = Some(root);
-    }
+    options.naming.unit = unit_name.to_owned();
+    options.closed_root = Some(prepared_root(unit_name, mode != UnitMode::System)?);
     let build = |capabilities: &HostCapabilities| {
         build_unit_with_options(
             output,
@@ -386,13 +408,21 @@ fn register_unit_gc_roots(link: &Path, text: &str) -> Result<()> {
 }
 
 /// A user link whose unit systemd no longer knows outlived a run that cix could not clean up
-/// after. A link younger than a minute may belong to a start whose unit is not loaded yet.
+/// after.
 fn sweep_user_gc_roots(own: &Path) {
     let Some(directory) = own.parent() else {
         return;
     };
+    for link in without_unit(directory, ".root", true) {
+        let _ = fs::remove_file(link);
+    }
+}
+
+/// The entries of `directory` named after a unit of `cix run` that systemd no longer knows. One
+/// younger than a minute may belong to a start whose unit is not loaded yet.
+fn without_unit(directory: &Path, suffix: &str, user: bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(directory) else {
-        return;
+        return Vec::new();
     };
     let young = |path: &Path| {
         fs::symlink_metadata(path)
@@ -404,26 +434,28 @@ fn sweep_user_gc_roots(own: &Path) {
     let stale = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
-            let unit = entry
-                .file_name()
-                .to_str()?
-                .strip_suffix(".root")?
-                .to_owned();
-            (unit.ends_with(".service") && !young(&entry.path())).then_some((unit, entry.path()))
+            let unit = entry.file_name().to_str()?.strip_suffix(suffix)?.to_owned();
+            let ours = unit.starts_with("cix-run-") || unit.starts_with("cix-debug-");
+            (ours && unit.ends_with(".service") && !young(&entry.path()))
+                .then_some((unit, entry.path()))
         })
         .collect::<Vec<_>>();
     if stale.is_empty() {
-        return;
+        return Vec::new();
     }
-    let Ok(output) = Command::new("systemctl")
-        .args(["--user", "show", "--property=Id,LoadState", "--"])
+    let mut command = Command::new("systemctl");
+    if user {
+        command.arg("--user");
+    }
+    let Ok(output) = command
+        .args(["show", "--property=Id,LoadState", "--"])
         .args(stale.iter().map(|(unit, _)| unit))
         .output()
     else {
-        return;
+        return Vec::new();
     };
     if !output.status.success() {
-        return;
+        return Vec::new();
     }
     let shown = String::from_utf8_lossy(&output.stdout);
     let gone = shown
@@ -431,11 +463,11 @@ fn sweep_user_gc_roots(own: &Path) {
         .filter(|block| block.lines().any(|line| line == "LoadState=not-found"))
         .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("Id=")))
         .collect::<Vec<_>>();
-    for (unit, link) in &stale {
-        if gone.contains(&unit.as_str()) {
-            let _ = fs::remove_file(link);
-        }
-    }
+    stale
+        .into_iter()
+        .filter(|(unit, _)| gone.contains(&unit.as_str()))
+        .map(|(_, path)| path)
+        .collect()
 }
 
 fn gc_root_link(name: &str, user: bool) -> Result<PathBuf> {
@@ -1134,7 +1166,6 @@ mod tests {
             identity: Some("operator".into()),
             detach: true,
             schedule: None,
-            closed_root: false,
             user: false,
         };
         let compiled = materialize_run_directories(&mut service, &options).unwrap();

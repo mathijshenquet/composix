@@ -45,9 +45,6 @@ pub enum Command {
         /// Re-resolve every ref, or one path and its subtree.
         #[arg(long = "update-lock", alias = "update", num_args = 0..=1, default_missing_value = "*", value_name = "PATH")]
         update_lock: Option<String>,
-        /// Audit generated services in sealed filesystem roots (CIP-84 phase 1).
-        #[arg(long)]
-        closed_root: bool,
     },
     /// Stop and unlink a composite while retaining its profile.
     Down {
@@ -154,9 +151,6 @@ pub enum ComposeCommand {
         /// Path to compose.json.
         #[arg(default_value = "compose.json")]
         file: PathBuf,
-        /// Compare a sealed-root generation (CIP-84 phase 1).
-        #[arg(long)]
-        closed_root: bool,
     },
 }
 
@@ -167,8 +161,8 @@ impl Command {
                 command: ComposeCommand::Check { file },
             } => crate::check(store, &file),
             Self::Compose {
-                command: ComposeCommand::Diff { file, closed_root },
-            } => crate::diff(store, &file, closed_root),
+                command: ComposeCommand::Diff { file },
+            } => crate::diff(store, &file),
             Self::Root {
                 command: RootCommand::Add {
                     path,
@@ -194,14 +188,13 @@ impl Command {
             Self::Up {
                 file,
                 update_lock,
-                closed_root,
             } => {
                 let update = match update_lock.as_deref() {
                     None => UpdateRequest::None,
                     Some("*") => UpdateRequest::All,
                     Some(path) => UpdateRequest::Path(path.to_owned()),
                 };
-                crate::up(store, &file, update, closed_root)
+                crate::up(store, &file, update)
             }
             Self::Down { name, purge, yes } => {
                 let name = match name {

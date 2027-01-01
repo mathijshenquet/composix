@@ -2,9 +2,10 @@ use std::process::{self, ExitStatus};
 
 use anyhow::{bail, Result};
 
+use crate::closed_root::options_for_unit;
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
-use crate::manager::{build_app_unit, nonce, run_transient_app, start_scheduled_app};
+use crate::manager::{build_app_unit, nonce, remove_root, run_transient_app, start_scheduled_app};
 use crate::runtime::RunOptions;
 use crate::target::ResolvedService;
 use crate::unit::{UnitDefinition, UnitMode};
@@ -16,14 +17,11 @@ pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<(
     if !options.port.is_empty() {
         bail!("cix run -p/--port is not valid for manifest kind app (D47)");
     }
-    let definition = settled_app_unit(&target, options, "app")?;
     let name = format!("cix-run-{}-{}.service", target.name, nonce());
-    finish_app(run_transient_app(
-        &name,
-        options.user,
-        &target.output,
-        &definition,
-    )?)
+    let definition = settled_app_unit(&target, options, &name)?;
+    let status = run_transient_app(&name, options.user, &target.output, &definition)?;
+    remove_root(&options_for_unit(&name, options.user)?, &name, options.user);
+    finish_app(status)
 }
 
 pub(crate) fn schedule_app(
@@ -40,8 +38,10 @@ pub(crate) fn schedule_app(
     if !options.port.is_empty() {
         bail!("cix run -p/--port is not valid for manifest kind app (D47)");
     }
-    let definition = settled_app_unit(&target, options, "scheduled")?;
+    let name = format!("cix-run-{}-{}.service", target.name, nonce());
+    let definition = settled_app_unit(&target, options, &name)?;
     start_scheduled_app(
+        &name,
         &target.output,
         &target.name,
         options.user,
@@ -54,7 +54,7 @@ pub(crate) fn schedule_app(
 fn settled_app_unit(
     target: &ResolvedService,
     options: &RunOptions,
-    role: &str,
+    unit_name: &str,
 ) -> Result<UnitDefinition> {
     let config = ResolvedConfig::resolve(&target.service, &options.env, &[])?;
     let build = |mode| {
@@ -64,8 +64,7 @@ fn settled_app_unit(
             &target.service,
             &config,
             mode,
-            options.closed_root,
-            &format!("cix-run-{}-{role}.service", target.name),
+            unit_name,
         )
     };
     let definition = build(if options.user {

@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -10,7 +11,6 @@ const HOSTS_SKELETON_V1: &str = "127.0.0.1 localhost\n::1 localhost\n";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedRootOptions {
     root_directory: PathBuf,
-    gc_root_directory: PathBuf,
     identity_override: Option<String>,
     resolver_source: PathBuf,
 }
@@ -18,10 +18,6 @@ pub struct ClosedRootOptions {
 impl ClosedRootOptions {
     pub fn root_directory(&self) -> &Path {
         &self.root_directory
-    }
-
-    pub(crate) fn gc_root_directory(&self) -> &Path {
-        &self.gc_root_directory
     }
 
     pub fn with_identity_override(mut self, identity: impl Into<String>) -> Self {
@@ -67,7 +63,6 @@ pub fn options_for_unit(unit: &str, user: bool) -> Result<ClosedRootOptions> {
         root_directory: runtime
             .join("closed-roots")
             .join(unit.replace(r"\x2d", "+")),
-        gc_root_directory: runtime.join("gcroots"),
         identity_override: None,
         resolver_source: PathBuf::from("/etc/resolv.conf"),
     })
@@ -78,14 +73,11 @@ pub fn prepare(options: &ClosedRootOptions) -> Result<()> {
     let etc = root.join("etc");
     let usr_bin = root.join("usr/bin");
     let nss = root.join("nss");
-    fs::create_dir_all(&options.gc_root_directory).with_context(|| {
-        format!(
-            "creating closed-root GC-root directory {}",
-            options.gc_root_directory.display()
-        )
-    })?;
     fs::create_dir_all(&etc)
         .with_context(|| format!("creating closed-root directory {}", etc.display()))?;
+    // Where /bin is missing systemd links it to usr/bin, and then the alias of env is a loop.
+    fs::create_dir_all(root.join("bin"))
+        .with_context(|| format!("creating /bin in closed root {}", root.display()))?;
     fs::create_dir_all(&usr_bin)
         .with_context(|| format!("creating closed-root directory {}", usr_bin.display()))?;
     fs::create_dir_all(&nss)
@@ -153,8 +145,36 @@ pub fn remove(options: &ClosedRootOptions) -> Result<()> {
     }
 }
 
+/// Writes the user files before the start: under a user manager the user is known, and a `+`
+/// command next to a mount namespace fails.
+pub(crate) fn prepare_for_user(options: &ClosedRootOptions) -> Result<()> {
+    prepare(options)?;
+    let identity = match options.identity_override() {
+        Some(identity) => identity.to_owned(),
+        None => current_user()?,
+    };
+    validate_identity(&identity)?;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (passwd, group) = synthetic_nss(&identity, uid, gid);
+    let nss = options.root_directory.join("nss");
+    write_nss_file(&nss.join("passwd"), &passwd)?;
+    write_nss_file(&nss.join("group"), &group)
+}
+
+pub(crate) fn current_user() -> Result<String> {
+    let uid = unsafe { libc::geteuid() };
+    let passwd = unsafe { libc::getpwuid(uid) };
+    if passwd.is_null() {
+        bail!("current uid {uid} has no passwd identity for closed-root --user mode");
+    }
+    unsafe { CStr::from_ptr((*passwd).pw_name) }
+        .to_str()
+        .context("current passwd identity is not valid UTF-8")
+        .map(str::to_owned)
+}
+
 /// `nss` holds the two files that the unit mounts at `/etc`, or is `/etc` itself where this
-/// runs on the mounts of the unit: under a user manager, and in a debug build.
+/// runs on the mounts of the unit, in a debug build.
 pub fn write_nss_for_directory(identity: &str, directory: &Path, nss: &Path) -> Result<()> {
     validate_identity(identity)?;
     let metadata = fs::metadata(directory).with_context(|| {
@@ -196,13 +216,11 @@ fn write_nss_file(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn validate_identity(identity: &str) -> Result<()> {
+    // What would break the line in passwd. Which names a host allows is not for cix to say.
     if identity.is_empty()
-        || identity.contains(['\n', '\r', ':'])
-        || !identity
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || identity.contains(|c: char| c == ':' || c == '/' || c.is_whitespace() || c.is_control())
     {
-        bail!("closed-root identity {identity:?} is not a safe passwd/group name");
+        bail!("the user name {identity:?} cannot stand in the passwd of a service");
     }
     Ok(())
 }
@@ -241,6 +259,9 @@ mod tests {
     fn unsafe_identity_is_refused() {
         assert!(validate_identity("escape:0:0").is_err());
         assert!(validate_identity("line\nbreak").is_err());
+        for name in ["first.last", "user@domain", r"DOMAIN\user", "backup$"] {
+            validate_identity(name).unwrap();
+        }
     }
 
     #[test]
@@ -259,7 +280,6 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let options = ClosedRootOptions {
             root_directory: temporary.path().join("closed-roots/cix-test.service"),
-            gc_root_directory: temporary.path().join("gcroots"),
             identity_override: None,
             resolver_source: PathBuf::from("/etc/resolv.conf"),
         };
@@ -267,7 +287,6 @@ mod tests {
         prepare(&options).unwrap();
         prepare(&options).expect("a second preparation of the same root succeeds");
 
-        assert!(options.gc_root_directory.is_dir());
         assert!(options.root_directory.join("nss/passwd").is_file());
         assert_eq!(
             fs::read_to_string(options.root_directory.join("etc/hosts")).unwrap(),
