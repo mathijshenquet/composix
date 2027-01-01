@@ -3,6 +3,7 @@
 # /run/cix-compose/fake, and every call is appended to /run/cix-compose/calls.
 import os
 import sys
+import time
 
 FAKE = "/run/cix-compose/fake/"
 DEFAULTS = {
@@ -21,6 +22,8 @@ DEFAULTS = {
     "NeedDaemonReload": "no",
 }
 os.makedirs(FAKE, exist_ok=True)
+# HOST_TESTS_DELAY=0.3 makes each call as slow as on a slow CI machine.
+time.sleep(float(os.environ.get("HOST_TESTS_DELAY", "0")))
 arguments = sys.argv[1:]
 with open("/run/cix-compose/calls", "a") as calls:
     calls.write("systemctl " + " ".join(arguments) + "\n")
