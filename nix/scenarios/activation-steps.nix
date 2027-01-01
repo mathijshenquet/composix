@@ -113,6 +113,8 @@ let
     sys.exit(1 if problems else 0)
   '';
   setup = ''
+    import json
+    import time
     env = "CIX_STATE_DIR=/var/lib/cix-index "
     machine.succeed(env + "cix tag $(nix store add-path ${scenario.db}) scenario-db:v1")
     machine.succeed(env + "cix tag $(nix store add-path ${scenario.api "v1"}) scenario-api:v1")
@@ -156,6 +158,17 @@ let
         db = machine.succeed("systemctl show -p MainPID --value cix-s-db.service").strip()
         machine.succeed("touch /var/lib/cix-s-lease/var/lib/lease/warm-v1 /var/lib/cix-s-lease/var/lib/lease/warm-v2")
 
+    def until_no_candidate_warms():
+        # An up while a candidate warms up is refused (CIP-116): it says READY, or it stops.
+        record = "/var/lib/cix-compose/s/instances/lease.json"
+        for _ in range(120):
+            status, text = machine.execute(f"cat {record}")
+            candidate = json.loads(text)["main"].get("candidate") if status == 0 else None
+            if candidate is None or machine.succeed(f"systemctl show -P ActiveState cix-s-lease@{candidate}.service").strip() in ("inactive", "failed"):
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"the candidate {candidate} of lease neither said READY nor stopped")
+
     def like_a_boot():
         machine.succeed("systemctl stop cix-s.target && rm /run/systemd/system/cix-s[-.]* && systemctl daemon-reload")
 
@@ -177,6 +190,7 @@ let
                     if machine.execute("systemctl is-active --quiet " + parked.replace(" ", " || systemctl is-active --quiet "))[0] == 0:
                         print("STEP " + label + " " + str(n) + ": parked runs after a failed run")
                         failed.append(n)
+                until_no_candidate_warms()
                 status, output = up(final)
                 assert status == 0, label + " " + str(n) + ": the undisturbed up " + final + " failed: " + output
                 status, output = machine.execute("${pkgs.python3}/bin/python3 ${check} s " + (db if same_db else "-"))
