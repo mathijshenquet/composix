@@ -32,3 +32,10 @@ Other landmarks: `.dev/specs/track-*.md` (past agent specs; write new ones here)
 
 ## Session close (orchestrator)
 Append a dated entry to `.dev/LOG.md`: merged work, decisions taken (with D-numbers), open items *with Mathijs* vs open items *for agents*.
+
+## Facts agents got wrong before
+- A failed transient unit does not mean its program did not run. A systemd user manager can run
+  the main process and then fail a later control process (with a private `/dev/shm`, the
+  `ExecStopPost=+` GC-root cleanup fails at NAMESPACE). Only systemd-run's summary line
+  `Main processes terminated with:` tells the two apart; cix reads it and never retries a program
+  that ran. Duplicated app output in the tour is this class, not output read twice.
