@@ -82,6 +82,7 @@ scenario.nodeWith {
   users.groups.leaser = { };
 } ''
   import base64
+  import hashlib
   import json
   import time
 
@@ -90,9 +91,17 @@ scenario.nodeWith {
   machine.succeed(env + "cix tag $(nix store add-path ${web}) handover-web:v1")
 
   def compose(file, name, children):
-      document = {"cixCompose": 1, "name": name, "children": children}
-      body = base64.b64encode(json.dumps(document).encode()).decode()
-      machine.succeed(f"echo {body} | base64 -d > /tmp/scenario/{file}.json")
+      document = json.dumps({"cixCompose": 1, "name": name, "children": children}).encode()
+      body = base64.b64encode(document).decode()
+      path = f"/tmp/scenario/{file}.json"
+      # The console of the driver once seemed to lose part of a command, which base64 -d
+      # cannot notice: compare what arrived, show it, and write it once more.
+      for attempt in [1, 2]:
+          machine.succeed(f"echo {body} | base64 -d > {path}")
+          if machine.succeed(f"sha256sum {path}").split()[0] == hashlib.sha256(document).hexdigest():
+              return
+          print(f"compose {file}: attempt {attempt} arrived as: " + machine.succeed(f"cat {path}"))
+      raise AssertionError(f"compose {file}: the file differed from the document twice")
 
   def lease_service(version, linger=False, **extra):
       service = {"item": "handover-lease:v1", "env": {"VERSION": version}, "handover": {"within": "60s"}}
