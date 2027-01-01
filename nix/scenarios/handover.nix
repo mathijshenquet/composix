@@ -147,6 +147,8 @@ scenario.nodeWith {
   virtualisation = { cores = 4; memorySize = 2048; };
   # The test VM panics on every OOM kill, also one inside a cgroup.
   boot.kernel.sysctl."vm.panic_on_oom" = pkgs.lib.mkForce 0;
+  users.users.leaser = { isSystemUser = true; group = "leaser"; };
+  users.groups.leaser = { };
 } ''
   import base64
   import json
@@ -254,6 +256,7 @@ scenario.nodeWith {
       status, output = up(solo("v1"))
       assert status == 0, output
       assert record("solo", "lease")["target"] == "blue"
+      print("PrivatePIDs of blue :: " + machine.succeed("systemctl show -P PrivatePIDs " + unit("solo", "lease", "blue")))
       settled("solo", "lease")
 
   with subtest("steady: a crash brings back the target, a reboot starts only it"):
