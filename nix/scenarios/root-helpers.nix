@@ -50,6 +50,8 @@ scenario.node ''
   def check(unit, helper):
       text = machine.succeed(f"systemctl cat {unit}")
       assert helper in text, text
+      commands = [line for line in text.splitlines() if line.startswith("Exec") and "=+" in line]
+      assert commands and all("=+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
       log = machine.succeed(f"journalctl --no-pager -o cat -u {unit}")
       # The spy does load into the service itself, so the check can see it.
       assert "SPY uid" in log, log
@@ -75,11 +77,14 @@ scenario.node ''
           machine.succeed(env + "cix run --detach " + flag + "scenario-hostile:v1")
           unit = machine.succeed("systemctl list-units --plain --no-legend 'cix-run-*.service' | cut -d' ' -f1").strip()
           text = machine.succeed(f"systemctl cat {unit}")
-          assert "/run/cix/gcroots/" in text, text
+          commands = [line for line in text.splitlines() if line.startswith("Exec") and "=+" in line]
+          assert commands and all("=+${cix}/libexec/cix/clean-exec " in line.replace('"', "") for line in commands), commands
+          kept = machine.succeed(f"readlink /run/cix/gcroots/{unit}.units/*").split()
+          assert "${cix}" in kept, kept
           machine.succeed(f"systemctl stop {unit}")
           output = machine.succeed("journalctl --no-pager -o cat -u 'cix-run-*.service'")
           assert "SPY uid" in output, output
           assert "SPY uid 0" not in output and "SPY-BASH uid 0" not in output, output
           machine.fail("dmesg | grep SPY-AS-ROOT")
-          machine.succeed(f"test ! -e /run/cix/gcroots/{unit}.root")
+          machine.succeed(f"test ! -e /run/cix/gcroots/{unit}.root -a ! -e /run/cix/gcroots/{unit}.units")
 ''

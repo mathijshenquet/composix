@@ -595,6 +595,11 @@ fn add_closed_root(
             binary.display()
         );
     }
+    let nss = if mode == UnitMode::System && crate::host_command::on_host_mounts()? {
+        closed_root.root_directory().join("nss")
+    } else {
+        PathBuf::from("/etc")
+    };
     properties.push((
         "ExecStartPre".into(),
         crate::host_command::host_command(&format!(
@@ -602,7 +607,7 @@ fn add_closed_root(
             quote_exec_word(&binary.to_string_lossy()),
             quote_exec_word(&identity),
             quote_exec_word(&format!("/run/{identity_directory}")),
-            quote_exec_word(&closed_root.root_directory().join("nss").to_string_lossy())
+            quote_exec_word(&nss.to_string_lossy())
         ))?,
     ));
     Ok(())

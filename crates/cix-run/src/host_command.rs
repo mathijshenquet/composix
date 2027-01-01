@@ -12,6 +12,13 @@ pub fn host_command(command: &str) -> Result<String> {
     line(&launcher(&binary), command, cfg!(debug_assertions))
 }
 
+/// Whether a host command of a system unit runs on the mounts of the host: always, except in
+/// a debug build without a launcher.
+pub(crate) fn on_host_mounts() -> Result<bool> {
+    let binary = std::env::current_exe().context("finding cix for a host command")?;
+    Ok(!cfg!(debug_assertions) || launcher(&binary).is_file())
+}
+
 fn launcher(binary: &Path) -> PathBuf {
     let prefix = binary.parent().and_then(Path::parent);
     prefix
@@ -36,6 +43,26 @@ fn line(launcher: &Path, command: &str, debug_build: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_other_code_writes_a_plus_command() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for directory in ["cix-run/src", "cix-compose/src"] {
+            for entry in std::fs::read_dir(crates.join(directory)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|extension| extension != "rs")
+                    || path.ends_with("host_command.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let code = text.split("#[cfg(test)]").next().unwrap();
+                for plus in ["\"+{", "\"-+", "=+", "\"+/"] {
+                    assert!(!code.contains(plus), "{}: {plus}", path.display());
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_host_command_goes_through_the_launcher_or_is_refused() {

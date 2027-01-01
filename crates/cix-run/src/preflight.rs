@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::degradation::{unknown_assignment_names, warn_degradations};
+use crate::host_command::host_command;
 use crate::manager::{find_path_program, nonce, transient_command, with_unit_diagnostics};
 use crate::unit::{UnitDefinition, UnitDegradation};
 
@@ -131,13 +132,13 @@ pub(crate) fn settle(
 ) -> Result<Settled> {
     let rungs = if user { USER_RUNGS } else { SYSTEM_RUNGS };
     let harmless = harmless_program(has_root_directory(&full))?;
-    let key = cache_key(user, &probe_definition(&full, &harmless, user));
+    let key = cache_key(user, &probe_definition(&full, &harmless, user)?);
     let cached = key.as_ref().and_then(|key| load(user, key));
     let decision = match cached {
         Some(decision) => decision,
         None => {
             let mut probe = |definition: &UnitDefinition| {
-                probe_unit(user, &probe_definition(definition, &harmless, user))
+                probe_unit(user, &probe_definition(definition, &harmless, user)?)
             };
             let degraded = user.then_some(degraded);
             let decision = decide(&full, rungs, degraded, &mut probe)?;
@@ -373,7 +374,12 @@ fn has_root_directory(definition: &UnitDefinition) -> bool {
 /// manager applies only to control processes: a user manager ignores PrivateIPC for the main
 /// process and fails it in a control process. In system mode a `+` one after the stop stands in
 /// for the GC-root cleanup, added after the probe; under `--user` the real unit has none.
-fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> UnitDefinition {
+fn probe_definition(
+    definition: &UnitDefinition,
+    harmless: &str,
+    user: bool,
+) -> Result<UnitDefinition> {
+    let as_root = host_command(harmless)?;
     let mut properties = definition
         .properties
         .iter()
@@ -386,7 +392,10 @@ fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> 
                     .chars()
                     .take_while(|character| "@-:+!|".contains(*character))
                     .collect::<String>();
-                (name.clone(), format!("{prefix}{harmless}"))
+                match prefix.split_once('+') {
+                    Some((before, _)) => (name.clone(), format!("{before}{as_root}")),
+                    None => (name.clone(), format!("{prefix}{harmless}")),
+                }
             } else {
                 (name.clone(), value.clone())
             }
@@ -394,14 +403,14 @@ fn probe_definition(definition: &UnitDefinition, harmless: &str, user: bool) -> 
         .collect::<Vec<_>>();
     properties.push(("ExecStartPost".into(), harmless.into()));
     if !user {
-        properties.push(("ExecStopPost".into(), format!("+{harmless}")));
+        properties.push(("ExecStopPost".into(), as_root));
     }
-    UnitDefinition {
+    Ok(UnitDefinition {
         properties,
         argv: vec![harmless.into()],
         environment: Vec::new(),
         ..definition.clone()
-    }
+    })
 }
 
 /// A `true` the sandbox cannot hide: from the store, or, without a closed root, the system's.
@@ -591,18 +600,18 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect::<Vec<_>>()
         };
-        let user = probe_definition(&definition, "/bin/true", true);
+        let user = probe_definition(&definition, "/bin/true", true).unwrap();
         assert_eq!(user.argv, ["/bin/true"]);
         assert!(user.environment.is_empty());
         assert_eq!(user.properties, expected(&[]));
-        let system = probe_definition(&definition, "/bin/true", false);
+        let system = probe_definition(&definition, "/bin/true", false).unwrap();
         assert_eq!(
             system.properties,
             expected(&[("ExecStopPost", "+/bin/true")])
         );
 
         let closed = unit(&[("BindReadOnlyPaths", "/nix/store")]);
-        let closed = probe_definition(&closed, "/bin/true", true);
+        let closed = probe_definition(&closed, "/bin/true", true).unwrap();
         assert!(closed
             .properties
             .contains(&("BindReadOnlyPaths".into(), "/nix/store:/nix/store".into())));

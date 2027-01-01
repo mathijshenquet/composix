@@ -19,6 +19,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (geteuid() == 0) {
+        // Only the host's manager starts this. In a PID namespace of its own, PID 1 would be the service.
+        if (getppid() != 1) { fputs("clean-exec: root, but not started by the system manager\n", stderr); return 126; }
         int host = syscall(SYS_pidfd_open, 1, 0);
         if (host < 0 || setns(host, CLONE_NEWNS)) { perror("clean-exec: the mounts of the host"); return 126; }
         close(host);

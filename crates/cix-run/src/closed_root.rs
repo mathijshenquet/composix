@@ -153,8 +153,8 @@ pub fn remove(options: &ClosedRootOptions) -> Result<()> {
     }
 }
 
-/// `nss` holds the two files that the unit mounts at `/etc`. The launcher runs this on the
-/// mounts of the host; a user manager, and a debug build, run it on those of the unit.
+/// `nss` holds the two files that the unit mounts at `/etc`, or is `/etc` itself where this
+/// runs on the mounts of the unit: under a user manager, and in a debug build.
 pub fn write_nss_for_directory(identity: &str, directory: &Path, nss: &Path) -> Result<()> {
     validate_identity(identity)?;
     let metadata = fs::metadata(directory).with_context(|| {
@@ -167,7 +167,14 @@ pub fn write_nss_for_directory(identity: &str, directory: &Path, nss: &Path) -> 
     let uid = metadata.uid();
     let gid = metadata.gid();
     let (passwd, group) = synthetic_nss(identity, uid, gid);
-    let nss = if nss.is_dir() { nss } else { Path::new("/etc") };
+    if nss == Path::new("/etc") {
+        // Inside a closed root both names are one file. On the host this must write nothing.
+        let inside = [Path::new("/nss/passwd"), Path::new("/etc/passwd")].map(fs::metadata);
+        let same = matches!(&inside, [Ok(a), Ok(b)] if (a.dev(), a.ino()) == (b.dev(), b.ino()));
+        if !same {
+            bail!("refusing to write /etc/passwd: this is not a closed root");
+        }
+    }
     write_nss_file(&nss.join("passwd"), &passwd)?;
     write_nss_file(&nss.join("group"), &group)
 }
