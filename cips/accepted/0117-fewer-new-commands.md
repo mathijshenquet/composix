@@ -1,14 +1,15 @@
-# fewer-new-commands — three commands that CIP-115 and CIP-116 do not need
+# CIP-117: fewer-new-commands — two commands that CIP-115 and CIP-116 do not need
 
-Status: **draft** (2027-01-01). Amends
-[CIP-115](../accepted/0115-host-lifecycle.md) §3.1 and §3.2 and
-[CIP-116](../accepted/0116-blue-green.md) §3.4.
+Status: **accepted** (2027-01-01). Amends
+[CIP-115](0115-host-lifecycle.md) §3.1 and §3.2 and
+[CIP-116](0116-blue-green.md) §3.4.
 
 ## 1. The problem
 
 Every command is something to learn, document and keep. CIP-115 and CIP-116
-add three that an existing command, or cix itself, can do as well. None of
-them has been released, so dropping them now costs nothing.
+add three: `cix handover abort`, `cix activate` and `cix prune`. An existing
+command, or cix itself, can do the work of the first two. None of them has
+been released, so dropping them now costs nothing.
 
 ## 2. Prior work
 
@@ -35,20 +36,17 @@ either way. An abort had to refuse in that case.
 Only `cix-boot.service` needs it. It stays in the binary, hidden from `--help`
 and from the docs, like the other helpers. An operator uses `cix up`.
 
-### 3.3 `cix prune` goes, and `cix up` keeps the last 10 versions
+### 3.3 `cix prune --keep N` stays
 
-After a successful `cix up`, cix drops what is older than the last 10 versions
-of that composite, with its GC roots. It always keeps what is active, what is
-linked and what an unfinished change needs. `nix-collect-garbage` then frees
-the disk space, as it does now.
-
-The price: nobody can go back more than 10 versions without building again,
-and the number is fixed until somebody needs another one.
+Dropping old versions stays something the operator asks for. `cix up` removes
+none by itself. The draft proposed to drop the command and let `cix up` keep
+the last 10 versions.
 
 ### 3.4 What stays
 
 | new name | why an existing place does not fit |
 | --- | --- |
+| `cix prune --keep N` | removes what a rollback could use, so the operator decides |
 | `cix rollback --stop-first` | accepts a gap, so it must be asked for |
 | compose `restart`, `limits`, `shm.group`, `loopback` | policy of the host; the item cannot know it |
 | compose `handover` with `within` and `retire` | turns on a second instance; the times differ per service |
@@ -57,6 +55,13 @@ and the number is fixed until somebody needs another one.
 
 ## 4. Open questions
 
-1. **Does `rollback` replace `handover abort`?** Lean: yes.
-2. **Hide `cix activate`?** Lean: yes.
-3. **Drop `cix prune` and keep 10 versions?** Lean: yes.
+None left.
+
+## 5. Decision
+
+Adopted 2027-01-01 (Mathijs): `rollback` replaces `handover abort`, and
+`activate` becomes internal. `prune` stays for now, against the draft.
+
+## Changelog
+
+- 2027-01-01: drafted and adopted as CIP-117, with `cix prune` kept.

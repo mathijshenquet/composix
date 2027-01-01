@@ -130,8 +130,9 @@ from that.
 
 - **`within`** is how long `cix up` waits for `READY`. It has no upper limit.
   When it passes, `cix up` fails and names the target; both instances keep
-  running. The operator waits longer, or runs `cix handover abort api`, which
-  refuses when the candidate has become the target by then.
+  running. The operator waits longer, or runs `cix rollback`, which stops the
+  candidate ([CIP-117](0117-fewer-new-commands.md)). If the candidate has become
+  the target by then, it is an ordinary handover back.
 - **`cix up` fails at once** when the candidate exits before `READY`.
 - **`retire`** is optional. That long after `READY`, an old instance that still
   runs gets its stop signal. This serves a program that does not leave by
@@ -140,7 +141,7 @@ from that.
 - **An overlap shows** in `cix ps`, with a warning when it lasts longer than
   `within` or `retire`.
 - **A `cix up` during an overlap** is refused.
-- **`cix rollback`** is a handover to the version before. If the target hangs
+- **`cix rollback`**, outside an overlap, is a handover to the version before. If the target hangs
   with the lease it never gets it; `cix rollback --stop-first` then stops the
   target and accepts the gap.
 - **Nothing that cix restarts or retires takes an instance along.** Other units
@@ -205,3 +206,4 @@ off by default.
 - 2027-01-01: after a design review: the record names generations and the
   `READY` hook completes the deploy; lack of memory is a crash; no burst limit;
   failing hooks; `rollback --stop-first`.
+- 2027-01-01: amended by CIP-117: `cix rollback` replaces `cix handover abort`.

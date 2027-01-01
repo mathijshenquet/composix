@@ -1,8 +1,8 @@
-# host-lifecycle-details — choices made while building CIP-115 and CIP-116
+# CIP-119: host-lifecycle-details — choices made while building CIP-115 and CIP-116
 
-Status: **draft** (2027-01-01). Adds to
-[CIP-115](../accepted/0115-host-lifecycle.md) and
-[CIP-116](../accepted/0116-blue-green.md).
+Status: **accepted** (2027-01-01). Adds to
+[CIP-115](0115-host-lifecycle.md) and
+[CIP-116](0116-blue-green.md).
 
 ## 1. The problem
 
@@ -55,3 +55,12 @@ This is a separate change after CIP-115. Until then, cix warns on such a host.
 
 1. **Are the five choices in the table right?** Lean: yes.
 2. **Groups in `/run/userdb`?** Lean: yes.
+
+## 5. Decision
+
+Adopted 2027-01-01 (Mathijs), as recommended: the five choices in the table, and
+groups in `/run/userdb`.
+
+## Changelog
+
+- 2027-01-01: drafted and adopted as CIP-119.

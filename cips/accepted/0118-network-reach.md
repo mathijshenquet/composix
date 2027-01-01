@@ -1,8 +1,8 @@
-# network-reach — two places a service can still reach without asking
+# CIP-118: network-reach — two places a service can still reach without asking
 
-Status: **draft** (2027-01-01). Amends
-[CIP-115](../accepted/0115-host-lifecycle.md) §3.4 and
-[CIP-86](../accepted/0086-netns.md).
+Status: **accepted** (2027-01-01). Amends
+[CIP-115](0115-host-lifecycle.md) §3.4 and
+[CIP-86](0086-netns.md).
 
 ## 1. The problem
 
@@ -54,3 +54,12 @@ It lands as its own small change, with a VM test for both directions.
 
 1. **Leave loopback open for a service with a port?** Lean: yes, documented.
 2. **Close the pods' address range for `egress` in a pod?** Lean: yes.
+
+## 5. Decision
+
+Adopted 2027-01-01 (Mathijs), as recommended: a service with a port keeps loopback,
+and the docs say so; `egress` in a pod loses the address range of the pods.
+
+## Changelog
+
+- 2027-01-01: drafted and adopted as CIP-118.

@@ -46,8 +46,9 @@ P1 to P5 block even a trial with one listener that holds no key.
 - `/var/lib/cix-compose/<name>/active` names the generation that should
   run. It is also a GC root. `cix down` removes it, so a composite an
   operator stopped stays down after a reboot.
-- A new `cix activate --all` brings up every active generation, with no
-  build and no network. A oneshot `cix-boot.service` runs it at boot. It
+- A oneshot `cix-boot.service` brings up every active generation at boot,
+  with no build and no network. It uses an internal command, `cix activate`
+  ([CIP-117](0117-fewer-new-commands.md)). It
   also recreates what else lives in `/run`: network fragments and closed
   roots.
 - The flake gets a `nixosModules.default` that installs cix and
@@ -209,3 +210,5 @@ Adopted 2027-01-01 (Mathijs), as recommended:
 - 2027-01-01: adopted as CIP-115.
 - 2027-01-01: after a design review: what "up" means, an open change is
   recorded, no burst limit by default, no exception for a resolver on loopback.
+- 2027-01-01: amended by [CIP-117](0117-fewer-new-commands.md) (`activate` is internal),
+  [CIP-118](0118-network-reach.md) and [CIP-119](0119-host-lifecycle-details.md).
