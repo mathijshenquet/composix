@@ -76,7 +76,7 @@
         postInstall = ''
           install -Dm444 "${refusalsBpf}/refusals.bpf.o" "$out/share/cix/refusals.bpf.o"
           wrapProgram "$out/bin/cix" \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.nix pkgs.strace ]} \
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.coreutils pkgs.nix pkgs.strace ]} \
             --set CIX_RUNTIME_HELPER "$out/bin/cix" \
             --set CIX_REFUSALS_BPF "$out/share/cix/refusals.bpf.o"
           install -Dm0644 ${./nix/cix-boot.service} "$out/lib/systemd/system/cix-boot.service"
@@ -152,6 +152,9 @@
         scenario-refusals = import ./nix/scenarios/refusals.nix { inherit pkgs cix; };
         scenario-boot = import ./nix/scenarios/boot.nix { inherit pkgs cix; };
         scenario-failed-up = import ./nix/scenarios/failed-up.nix { inherit pkgs cix; };
+        scenario-activation-restart = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).restart;
+        scenario-activation-repair = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).repair;
+        scenario-activation-power = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).power;
         scenario-host-switch = import ./nix/scenarios/host-switch.nix { inherit pkgs cix; };
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json
