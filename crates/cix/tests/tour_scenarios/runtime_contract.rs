@@ -101,7 +101,7 @@ START runtime-observer
     .expect("writing runtime Cixfile");
     fs::write(
         doc.base.join("observer.sh"),
-        "#!/bin/bash\nset -eu\nprintf '%s\\n' 'observer ready'\nexec sleep 300\n",
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' 'observer ready'\nexec sleep 300\n",
     )
     .expect("writing runtime observer");
     {
@@ -176,7 +176,7 @@ START runtime-observer
     assert!(inspected_runtime.contains("\"unit\""));
     assert!(inspected_runtime.contains("StateDirectory"));
     let health_properties = doc.sh_with_env(
-        "systemctl --user show \"$unit\" -p TimeoutStartUSec -p WatchdogUSec -p Restart",
+        "systemctl --user show \"$unit\" -p TimeoutStartUSec -p WatchdogUSec -p Restart | sort",
         &[("unit", &first_web_unit)],
         true,
     );
@@ -353,7 +353,7 @@ START runtime-observer
         .expect("scheduled APP printed its timer")
         .to_owned();
     let shown = doc.sh_with_env(
-        "systemctl --user show \"$timer\" -p Id -p ActiveState -p Unit",
+        "systemctl --user show \"$timer\" -p Id -p ActiveState -p Unit | sort",
         &[("timer", &timer)],
         true,
     );

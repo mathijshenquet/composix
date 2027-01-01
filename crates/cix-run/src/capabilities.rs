@@ -334,6 +334,10 @@ fn verify_directives(properties: &[(String, String)]) -> Result<BTreeMap<String,
         .tempfile()
         .context("creating systemd-analyze verify capability probe unit")?;
     writeln!(unit, "[Service]")?;
+    let executable = std::env::current_exe()
+        .context("finding an executable for the capability probe unit")?
+        .display()
+        .to_string();
     let offered = properties
         .iter()
         .cloned()
@@ -342,6 +346,9 @@ fn verify_directives(properties: &[(String, String)]) -> Result<BTreeMap<String,
                 .iter()
                 .map(|name| ((*name).into(), "yes".into())),
         )
+        // The analyzer fails on a command that is not an executable file, and the
+        // real one may exist only inside the service's own root.
+        .chain(["ExecStart", "ExecStartPre"].map(|name| (name.into(), executable.clone())))
         .collect::<BTreeMap<_, _>>();
     for (name, value) in offered {
         writeln!(unit, "{name}={value}")?;
@@ -379,8 +386,6 @@ const ALL_USER_DIRECTIVES: &[&str] = &[
     "DeviceAllow",
     "DevicePolicy",
     "Environment",
-    "ExecStart",
-    "ExecStartPre",
     "KillSignal",
     "LockPersonality",
     "LogsDirectory",
@@ -417,17 +422,7 @@ fn rejected_directives(diagnostics: &str) -> BTreeMap<String, String> {
     diagnostics
         .lines()
         .filter_map(|line| {
-            let name = line
-                .split_once("Unknown assignment: ")
-                .and_then(|(_, assignment)| assignment.split_once('=').map(|(name, _)| name))
-                .or_else(|| {
-                    line.split_once("Unknown lvalue '")
-                        .and_then(|(_, rest)| rest.split_once('\'').map(|(name, _)| name))
-                })
-                .or_else(|| {
-                    line.split_once("Unknown key name '")
-                        .and_then(|(_, rest)| rest.split_once('\'').map(|(name, _)| name))
-                })?;
+            let name = crate::degradation::unknown_directive(line)?;
             // Quote only the analyzer's message: the line prefixes it with the
             // ephemeral probe unit path (/tmp/.tmpXXXXXX.service:NN:), which is
             // meaningless to users and made every degraded render differ (the

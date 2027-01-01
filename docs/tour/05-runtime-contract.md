@@ -105,7 +105,7 @@ HTTPServer(("127.0.0.1", 8420), Handler).serve_forever()
 #### `observer.sh`
 
 ```
-#!/bin/bash
+#!/bin/sh
 set -eu
 printf '%s\n' 'observer ready'
 exec sleep 300
@@ -167,7 +167,7 @@ $ cix inspect --runtime --user "$unit" | jq '{unit, state, properties:{PrivateNe
 ```
 
 ```sh
-$ systemctl --user show "$unit" -p TimeoutStartUSec -p WatchdogUSec -p Restart
+$ systemctl --user show "$unit" -p TimeoutStartUSec -p WatchdogUSec -p Restart | sort
 Restart=on-failure
 TimeoutStartUSec=10s
 WatchdogUSec=6s
@@ -294,10 +294,10 @@ cix-run-cleanup-NONCE.timer
 ```
 
 ```sh
-$ systemctl --user show "$timer" -p Id -p ActiveState -p Unit
-Unit=cix-run-cleanup-NONCE.service
-Id=cix-run-cleanup-NONCE.timer
+$ systemctl --user show "$timer" -p Id -p ActiveState -p Unit | sort
 ActiveState=active
+Id=cix-run-cleanup-NONCE.timer
+Unit=cix-run-cleanup-NONCE.service
 ```
 
 ```sh

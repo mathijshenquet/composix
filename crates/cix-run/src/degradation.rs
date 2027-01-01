@@ -18,18 +18,22 @@ pub(crate) fn without_properties(definition: &UnitDefinition, names: &[&str]) ->
     definition
 }
 
+/// The directive that one line of systemd output calls unknown. The wording differs per systemd version.
+pub(crate) fn unknown_directive(line: &str) -> Option<&str> {
+    if let Some((_, assignment)) = line.split_once("Unknown assignment: ") {
+        return assignment.split_once('=').map(|(name, _)| name);
+    }
+    ["Unknown lvalue '", "Unknown key name '", "Unknown key '"]
+        .into_iter()
+        .find_map(|prefix| line.split_once(prefix))
+        .and_then(|(_, rest)| rest.split_once('\'').map(|(name, _)| name))
+}
+
 pub(crate) fn unknown_assignment_names(diagnostics: &str) -> Vec<String> {
     diagnostics
         .lines()
-        .filter_map(|line| {
-            line.split_once("Unknown assignment: ")
-                .and_then(|(_, assignment)| assignment.split_once('=').map(|(name, _)| name))
-                .or_else(|| {
-                    line.split_once("Unknown key name '")
-                        .and_then(|(_, rest)| rest.split_once('\'').map(|(name, _)| name))
-                })
-                .map(str::to_owned)
-        })
+        .filter_map(unknown_directive)
+        .map(str::to_owned)
         .collect()
 }
 
@@ -75,6 +79,13 @@ mod tests {
     fn runtime_unknown_assignment_parser_is_directive_specific() {
         assert_eq!(
             unknown_assignment_names("Unknown assignment: PrivatePIDs=yes\n"),
+            vec!["PrivatePIDs"]
+        );
+        // systemd 262
+        assert_eq!(
+            unknown_assignment_names(
+                "/tmp/p.service:4: Unknown key 'PrivatePIDs' in section [Service], ignoring.\n"
+            ),
             vec!["PrivatePIDs"]
         );
     }

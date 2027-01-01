@@ -179,7 +179,7 @@ ENTRYPOINT ["/usr/local/bin/start"]
 "#,
     )
     .expect("writing five-line source Dockerfile");
-    fs::write(twins.join("start"), "#!/bin/bash\nexec hello\n")
+    fs::write(twins.join("start"), "#!/bin/sh\nexec hello\n")
         .expect("writing faithful launcher source");
     {
         use std::os::unix::fs::PermissionsExt;

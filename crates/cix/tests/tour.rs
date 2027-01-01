@@ -387,6 +387,7 @@ impl Doc {
             .current_dir(&self.base)
             .env("CIX_STATE_DIR", state_dir)
             .env("CIX_RUNTIME_HELPER", tour_runtime_helper())
+            .env("LC_ALL", "C")
             .env("PATH", path);
         for (name, value) in variables {
             process.env(name, value);

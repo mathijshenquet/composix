@@ -153,7 +153,8 @@ mod tests {
         assert_eq!(shell.source, ShellSource::OperatorPath);
         assert!(shell.path == Path::new("/usr/bin/sh") || shell.path == Path::new("/bin/sh"));
 
-        let command = resolve_program("id", &BTreeMap::new()).unwrap();
-        assert!(command == Path::new("/usr/bin/id") || command == Path::new("/bin/id"));
+        // Only `sh` is sure to exist there: NixOS has nothing else in /bin.
+        let command = resolve_program("sh", &BTreeMap::new()).unwrap();
+        assert_eq!(command, shell.path);
     }
 }
