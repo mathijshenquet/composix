@@ -334,8 +334,9 @@ pub(crate) fn hook(composite: &str, service: &str, instance: &str, event: &str) 
     if !INSTANCES.contains(&instance) {
         bail!("{instance:?} is not an instance");
     }
+    let entered = enter_host_mounts();
     match event {
-        "condition" => match condition(composite, service, instance) {
+        "condition" => match entered.and_then(|()| condition(composite, service, instance)) {
             Ok(Condition::Start) => Ok(()),
             Ok(Condition::NotWanted) => std::process::exit(1),
             Err(error) => {
@@ -343,10 +344,25 @@ pub(crate) fn hook(composite: &str, service: &str, instance: &str, event: &str) 
                 std::process::exit(255)
             }
         },
-        "ready" => ready(composite, service, instance),
-        "stopped" => stopped(composite, service, instance),
+        "ready" => entered.and_then(|()| ready(composite, service, instance)),
+        "stopped" => entered.and_then(|()| stopped(composite, service, instance)),
         _ => bail!("{event:?} is not an instance hook"),
     }
+}
+
+/// systemd 261 runs a `+` command in the unit's mount namespace, though without its
+/// other restrictions: there a hook sees the unit's `/var/lib`, not the host's, and so no
+/// record. It joins the mount namespace of PID 1 first; it is still one thread then, as
+/// `setns` needs.
+fn enter_host_mounts() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let host = fs::File::open("/proc/1/ns/mnt").context("opening the mount namespace of PID 1")?;
+    // SAFETY: setns only reads the descriptor, which stays open for the call.
+    if unsafe { libc::setns(host.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("joining the mount namespace of PID 1");
+    }
+    Ok(())
 }
 
 /// What the condition hook answers systemd.

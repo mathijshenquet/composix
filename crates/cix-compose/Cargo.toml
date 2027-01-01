@@ -16,4 +16,5 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 tempfile = "3"
 hmac.workspace = true
+libc.workspace = true
 sha2.workspace = true
