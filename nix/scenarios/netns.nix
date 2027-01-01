@@ -225,6 +225,9 @@ scenario.nodeWith {
   machine.succeed("test ! -e /run/netns/cix-netns-a-netns")
   machine.succeed("test ! -e /run/netns/cix-netns-b-netns")
   machine.succeed("test -n $(jq -r '.leases[\"netns/a\"].host' /var/lib/cix-compose/ipam.json)")
+  # The leases lie beside the composites, and are none.
+  output = machine.succeed("cix prune --keep 1 2>&1")
+  assert "pruned netns" in output and "ipam" not in output, output
   machine.succeed("systemctl reset-failed 'cix-netns*' || true")
   machine.succeed("test -z \"$(systemctl list-units --all --no-legend 'cix-netns*' | awk 'NF { print $1 }')\"")
 ''
