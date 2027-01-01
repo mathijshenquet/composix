@@ -23,8 +23,9 @@ test:
 5. A failing hook never takes a healthy service down.
 6. `cix up` waits without holding the host-wide lock, at most `within`, and
    fails at once when the candidate exits before `READY`.
-7. `cix handover abort`, `cix rollback` and `cix rollback --stop-first` act as in
-   §3.4. An abort that races with `READY` never stops the target.
+7. `cix rollback` and `cix rollback --stop-first` act as in §3.4. During an overlap
+   `rollback` stops the candidate (CIP-117; there is no `handover abort`). When it
+   races with `READY` it never stops the target; it becomes a handover back.
 8. `retire` sends the stop signal once, never SIGKILL, and only to an instance
    that is not the target.
 9. Nothing that cix restarts or retires takes an instance along.
@@ -33,10 +34,17 @@ Tests: `docs/guides/without-a-gap.md` runs as the check `guide-without-a-gap` an
 must pass as written. If the guide is wrong, change it and say why. Add
 `nix/scenarios/handover.nix` for what the guide leaves out: a crash and a reboot
 in each phase, a shutdown during an overlap, a power cut right after `READY`, an
-unreadable record, a process that runs out of memory, an abort that races with
+unreadable record, a process that runs out of memory, a rollback that races with
 `READY`, `cix up` killed while it waits, and a service that uses only `retire`.
 Every scenario ends with the same two checks: never two active at once, and
 exactly one instance runs or restarts.
+
+The transaction of CIP-115 (`crates/cix-compose/src/activation.rs`) has one repair
+rule: converge to `active`, with a journal that only grows. Extend that rule to
+instances; do not build a second one beside it. Its test that disturbs every step
+must cover a handover too.
+
+Write no new command, flag or environment variable that the CIPs do not name.
 
 The code for instances goes in its own module. Do not spread `blue` and `green`
 over the existing ones; a service without `handover` keeps its unit name.
