@@ -174,4 +174,17 @@ Phasing as §3.4: audit-gate era first, then the only runtime.
 
 ## Changelog
 
+- 2027-01-01: phase 2. The closed root is the only runtime and the flag `--closed-root` is gone
+  (Mathijs: closed root by default, after a test of all examples). That test ran all 52 VM checks
+  and the workspace tests, and led to these changes and refinements:
+  - §3.1: a service with a port below 1024 runs without `PrivateUsers=`. Before, it was refused.
+  - §3.2: `CLAIM egress` outside a pod also brings the host's `/etc/hosts`.
+  - `--user`: cix writes the user files before the start, since a user manager fails a `+` command
+    next to a mount namespace; until now no closed root worked there. Where the sandbox cannot be
+    built at all, the degraded mode of D13 applies, with an open root and a warning.
+  - `/bin` of the root is a directory. systemd links a missing one to `usr/bin`, and then
+    `/usr/bin/env` was a link to itself for every item that imports an `env`.
+  - `cix debug` has the same root, and takes programs only from the item or the store.
+  - A script that starts with `#!/bin/sh` is refused with the line to write instead.
+  - A generation of an older cix keeps its open root, also after a rollback to it.
 - 2026-08-02: phase 1 implemented opt-in closed-root compilation and the exhaustive example/corpus audit VM.

@@ -121,8 +121,8 @@ scenario.nodeWith {
       compose(name, "solo", {"lease": service})
       return name
 
-  def up(file, flags=""):
-      return machine.execute(env + f"cix up {flags}/tmp/scenario/" + file + ".json 2>&1")
+  def up(file):
+      return machine.execute(env + f"cix up /tmp/scenario/" + file + ".json 2>&1")
 
   def up_in_background(file):
       # The driver runs each command with set -e, which the subshell would inherit.
@@ -476,14 +476,14 @@ scenario.nodeWith {
       machine.succeed("systemctl stop " + unit("solo", "lease", old))
       settled("solo", "lease")
 
-  with subtest("in closed roots: a whole handover and a reboot"):
+  with subtest("a long name: a whole handover and a reboot"):
       # Longer than the 31 characters of a user name, so systemd names the dynamic user by a hash.
       sealed = "sealed-instances-of-a-long-name"
       def owner(colour):
           return machine.succeed(f"ps -o uid=,user:40= -p $(systemctl show -P MainPID {unit(sealed, 'lease', colour)})").split()
       compose("sealed-1", sealed, {"lease": lease_service("c1")})
       compose("sealed-2", sealed, {"lease": lease_service("c2")})
-      status, output = up("sealed-1", "--closed-root ")
+      status, output = up("sealed-1")
       assert status == 0, output
       settled(sealed, "lease")
       wait_for_log(sealed, "lease", "blue c1 active")
@@ -493,7 +493,7 @@ scenario.nodeWith {
       assert user[1].startswith("_du"), user
       machine.succeed(f"systemctl show -P RootDirectory {unit(sealed, 'lease', 'blue')} | grep -Fx /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')}")
       sign(sealed, "lease", "warm-c2")
-      status, output = up("sealed-2", "--closed-root ")
+      status, output = up("sealed-2")
       assert status == 0, output
       place = settled(sealed, "lease")
       assert place["target"] == "green", place

@@ -42,6 +42,7 @@ pub struct Manifest {
     pub pods: BTreeMap<String, ManifestPod>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub network_files: BTreeSet<String>,
+    /// False only in a generation of an older cix, which a rollback can bring back.
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed_root: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,20 +172,10 @@ pub fn build_generation(
     compose_path: &Path,
     capabilities: &HostCapabilities,
 ) -> Result<BuiltGeneration> {
-    build_generation_with_closed_root(checked, compose_path, capabilities, false)
-}
-
-pub fn build_generation_with_closed_root(
-    checked: &CheckResult,
-    compose_path: &Path,
-    capabilities: &HostCapabilities,
-    closed_root: bool,
-) -> Result<BuiltGeneration> {
     build_generation_with_leases(
         checked,
         compose_path,
         capabilities,
-        closed_root,
         &default_leases(checked),
         Path::new("/etc/resolv.conf"),
     )
@@ -194,7 +185,6 @@ pub(crate) fn build_generation_with_leases(
     checked: &CheckResult,
     compose_path: &Path,
     capabilities: &HostCapabilities,
-    closed_root: bool,
     leases: &BTreeMap<String, PodLease>,
     resolver_source: &Path,
 ) -> Result<BuiltGeneration> {
@@ -207,7 +197,6 @@ pub(crate) fn build_generation_with_leases(
         compose_path,
         &generation,
         capabilities,
-        closed_root,
         leases,
         resolver_source,
     )?;
@@ -227,22 +216,11 @@ pub fn render_generation(
     generation: &Path,
     capabilities: &HostCapabilities,
 ) -> Result<Manifest> {
-    render_generation_with_closed_root(checked, compose_path, generation, capabilities, false)
-}
-
-pub fn render_generation_with_closed_root(
-    checked: &CheckResult,
-    compose_path: &Path,
-    generation: &Path,
-    capabilities: &HostCapabilities,
-    closed_root: bool,
-) -> Result<Manifest> {
     render_generation_with_leases(
         checked,
         compose_path,
         generation,
         capabilities,
-        closed_root,
         &default_leases(checked),
         Path::new("/etc/resolv.conf"),
     )
@@ -253,7 +231,6 @@ fn render_generation_with_leases(
     compose_path: &Path,
     generation: &Path,
     capabilities: &HostCapabilities,
-    closed_root: bool,
     leases: &BTreeMap<String, PodLease>,
     resolver_source: &Path,
 ) -> Result<Manifest> {
@@ -267,7 +244,7 @@ fn render_generation_with_leases(
     write_json(&generation.join("compose.json"), &checked.compose)?;
     write_json(&generation.join("cix.lock"), &checked.lock)?;
 
-    let rendered = render_units(checked, capabilities, closed_root, leases, resolver_source)?;
+    let rendered = render_units(checked, capabilities, leases, resolver_source)?;
     for (name, text) in &rendered.units {
         fs::write(units_dir.join(name), text)
             .with_context(|| format!("writing generated unit {name}"))?;
@@ -294,7 +271,6 @@ struct Rendered {
 fn render_units(
     checked: &CheckResult,
     capabilities: &HostCapabilities,
-    closed_root: bool,
     leases: &BTreeMap<String, PodLease>,
     resolver_source: &Path,
 ) -> Result<Rendered> {
@@ -498,12 +474,6 @@ fn render_units(
             .pod
             .as_ref()
             .map(|pod| PathBuf::from(format!("/run/netns/{}", namespace_name(composite, pod))));
-        if checked_service.pod.is_some() && checked_service.egress && !closed_root {
-            extra_properties.push((
-                "BindReadOnlyPaths".into(),
-                format!("{}:/etc/resolv.conf", resolver_source.display()),
-            ));
-        }
         if checked.compose.log_namespace {
             extra_properties.push(("LogNamespace".into(), format!("cix-{composite}")));
         }
@@ -695,18 +665,14 @@ fn render_units(
                             ipc_namespace,
                         }
                     }),
-                    closed_root: closed_root
-                        .then(|| {
-                            let options = options_for_unit(unit, false)?;
-                            Ok::<_, anyhow::Error>(
-                                if checked_service.pod.is_some() && checked_service.egress {
-                                    options.with_resolver_source(resolver_source)
-                                } else {
-                                    options
-                                },
-                            )
-                        })
-                        .transpose()?,
+                    closed_root: Some({
+                        let options = options_for_unit(unit, false)?;
+                        if checked_service.pod.is_some() && checked_service.egress {
+                            options.with_resolver_source(resolver_source)
+                        } else {
+                            options
+                        }
+                    }),
                 },
                 capabilities,
             )
@@ -972,7 +938,7 @@ fn render_units(
             services: manifest_services,
             pods: manifest_pods,
             network_files: network_files.keys().cloned().collect(),
-            closed_root,
+            closed_root: true,
             degradations,
         },
     })

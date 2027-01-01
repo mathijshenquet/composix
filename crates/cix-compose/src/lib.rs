@@ -38,8 +38,7 @@ mod resolve;
 mod runtime;
 
 pub use generation::{
-    build_generation, build_generation_with_closed_root, render_generation,
-    render_generation_with_closed_root, BuiltGeneration, Manifest, ManifestDegradation,
+    build_generation, render_generation, BuiltGeneration, Manifest, ManifestDegradation,
 };
 pub use model::{Child, Compose, ComposeService, Group, Lock};
 pub use resolve::{load_and_check, CheckResult, UpdateRequest};

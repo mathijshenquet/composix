@@ -78,7 +78,7 @@ product ("we tell you exactly what does not work").
 networking era (named networks, netns, D26/D27), swarm/cluster
 wholesale, resource limits (compose era), secrets/configs, scale,
 `cix init`/prune sugar, SBOM tooling, k8s waves ≥1 (lean: post-0.1),
-TAG (deferred), LET-lists, closed-root phase-2 flip. 0.1 presents
+TAG (deferred), LET-lists. 0.1 presents
 these as the roadmap ledger, not as absences.
 
 ## 3. Recommendation

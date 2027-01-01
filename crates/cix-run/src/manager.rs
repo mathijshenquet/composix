@@ -108,7 +108,6 @@ pub(crate) fn run_resolved(
         &config,
         options.user,
         &unit_options,
-        options.closed_root,
     )?;
     if options.detach {
         println!("{}", started.name);
@@ -131,7 +130,6 @@ pub fn start_service(
         config,
         user,
         &UnitCompileOptions::cix_run(service_name),
-        false,
     )
 }
 
@@ -142,13 +140,10 @@ fn start_service_with_options(
     config: &ResolvedConfig,
     user: bool,
     unit_options: &UnitCompileOptions,
-    closed_root: bool,
 ) -> Result<StartedUnit> {
     let name = format!("cix-run-{service_name}-{}.service", nonce());
     let mut unit_options = unit_options.clone();
-    if closed_root {
-        unit_options.closed_root = Some(prepared_root(&name, user)?);
-    }
+    unit_options.closed_root = Some(prepared_root(&name, user)?);
     let mode = if user {
         UnitMode::UserFull
     } else {
@@ -187,7 +182,7 @@ fn start_service_with_options(
     })
 }
 
-fn prepared_root(unit: &str, user: bool) -> Result<ClosedRootOptions> {
+pub(crate) fn prepared_root(unit: &str, user: bool) -> Result<ClosedRootOptions> {
     let root = options_for_unit(unit, user)?;
     if user {
         prepare_for_user(&root)?;
@@ -233,13 +228,10 @@ pub(crate) fn build_app_unit(
     service: &Service,
     config: &ResolvedConfig,
     mode: UnitMode,
-    closed_root: bool,
     unit_name: &str,
 ) -> Result<UnitDefinition> {
     let mut options = app_unit_options(service_name);
-    if closed_root {
-        options.closed_root = Some(prepared_root(unit_name, mode != UnitMode::System)?);
-    }
+    options.closed_root = Some(prepared_root(unit_name, mode != UnitMode::System)?);
     let build = |capabilities: &HostCapabilities| {
         build_unit_with_options(
             output,
@@ -428,7 +420,8 @@ fn without_unit(directory: &Path, suffix: &str, user: bool) -> Vec<PathBuf> {
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let unit = entry.file_name().to_str()?.strip_suffix(suffix)?.to_owned();
-            (unit.starts_with("cix-run-") && unit.ends_with(".service") && !young(&entry.path()))
+            let ours = unit.starts_with("cix-run-") || unit.starts_with("cix-debug-");
+            (ours && unit.ends_with(".service") && !young(&entry.path()))
                 .then_some((unit, entry.path()))
         })
         .collect::<Vec<_>>();
@@ -1158,7 +1151,6 @@ mod tests {
             identity: Some("operator".into()),
             detach: true,
             schedule: None,
-            closed_root: false,
             user: false,
         };
         let compiled = materialize_run_directories(&mut service, &options).unwrap();

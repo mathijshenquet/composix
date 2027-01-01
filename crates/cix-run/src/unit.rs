@@ -568,6 +568,10 @@ fn add_closed_root(
             "BindReadOnlyPaths".into(),
             format!("{resolver}:/etc/resolv.conf"),
         ));
+        if options.network_namespace.is_none() {
+            // On the network of the host its names count too.
+            properties.push(("BindReadOnlyPaths".into(), "-/etc/hosts".into()));
+        }
     }
     if systemd_version < 257 {
         // Before v257, MountAPIVFS did not imply BindLogSockets; RootDirectory

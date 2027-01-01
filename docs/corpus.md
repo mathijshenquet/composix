@@ -125,7 +125,7 @@ live inside the cell prose of the case that records them.
 
 ### CIP-84 closed-root audit
 
-The phase-1 sealed-root VM reproduces and probes every pack member, plus the
+The sealed-root VM reproduces and probes every pack member, plus the
 Adminer, Caddy, Memcached, NATS, nginx, phpMyAdmin, Redis, Renovate, Tomcat,
 and Traefik unary corpus contracts and the complete six-member Mastodon compose
 contract. For the regenerated twins, that VM's Caddy, Memcached, NATS, nginx,

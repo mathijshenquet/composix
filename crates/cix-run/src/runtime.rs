@@ -20,7 +20,6 @@ pub struct RunOptions {
     pub identity: Option<String>,
     pub detach: bool,
     pub schedule: Option<String>,
-    pub closed_root: bool,
     pub user: bool,
 }
 
@@ -32,15 +31,9 @@ pub fn run(options: RunOptions, resolver: &dyn InstallableResolver) -> Result<()
         );
     }
     if options.user {
-        if options.closed_root {
-            eprintln!(
-                "warning: --user is degraded development mode; CIP-84 keeps the sealed root for dev/prod parity, but the user manager may still reject individual namespace controls through the D13 fallback"
-            );
-        } else {
-            eprintln!(
-                "warning: --user is degraded development mode; the system manager with DynamicUser is the supported runtime target; filesystem mounts cannot be projected and CIX_APP names the real store path"
-            );
-        }
+        eprintln!(
+            "warning: --user is degraded development mode; the system manager with DynamicUser is the supported runtime target, and where the user manager cannot build the sandbox cix drops it and says so"
+        );
     }
     match target.kind {
         ManifestKind::Service => {

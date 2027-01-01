@@ -13,7 +13,7 @@ use sha2::Sha256;
 
 use crate::{
     activation::{self, load_manifest, service_unit_name, Layout, Mode, Outcome},
-    build_generation_with_closed_root,
+    build_generation,
     cli::CleanWhat,
     generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
     host::{
@@ -54,7 +54,7 @@ pub fn check(store: &cix_index::Store, compose_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) -> Result<()> {
+pub fn diff(store: &cix_index::Store, compose_path: &Path) -> Result<()> {
     let checked = load_and_check(store, compose_path, UpdateRequest::None)?;
     warn_check_warnings(&checked);
     let old = active_generation(&checked.compose.name)?;
@@ -63,8 +63,7 @@ pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) ->
     }
     let old_manifest = old.as_deref().map(load_manifest).transpose()?;
     let capabilities = capabilities_for_diff(old_manifest.as_ref());
-    let built =
-        build_generation_with_closed_root(&checked, compose_path, &capabilities, closed_root)?;
+    let built = build_generation(&checked, compose_path, &capabilities)?;
     let sources = instances::sources(&checked.compose.name)?;
     let report = compare_generations(old.as_deref(), &built.store_path, &sources)?;
     if report.is_empty() {
@@ -77,12 +76,7 @@ pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) ->
     Ok(())
 }
 
-pub fn up(
-    store: &cix_index::Store,
-    compose_path: &Path,
-    update: UpdateRequest,
-    closed_root: bool,
-) -> Result<()> {
+pub fn up(store: &cix_index::Store, compose_path: &Path, update: UpdateRequest) -> Result<()> {
     require_root("cix up")?;
     let name = Compose::load(compose_path)?.name;
     validate_composite_name(&name)?;
@@ -106,7 +100,6 @@ pub fn up(
         &checked,
         compose_path,
         &capabilities,
-        closed_root,
         &leases,
         &resolver_source,
     );

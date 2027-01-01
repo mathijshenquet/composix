@@ -197,11 +197,8 @@ cat: /dev/shm/wind: No such file or directory
 [exit 1]
 ```
 
-Files of the host that every user may read stay readable for a service, such as
-those on a data disk. `cix up --closed-root compose.json` closes that too: the
-service then starts from an empty root with only its own things in it. Use it for
-a service that talks to strangers, and give the flag at every `cix up`, since the
-next one without it opens the root again. See
+The same holds for the files of the host, also those that every user may read: a
+service starts from an empty root with only its own things in it. See
 [Closed root](../cixfile.md#closed-root).
 
 ## A crash

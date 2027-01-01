@@ -52,13 +52,9 @@ scenario.node ''
           machine.succeed(f"systemctl restart {unit}")
       check(2)
 
-  with subtest("also in a closed root"):
-      machine.succeed(env + "cix up --closed-root /tmp/scenario/names.json")
-      check(3)
-
   with subtest("the state stays after down"):
       machine.succeed(env + "cix down names")
-      machine.succeed("test $(cat /var/lib/private/cix-names-*/var/lib/data/name | wc -l) = 9")
+      machine.succeed("test $(cat /var/lib/private/cix-names-*/var/lib/data/name | wc -l) = 6")
 
   with subtest("state under the name that an older cix used stops the up"):
       machine.succeed("""jq 'del(.children.my)' ${compose} > /tmp/scenario/alone.json""")
@@ -68,7 +64,7 @@ scenario.node ''
       assert move in output, output
       machine.succeed(move)
       machine.succeed(env + "cix up /tmp/scenario/alone.json")
-      machine.wait_until_succeeds(f"journalctl --no-pager -o cat -u {units['hyphen']} | grep -Fx 'count 4'", timeout=30)
+      machine.wait_until_succeeds(f"journalctl --no-pager -o cat -u {units['hyphen']} | grep -Fx 'count 3'", timeout=30)
 
   with subtest("a composite does not get the unit, the user and the data of another"):
       machine.succeed("""jq '.name = "names-my" | .children = {api: .children.my.children.api}' ${compose} > /tmp/scenario/clash.json""")

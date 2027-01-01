@@ -64,7 +64,6 @@ fn settled_app_unit(
             &target.service,
             &config,
             mode,
-            options.closed_root,
             &format!("cix-run-{}-{role}.service", target.name),
         )
     };

@@ -165,7 +165,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl show " + pid_unit + " --property=ExecStopPost --value | grep -F " + pid_root)
     machine.succeed("find /nix/var/nix/gcroots/auto -type l -lname " + pid_root + " | grep -q .")
     machine.succeed("systemctl show " + pid_unit + " --property=PrivatePIDs --value | grep -Fx yes")
-    machine.succeed("cix exec " + pid_unit + " --root -- /bin/sh -c 'read -r comm < /proc/1/comm; test \"$comm\" = pid-probe'")
+    machine.succeed("cix exec " + pid_unit + " --root -- ${pkgs.bash}/bin/sh -c 'read -r comm < /proc/1/comm; test \"$comm\" = pid-probe'")
     machine.succeed("systemctl stop " + pid_unit)
     machine.succeed("test ! -L " + pid_root)
 

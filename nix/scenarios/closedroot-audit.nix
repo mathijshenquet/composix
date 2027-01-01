@@ -513,7 +513,7 @@ scenario.node ''
 
   def audit(item, probe, port_override=None):
       added_item = machine.succeed("nix-store --add " + item).strip()
-      command = "cix run --closed-root --detach " + added_item
+      command = "cix run --detach " + added_item
       if port_override is not None:
           command += " -p " + port_override
       unit = machine.succeed(command).strip().splitlines()[-1]
@@ -526,7 +526,7 @@ scenario.node ''
       machine.succeed("systemctl reset-failed " + unit + " || true")
 
   renovate_item = machine.succeed("nix-store --add ${renovateCorpus}").strip()
-  renovate = machine.succeed("cix run --closed-root " + renovate_item)
+  renovate = machine.succeed("cix run " + renovate_item)
   assert renovate.strip()
   audit("${nginxCorpus}", "curl --fail --silent http://127.0.0.1:8080/ | grep -Fx nginx")
 
@@ -560,7 +560,7 @@ scenario.node ''
   machine.succeed("CIX_STATE_DIR=/var/lib/cix-index cix compose check /tmp/scenario/mastodon.json")
 
   started = time.time()
-  machine.succeed("timeout 180 env CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/mastodon.json --closed-root --update-lock='*'")
+  machine.succeed("timeout 180 env CIX_STATE_DIR=/var/lib/cix-index cix up /tmp/scenario/mastodon.json --update-lock='*'")
   assert time.time() - started >= 2.5
   services = ["postgres", "redis", "web", "sidekiq", "streaming"]
   machine.succeed("systemctl is-active " + " ".join("cix-closedroot-mastodon-" + member + ".service" for member in services))

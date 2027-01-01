@@ -172,7 +172,6 @@ fn run_compose(
         identity,
         detach,
         schedule,
-        closed_root,
         user,
     } = command
     else {
@@ -193,7 +192,6 @@ fn run_compose(
             &cix_index::Store::open(state_directory.to_owned())?,
             &compose,
             cix_compose::UpdateRequest::None,
-            closed_root,
         );
     }
     let mut input = Vec::new();
@@ -204,7 +202,6 @@ fn run_compose(
         &cix_index::Store::open(state_directory.to_owned())?,
         file.path(),
         cix_compose::UpdateRequest::None,
-        closed_root,
     )
 }
 

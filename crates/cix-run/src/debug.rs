@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::{self, ExitStatus};
 
 use anyhow::{bail, Result};
@@ -6,11 +7,12 @@ use crate::capabilities::HostCapabilities;
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
 use crate::manager::{
-    app_unit_options, current_uid, host_capabilities, nonce, run_transient_foreground,
+    app_unit_options, current_uid, host_capabilities, nonce, prepared_root,
+    run_transient_foreground,
 };
 use crate::shell::{resolve_program, resolve_shell, ShellSource};
 use crate::target::{resolve_service, InstallableResolver};
-use crate::unit::{build_unit_with_options, UnitDefinition, UnitMode};
+use crate::unit::{build_unit_with_options, UnitCompileOptions, UnitDefinition, UnitMode};
 
 pub struct DebugOptions {
     pub installable: String,
@@ -46,12 +48,10 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
             ShellSource::OperatorPath => "operator fallback PATH",
         };
         eprintln!("cix debug: using shell {} ({source})", shell.path.display());
-        vec![shell.path.to_string_lossy().into_owned()]
+        vec![store_program(&shell.path)?]
     } else {
         let mut command = options.command;
-        command[0] = resolve_program(&command[0], &config.env)?
-            .to_string_lossy()
-            .into_owned();
+        command[0] = store_program(&resolve_program(&command[0], &config.env)?)?;
         command
     };
 
@@ -72,6 +72,10 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
     } else {
         UnitMode::System
     };
+    let name = debug_name(&target.name);
+    let root = prepared_root(&name, options.user)?;
+    let mut unit_options = app_unit_options(&target.name);
+    unit_options.closed_root = Some(root.clone());
     let build = |mode: UnitMode, capabilities: &HostCapabilities| {
         debug_definition(
             &target.output,
@@ -80,6 +84,7 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
             &config,
             mode,
             argv.clone(),
+            &unit_options,
             capabilities,
         )
     };
@@ -89,15 +94,15 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
     let settled = crate::preflight::settle(options.user, definition, &|| {
         build(UnitMode::UserDegraded, &HostCapabilities::all_supported())
     })?;
-    finish(run_transient_foreground(
-        &debug_name(&target.name),
-        options.user,
-        &settled.definition,
-        interactive,
-    )?)
+    let status = run_transient_foreground(&name, options.user, &settled.definition, interactive);
+    if let Err(error) = crate::closed_root::remove(&root) {
+        eprintln!("warning: {error:#}");
+    }
+    finish(status?)
 }
 
 /// An app's unit around the debug command: it runs once and is never restarted.
+#[allow(clippy::too_many_arguments)]
 fn debug_definition(
     output: &std::path::Path,
     service_name: &str,
@@ -105,6 +110,7 @@ fn debug_definition(
     config: &ResolvedConfig,
     mode: UnitMode,
     argv: Vec<String>,
+    options: &UnitCompileOptions,
     capabilities: &HostCapabilities,
 ) -> Result<UnitDefinition> {
     let mut definition = build_unit_with_options(
@@ -113,11 +119,33 @@ fn debug_definition(
         service,
         config,
         mode,
-        &app_unit_options(service_name),
+        options,
         capabilities,
     )?;
     definition.override_argv(argv);
     Ok(definition)
+}
+
+/// The path of a program in the store: of the files of the host a closed root has only those.
+/// Links are followed one at a time, since a program can depend on the name it is called by.
+fn store_program(program: &Path) -> Result<String> {
+    let mut path = program.to_owned();
+    for _ in 0..40 {
+        if let (Some(directory), Some(name)) = (path.parent(), path.file_name()) {
+            path = std::fs::canonicalize(directory)?.join(name);
+        }
+        if path.starts_with("/nix/store") {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("/")).join(target);
+    }
+    bail!(
+        "{} is not in /nix/store, and the root of a service has no other files of the host; name a program of the item or a store path",
+        program.display()
+    )
 }
 
 fn debug_name(service: &str) -> String {
@@ -133,8 +161,6 @@ fn finish(status: ExitStatus) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use crate::spec::Spec;
 
     use super::*;
@@ -170,6 +196,7 @@ mod tests {
             &config,
             UnitMode::System,
             vec!["/bin/sh".into(), "-c".into(), "id".into()],
+            &app_unit_options("web"),
             &HostCapabilities::all_supported(),
         )
         .unwrap();
@@ -216,6 +243,7 @@ mod tests {
             &config,
             UnitMode::System,
             vec![output.join("bin/app").to_string_lossy().into_owned()],
+            &app_unit_options("app"),
             &HostCapabilities::all_supported(),
         )
         .unwrap();
