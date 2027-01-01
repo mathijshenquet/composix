@@ -335,6 +335,9 @@ pub(crate) fn transition(
         );
     }
     instances::refuse_overlap(name)?;
+    // Without a candidate no READY can change a record any more, so a handover that
+    // finished while this run waited for the lock is committed before it builds on it.
+    complete(layout, name)?;
     if mode == Mode::Activate
         && read_journal(layout, name)?.is_none()
         && linked(layout, name)?

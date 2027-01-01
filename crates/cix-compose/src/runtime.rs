@@ -191,7 +191,16 @@ fn watch_handovers(
     let started = std::time::Instant::now();
     let mut announced = false;
     loop {
-        if active_generation(name)?.as_deref() == Some(goal) {
+        // The goal can be active already while an instance hands back to it.
+        let settled = services.iter().try_fold(true, |settled, service| {
+            Ok::<_, anyhow::Error>(
+                settled
+                    && instances::read_record(name, service)?.is_some_and(|place| {
+                        place.candidate.is_none() && place.generation[&place.target] == goal
+                    }),
+            )
+        })?;
+        if settled && active_generation(name)?.as_deref() == Some(goal) {
             return Ok(());
         }
         if !announced && started.elapsed() > activation::WAIT_NOTICE {
