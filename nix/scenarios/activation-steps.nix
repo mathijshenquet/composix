@@ -10,12 +10,15 @@
 # - broken-kill, broken-fail: an `up` whose new service crashes, so that the
 #   steps of the repair in the same run are tried too;
 # - down, boot: `cix down`, and `cix activate` after a boot, each followed by
-#   an up of v1 and by one of v2.
+#   an up of v1 and by one of v2;
+# - handover-kill, handover-fail: an `up` from v1 to v2 in which `lease` hands
+#   over from one instance to the other (CIP-116).
 # After a run that failed and returned to active, parked is still stopped;
 # after the undisturbed up, every unit of active runs.
 # The composite has a unit that changes (api), one that never changes and must
 # never restart (db), one that v2 removes (old), one that v2 adds and that is
-# slow to start (new), and one that the operator stopped (parked).
+# slow to start (new), and one that the operator stopped (parked). In the
+# handover lanes only the record's target of `lease` runs, the active generation.
 let
   scenario = import ./lib.nix { inherit pkgs cix; };
   # Serves after 3 s; its readiness probe passes then. The declared port lets
@@ -40,9 +43,12 @@ let
   });
   child = item: port: { inherit item; bind.http = "127.0.0.1:${port}"; };
   parked = child "scenario-api:v1" "19004";
+  lease = version: { item = "scenario-lease:v1"; env.VERSION = version; handover = { }; };
   files = {
     v1 = compose "v1" { api = child "scenario-api:v1" "19001"; old = child "scenario-api:v1" "19002"; inherit parked; };
     v2 = compose "v2" { api = child "scenario-api:v2" "19001"; new = child "slow:v1" "19003"; inherit parked; };
+    handover-v1 = compose "handover-v1" { api = child "scenario-api:v1" "19001"; old = child "scenario-api:v1" "19002"; lease = lease "v1"; inherit parked; };
+    handover-v2 = compose "handover-v2" { api = child "scenario-api:v2" "19001"; new = child "slow:v1" "19003"; lease = lease "v2"; inherit parked; };
     broken = compose "broken" { api = child "scenario-api:v2" "19001"; new = child "slow:v1" "19003"; crash = child "scenario-api:broken" "19005"; inherit parked; };
   };
   fake = scenario.disturbingSystemctl;
@@ -75,6 +81,15 @@ let
     for unit, entry in units.items():
         if entry["kind"] in ("slice", "target") or entry.get("scheduled"):
             continue
+        if entry["kind"] == "instance":
+            place = json.load(open(f"/var/lib/cix-compose/{name}/instances/{entry['service']}.json"))["main"]
+            if place.get("candidate") or place["generation"][place["target"]] != active:
+                problems.append(f"{entry['service']} has the record {place}")
+            state = systemctl("show", "-p", "ActiveState", "--value", unit).strip()
+            expected = "active" if unit.endswith(f"@{place['target']}.service") else "inactive"
+            if state != expected:
+                problems.append(f"{unit} is {state}, expected {expected}")
+            continue
         properties = dict(line.split("=", 1) for line in systemctl("show", "-p", "ActiveState,MainPID,NeedDaemonReload", unit).splitlines() if "=" in line)
         expected = "active"
         if properties.get("ActiveState") != expected:
@@ -99,6 +114,7 @@ let
     machine.succeed(env + "cix tag $(nix store add-path ${scenario.api "v2"}) scenario-api:v2")
     machine.succeed(env + "cix tag $(nix store add-path ${scenario.crashingApi}) scenario-api:broken")
     machine.succeed(env + "cix tag $(nix store add-path ${slow}) slow:v1")
+    machine.succeed(env + "cix tag $(nix store add-path ${scenario.lease}) scenario-lease:v1")
     ${pkgs.lib.concatStringsSep "\n" (pkgs.lib.mapAttrsToList (name: file: ''
       machine.succeed("mkdir -p /tmp/s/${name} && cp ${file} /tmp/s/${name}/compose.json")
     '') files)}
@@ -115,9 +131,9 @@ let
         cix(command, "count")
         return int(machine.succeed("cat /tmp/steps-n"))
 
-    def reset():
+    def reset(base="v1"):
         # v1 with parked stopped by the operator.
-        assert up("v1")[0] == 0
+        assert up(base)[0] == 0
         machine.succeed("systemctl stop " + parked)
 
     assert up("v1")[0] == 0
@@ -128,21 +144,28 @@ let
     def kill_up_v2():
         up("v2", "kill", v2_calls)
 
+    def warm():
+        # Every candidate of lease warms up at once. db may restart here, once.
+        global db
+        assert up("handover-v1")[0] == 0
+        db = machine.succeed("systemctl show -p MainPID --value cix-s-db.service").strip()
+        machine.succeed("touch /var/lib/cix-s-lease/var/lib/lease/warm-v1 /var/lib/cix-s-lease/var/lib/lease/warm-v2")
+
     def like_a_boot():
         machine.succeed("systemctl stop cix-s.target && rm /run/systemd/system/cix-s[-.]* && systemctl daemon-reload")
 
     # A run that fails and returns to active leaves parked stopped; the next
     # up that succeeds starts every unit, parked too. `same_db` says whether db
     # must keep running all the while.
-    def lane(label, command, act, prepare=lambda: None, finals=None, same_db=True):
-        reset()
+    def lane(label, command, act, prepare=lambda: None, finals=None, same_db=True, base="v1"):
+        reset(base)
         prepare()
         total = calls(command)
         print("LANE " + label + ": " + str(total) + " calls")
         failed = []
         for n in range(1, total + 1):
-            for final in finals or ["v2" if n % 2 else "v1"]:
-                reset()
+            for final in finals or [base.replace("v1", "v2") if n % 2 else base]:
+                reset(base)
                 prepare()
                 status, output = cix(command, act, n)
                 if status != 0 and "returned to the active generation" in output:
@@ -168,6 +191,14 @@ let
     down = ''
       lane("down-kill", "down s", "kill", ${both})
       lane("down-fail", "down s", "fail", ${both})
+    '';
+    handover-kill = ''
+      warm()
+      lane("handover-kill", "up /tmp/s/handover-v2/compose.json", "kill", base="handover-v1")
+    '';
+    handover-fail = ''
+      warm()
+      lane("handover-fail", "up /tmp/s/handover-v2/compose.json", "fail", base="handover-v1")
     '';
     boot = ''
       lane("boot-kill", "activate s", "kill", like_a_boot, ${both})

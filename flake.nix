@@ -171,6 +171,8 @@
         scenario-steps-broken-fail = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).broken-fail;
         scenario-steps-down = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).down;
         scenario-steps-boot = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).boot;
+        scenario-steps-handover-kill = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).handover-kill;
+        scenario-steps-handover-fail = (import ./nix/scenarios/activation-steps.nix { inherit pkgs cix; }).handover-fail;
         scenario-host-switch = import ./nix/scenarios/host-switch.nix { inherit pkgs cix; };
         scenario-restart = import ./nix/scenarios/restart.nix { inherit pkgs cix; };
         scenario-egress = import ./nix/scenarios/egress.nix { inherit pkgs cix; };

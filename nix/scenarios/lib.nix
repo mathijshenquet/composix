@@ -104,6 +104,97 @@ let
     exec "$real" "$@"
   '';
 
+  # A handover program (CIP-116) that logs `<time> <instance> <VERSION> <event>`
+  # to its state. The test gives every sign: a candidate warms up until the
+  # test writes `warm-<version>`, and an old instance with LINGER stays until
+  # `leave-<version>`; `hog-<instance>` makes it eat memory.
+  lease = pkgs.runCommand "handover-lease" { } ''
+    mkdir -p "$out/opt/lease"
+    cat > "$out/opt/lease/lease.py" <<'PY'
+    import fcntl
+    import os
+    import signal
+    import socket
+    import sys
+    import time
+
+    STATE = "/var/lib/lease"
+    VERSION = os.environ["VERSION"]
+    me = os.environ["CIX_INSTANCE"]
+    role = os.environ["CIX_ROLE"]
+
+
+    def log(event):
+        with open(f"{STATE}/log", "a") as file:
+            file.write(f"{time.time():.3f} {me} {VERSION} {event}\n")
+            file.flush()
+            os.fsync(file.fileno())
+
+
+    def ready():
+        address = os.environ["NOTIFY_SOCKET"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
+
+
+    def sign(name):
+        return os.path.exists(f"{STATE}/{name}")
+
+
+    def eat():
+        log("eats")
+        chunks = []
+        while True:
+            chunks.append(bytearray(8 * 1024 * 1024))
+            time.sleep(0.05)
+
+
+    def stop(*_):
+        log("stops")
+        sys.exit(0)
+
+
+    # With IGNORE_TERM it acts as process 1 without a handler does: the stop signal does nothing.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if os.environ["IGNORE_TERM"] else stop)
+    log("starts " + role)
+    lease = open(f"{STATE}/lease", "a")
+    asked = f"{STATE}/asked"
+    if role == "candidate":
+        while not sign("warm-" + VERSION):
+            time.sleep(0.05)
+        if VERSION == "broken":
+            log("fails")
+            sys.exit(1)
+        open(asked, "w").close()
+        fcntl.flock(lease, fcntl.LOCK_EX)
+    else:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("finds the lease taken")
+            sys.exit(0)
+
+    if os.path.exists(asked):
+        os.unlink(asked)
+    log("active")
+    ready()
+    while not os.path.exists(asked):
+        if sign("hog-" + me):
+            os.unlink(f"{STATE}/hog-{me}")
+            eat()
+        time.sleep(0.05)
+    log("passive")
+    fcntl.flock(lease, fcntl.LOCK_UN)
+    if os.environ["LINGER"]:
+        while not sign("leave-" + VERSION):
+            time.sleep(0.05)
+    log("leaves")
+    PY
+    cat > "$out/cix-manifest.json" <<EOF
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/lease/lease.py"],"mounts":["/opt/lease"],"env":{"VERSION":{"default":"v1"},"LINGER":{"default":""},"IGNORE_TERM":{"default":""}},"dirs":{"state":["/var/lib/lease"]},"readiness":{"type":"notify","timeout":"60s"}}
+    EOF
+  '';
+
   # `api` whose readiness probe never passes: its start stays pending for two
   # minutes, long enough to kill `cix up` halfway through.
   slowApi = pkgs.runCommand "scenario-api-slow" { } ''
@@ -204,5 +295,5 @@ let
   };
 in
 {
-  inherit api compose composeFile crashingApi db disturbingSystemctl job moduleConfig node nodeWith slowApi timerComposeFile trackedComposeFile;
+  inherit api compose composeFile crashingApi db disturbingSystemctl job lease moduleConfig node nodeWith slowApi timerComposeFile trackedComposeFile;
 }
