@@ -140,6 +140,7 @@
           systemdPackage = systemd257;
         };
         scenario-secrets = import ./nix/scenarios/secrets.nix { inherit pkgs cix; };
+        scenario-adopt-state = import ./nix/scenarios/adopt-state.nix { inherit pkgs cix; };
         scenario-dirs2 = import ./nix/scenarios/dirs2.nix { inherit pkgs cix; };
         scenario-closedroot-audit = import ./nix/scenarios/closedroot-audit.nix { inherit pkgs cix; };
         scenario-refusals = import ./nix/scenarios/refusals.nix { inherit pkgs cix; };
