@@ -73,7 +73,7 @@ Every `SERVICE` gets `Restart=on-failure`, with or without a probe. An exit
 with status 0 stays down. Compose can tune it:
 
 ```json
-"restart": { "delay": "3s", "burst": 5, "window": "15min" }
+"restart": { "delay": "1s", "burst": 4, "window": "2min" }
 ```
 
 `"restart": false` turns it off. `LIVENESS` keeps its meaning: it detects a
@@ -99,8 +99,8 @@ out.
 ### 3.5 Limits are operator policy, in compose
 
 ```json
-"limits": { "memory": "4G", "memoryHigh": "3G", "cpu": "200%",
-            "cpus": "1-2,9-10", "nice": 10, "files": 65536 }
+"limits": { "memory": "512M", "memoryHigh": "400M", "cpu": "50%",
+            "cpus": "0,2-3", "nice": 5, "files": 2048 }
 ```
 
 They map one to one onto systemd. They depend on the host, so there is no

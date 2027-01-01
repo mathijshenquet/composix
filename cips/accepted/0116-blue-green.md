@@ -118,7 +118,7 @@ from that.
 ### 3.4 In compose
 
 ```json
-"api": { "item": "api:v2", "handover": { "within": "15min", "retire": "5min" } }
+"api": { "item": "api:v2", "handover": { "within": "10min", "retire": "2min" } }
 ```
 
 - **`within`** is how long `cix up` waits for `READY`. It has no upper limit.
