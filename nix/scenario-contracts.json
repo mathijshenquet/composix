@@ -276,6 +276,13 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-handover": [
+      "compose-core",
+      "compose-observability",
+      "host-boot",
+      "index-local",
+      "runtime-core"
+    ],
     "scenario-health": [
       "compose-core",
       "index-local",

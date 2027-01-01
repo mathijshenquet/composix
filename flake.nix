@@ -157,6 +157,7 @@
         scenario-refusals = import ./nix/scenarios/refusals.nix { inherit pkgs cix; };
         scenario-boot = import ./nix/scenarios/boot.nix { inherit pkgs cix; };
         scenario-failed-up = import ./nix/scenarios/failed-up.nix { inherit pkgs cix; };
+        scenario-handover = import ./nix/scenarios/handover.nix { inherit pkgs cix; };
         scenario-activation-restart = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).restart;
         scenario-activation-repair = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).repair;
         scenario-activation-power = (import ./nix/scenarios/activation.nix { inherit pkgs cix; }).power;

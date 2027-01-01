@@ -65,7 +65,8 @@ pub fn diff(store: &cix_index::Store, compose_path: &Path, closed_root: bool) ->
     let capabilities = capabilities_for_diff(old_manifest.as_ref());
     let built =
         build_generation_with_closed_root(&checked, compose_path, &capabilities, closed_root)?;
-    let report = compare_generations(old.as_deref(), &built.store_path)?;
+    let sources = instances::sources(&checked.compose.name)?;
+    let report = compare_generations(old.as_deref(), &built.store_path, &sources)?;
     if report.is_empty() {
         println!("no changes");
     } else {
@@ -712,7 +713,13 @@ fn remove_owned_paths(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn compare_generations(old: Option<&Path>, new: &Path) -> Result<Vec<String>> {
+/// `sources` names, for each instance unit, the generation it runs from, or `None` for
+/// one that runs nothing: an instance compares with what runs, not with `active`.
+fn compare_generations(
+    old: Option<&Path>,
+    new: &Path,
+    sources: &BTreeMap<String, Option<PathBuf>>,
+) -> Result<Vec<String>> {
     let new_manifest = load_manifest(new)?;
     let old_manifest = old.map(load_manifest).transpose()?;
     let old_units: BTreeSet<String> = old_manifest
@@ -729,8 +736,12 @@ fn compare_generations(old: Option<&Path>, new: &Path) -> Result<Vec<String>> {
     }
     if let Some(old_path) = old {
         for unit in old_units.intersection(&new_units) {
-            if fs::read(old_path.join("units").join(unit))?
-                != fs::read(new.join("units").join(unit))?
+            let source = match sources.get(unit) {
+                Some(Some(source)) => source.as_path(),
+                Some(None) => continue,
+                None => old_path,
+            };
+            if fs::read(source.join("units").join(unit))? != fs::read(new.join("units").join(unit))?
             {
                 report.push(format!("unit changed: {unit}"));
             }
@@ -853,7 +864,7 @@ mod tests {
             "new service",
             Some("cix-stack-new.socket"),
         );
-        let report = compare_generations(Some(&old), &new).unwrap();
+        let report = compare_generations(Some(&old), &new, &BTreeMap::new()).unwrap();
         assert_eq!(
             report,
             [
