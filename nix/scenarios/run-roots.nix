@@ -46,7 +46,7 @@ scenario.node ''
 
   with subtest("two runs of one app have a root each, and keep it when another run sweeps"):
       for run in ["one", "two"]:
-          machine.succeed(f"systemd-run --unit=run-{run} --setenv=PATH=$PATH --setenv=CIX_STATE_DIR=/var/lib/cix-index ${cix}/bin/cix run scenario-worker:v1")
+          machine.succeed(env + f"cix run scenario-worker:v1 > /tmp/run-{run}.log 2>&1 < /dev/null & true")
       machine.wait_until_succeeds("test $(journalctl --no-pager -o cat -u 'cix-run-scenario-worker-*' | grep -cx WORKER-UP) = 2", timeout=60)
       workers = units("cix-run-scenario-worker-*.service")
       roots = {show(unit, "RootDirectory") for unit in workers}
@@ -61,7 +61,7 @@ scenario.node ''
 
   with subtest("the root of an app goes with it"):
       machine.succeed("systemctl stop " + " ".join(workers))
-      machine.wait_until_succeeds("! systemctl is-active run-one.service run-two.service", timeout=30)
+      machine.wait_until_fails("pgrep -f '[s]cenario-worker:v1'", timeout=30)
       for root in roots:
           machine.fail(f"test -e {root}")
 
