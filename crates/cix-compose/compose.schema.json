@@ -64,9 +64,48 @@
         "schedule": {"type": "string", "minLength": 1},
         "persistent": {"type": "boolean"},
         "jitter": {"type": "string", "minLength": 1},
-        "shm": {"type": "string", "minLength": 1},
+        "shm": {
+          "oneOf": [
+            {"type": "string", "minLength": 1},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "group": {"$ref": "#/$defs/name"},
+                "size": {"type": "string", "minLength": 1}
+              }
+            }
+          ]
+        },
         "stopTimeout": {"type": "string", "minLength": 1},
-        "egress": {"type": "boolean"}
+        "egress": {"type": "boolean"},
+        "restart": {
+          "oneOf": [
+            {"type": "boolean"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "delay": {"type": "string", "minLength": 1},
+                "burst": {"type": "integer", "minimum": 1},
+                "window": {"type": "string", "minLength": 1}
+              }
+            }
+          ]
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memory": {"type": "string", "minLength": 1},
+            "memoryHigh": {"type": "string", "minLength": 1},
+            "cpu": {"type": "string", "pattern": "^[1-9][0-9]*%$"},
+            "cpus": {"type": "string", "minLength": 1},
+            "nice": {"type": "integer", "minimum": -20, "maximum": 19},
+            "files": {"type": "integer", "minimum": 1}
+          }
+        }
       }
     },
     "composeRef": {

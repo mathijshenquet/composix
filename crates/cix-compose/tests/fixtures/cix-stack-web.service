@@ -1,5 +1,6 @@
 [Unit]
 Description=cix run: web
+StartLimitIntervalSec=0
 PartOf=cix-stack.target
 Requires=cix-stack-edge-shared.service cix-stack-web-http.socket
 After=cix-stack-edge-shared.service cix-stack-web-http.socket cix-stack-worker.service
@@ -27,6 +28,12 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 PrivateNetwork=yes
 SocketBindDeny=any
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateIPC=yes
+Restart=on-failure
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=1min
 SupplementaryGroups=cix-e-564848da9e662aec
 UMask=0007
 BindPaths=/run/cix-stack-edge-shared:/run/app:rbind

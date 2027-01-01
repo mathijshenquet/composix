@@ -2,6 +2,22 @@ use crate::spec::{Service, Spec};
 
 use super::*;
 
+/// Compares `actual` with a golden file under tests/fixtures; `CIX_BLESS=1` rewrites the file instead.
+fn assert_golden(actual: &str, name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    if std::env::var_os("CIX_BLESS").is_some() {
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        actual, expected,
+        "golden {name} differs; rerun with CIX_BLESS=1 to accept"
+    );
+}
+
 fn service(spec: &Spec) -> &Service {
     spec.select_service(None).unwrap().1
 }
@@ -65,12 +81,12 @@ fn closed_root_snapshots_cover_claims_dirs_materializations_and_modes() {
             &HostCapabilities::all_supported(),
         )
         .unwrap();
-        let expected = match mode {
-            UnitMode::System => include_str!("../../tests/fixtures/closed-root-system.unit"),
-            UnitMode::UserFull => include_str!("../../tests/fixtures/closed-root-user.unit"),
+        let golden = match mode {
+            UnitMode::System => "closed-root-system.unit",
+            UnitMode::UserFull => "closed-root-user.unit",
             UnitMode::UserDegraded => unreachable!(),
         };
-        assert_eq!(compiled.text, expected);
+        assert_golden(&compiled.text, golden);
     }
 }
 
@@ -179,10 +195,7 @@ fn full_system_unit_matches_golden_file() {
         UnitMode::System,
     )
     .unwrap();
-    assert_eq!(
-        actual,
-        include_str!("../../tests/fixtures/full-system.unit")
-    );
+    assert_golden(&actual, "full-system.unit");
 }
 
 #[test]
@@ -279,55 +292,26 @@ fn health_property_snapshots_cover_every_probe_consumer_and_mode() {
                                 | "TimeoutStopSec"
                                 | "WatchdogSec"
                                 | "NotifyAccess"
-                                | "Restart"
-                                | "RestartSec"
-                                | "StartLimitIntervalSec"
-                                | "StartLimitBurst"
                         )
                     })
                     .map(|(name, value)| format!("{name}={value}\n"))
                     .collect::<String>();
-                let expected = health_snapshot(consumer, probe_type, mode);
-                assert_eq!(actual, expected, "{consumer}/{probe_type}/{mode:?}");
+                // System and user modes share one snapshot.
+                assert_golden(
+                    &actual,
+                    &format!("health-{consumer}-{probe_type}-system.unit"),
+                );
             }
         }
     }
 }
 
-fn health_snapshot(consumer: &str, probe_type: &str, mode: UnitMode) -> &'static str {
-    assert!(
-        matches!(mode, UnitMode::System | UnitMode::UserFull),
-        "health snapshots do not cover degraded rendering"
-    );
-    match (consumer, probe_type) {
-        ("readiness", "notify") => {
-            include_str!("../../tests/fixtures/health-readiness-notify-system.unit")
-        }
-        ("readiness", "http") => {
-            include_str!("../../tests/fixtures/health-readiness-http-system.unit")
-        }
-        ("readiness", "tcp") => {
-            include_str!("../../tests/fixtures/health-readiness-tcp-system.unit")
-        }
-        ("liveness", "notify") => {
-            include_str!("../../tests/fixtures/health-liveness-notify-system.unit")
-        }
-        ("liveness", "http") => {
-            include_str!("../../tests/fixtures/health-liveness-http-system.unit")
-        }
-        ("liveness", "tcp") => {
-            include_str!("../../tests/fixtures/health-liveness-tcp-system.unit")
-        }
-        _ => unreachable!(),
-    }
-}
-
 #[test]
-fn restart_policy_is_emitted_only_for_liveness_declarations() {
-    for (field, has_restart) in [
-        ("", false),
-        (r#", "readiness":{"type":"notify","timeout":"10s"}"#, false),
-        (r#", "liveness":{"type":"notify","interval":"10s"}"#, true),
+fn every_service_restarts_after_a_crash_and_liveness_only_detects_a_hang() {
+    for field in [
+        "",
+        r#", "readiness":{"type":"notify","timeout":"10s"}"#,
+        r#", "liveness":{"type":"notify","interval":"10s"}"#,
     ] {
         let spec = Spec::from_slice(
             format!(r#"{{"cixManifest":0,"start":["bin/app"]{field}}}"#).as_bytes(),
@@ -335,28 +319,67 @@ fn restart_policy_is_emitted_only_for_liveness_declarations() {
         .unwrap();
         let service = service(&spec);
         let config = ResolvedConfig::resolve(service, &[], &[]).unwrap();
-        let compiled = compile_unit(
-            Path::new("/nix/store/00000000000000000000000000000000-app"),
-            "app",
-            service,
-            &config,
-            UnitMode::System,
-            &UnitCompileOptions::cix_run("app"),
-        )
-        .unwrap();
-        assert_eq!(
-            compiled
-                .properties
-                .iter()
-                .any(|(name, _)| name == "Restart"),
-            has_restart
+        let mut options = UnitCompileOptions::cix_run("app");
+        let compile = |options: &UnitCompileOptions, capabilities: &HostCapabilities| {
+            compile_unit_for_host(
+                Path::new("/nix/store/00000000000000000000000000000000-app"),
+                "app",
+                service,
+                &config,
+                UnitMode::System,
+                options,
+                capabilities,
+            )
+            .unwrap()
+        };
+        let compiled = compile(&options, &HostCapabilities::all_supported());
+        let (unit_section, service_section) = compiled.text.split_once("[Service]").unwrap();
+        assert!(
+            service_section.contains(
+                "Restart=on-failure\nRestartSec=1s\nRestartSteps=6\nRestartMaxDelaySec=1min\n"
+            ),
+            "{}",
+            compiled.text
         );
+        assert!(
+            unit_section.contains("StartLimitIntervalSec=0\n")
+                && !unit_section.contains("StartLimitBurst"),
+            "a default service never gives up: {}",
+            compiled.text
+        );
+
+        options.restart = Some(RestartPolicy {
+            delay: "2s".into(),
+            limit: Some(StartLimit {
+                burst: 2,
+                window: "2min".into(),
+            }),
+            ..RestartPolicy::default()
+        });
+        let tuned = compile(&options, &HostCapabilities::all_supported());
+        assert!(tuned.text.contains("RestartSec=2s\n"), "{}", tuned.text);
+        assert!(tuned
+            .text
+            .contains("StartLimitIntervalSec=2min\nStartLimitBurst=2\n"));
+
+        let old = compile(&options, &HostCapabilities::for_systemd_version(253));
+        assert!(!old.text.contains("RestartSteps"), "{}", old.text);
+        assert!(!old.text.contains("RestartMaxDelaySec"), "{}", old.text);
         assert_eq!(
-            compiled
-                .properties
+            old.degradations
                 .iter()
-                .any(|(name, _)| name.starts_with("StartLimit")),
-            has_restart
+                .map(|degradation| degradation.property.as_str())
+                .collect::<Vec<_>>(),
+            ["RestartSteps=6", "RestartMaxDelaySec=1min"]
+        );
+
+        options.restart = None;
+        let off = compile(&options, &HostCapabilities::all_supported());
+        assert!(!off.text.contains("Restart"), "{}", off.text);
+        assert!(!off.text.contains("StartLimit"), "{}", off.text);
+        assert_eq!(
+            off.text.contains("WatchdogSec=30s"),
+            field.contains("liveness")
         );
     }
 }
@@ -374,10 +397,7 @@ fn no_declared_network_is_private() {
         UnitMode::System,
     )
     .unwrap();
-    assert_eq!(
-        actual,
-        include_str!("../../tests/fixtures/minimal-system.unit")
-    );
+    assert_golden(&actual, "minimal-system.unit");
     assert!(actual.contains("PrivateNetwork=yes"));
     assert!(actual.contains("PrivatePIDs=yes"));
 }
@@ -667,7 +687,7 @@ fn v2_system_unit_matches_golden_file() {
         UnitMode::System,
     )
     .unwrap();
-    assert_eq!(actual, include_str!("../../tests/fixtures/v2-system.unit"));
+    assert_golden(&actual, "v2-system.unit");
     assert!(!actual.contains("TemporaryFileSystem=/run"));
     assert!(!actual.contains("MemoryDenyWriteExecute"));
 }
@@ -712,7 +732,7 @@ fn device_claims_replace_private_devices_with_a_closed_allow_list() {
         "DeviceAllow=/dev/dri rwm",
         "DeviceAllow=/dev/null rwm",
         "SupplementaryGroups=render root video",
-        "TemporaryFileSystem=/dev/shm:size=128M",
+        "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=128M",
     ] {
         assert!(actual.contains(expected), "missing {expected} in {actual}");
     }
@@ -773,10 +793,7 @@ fn v3_listener_unit_keeps_network_private_and_denies_binds() {
         UnitMode::System,
     )
     .unwrap();
-    assert_eq!(
-        actual,
-        include_str!("../../tests/fixtures/v3-listener-system.unit")
-    );
+    assert_golden(&actual, "v3-listener-system.unit");
     assert!(actual.contains("PrivateNetwork=yes"));
     assert!(actual.contains("RestrictAddressFamilies=AF_UNIX"));
     assert!(actual.contains("CapabilityBoundingSet=\n"));
@@ -843,6 +860,10 @@ fn public_compiler_accepts_foreign_names_and_extra_properties() {
             ],
             probe_binary: None,
             closed_root: None,
+            restart: None,
+            network_namespace: None,
+            resolver_source: None,
+            shm_group: None,
         },
     )
     .unwrap();
@@ -1071,4 +1092,216 @@ fn dir_without_compose_materialization_has_the_teaching_error() {
             error,
             "DIR declares operator-supplied data; materialization arrives with compose (docs/cixfile.md#role-dirs); for a cix-managed dir pick a role: STATEDIR/CACHEDIR/LOGDIR/RUNDIR"
         );
+}
+
+fn egress_unit(claims: &str, ports: &str, resolv_conf: Option<&str>) -> Result<CompiledUnit> {
+    let spec = Spec::from_slice(
+        format!(r#"{{"cixManifest":0,"start":["bin/app"],"claims":[{claims}]{ports}}}"#).as_bytes(),
+    )
+    .unwrap();
+    let service = service(&spec);
+    let config = ResolvedConfig::resolve(service, &[], &[]).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut options = UnitCompileOptions::cix_run("app");
+    if let Some(contents) = resolv_conf {
+        let path = directory.path().join("resolv.conf");
+        std::fs::write(&path, contents).unwrap();
+        options.resolver_source = Some(path);
+    }
+    let mut unit = compile_unit(
+        Path::new("/nix/store/00000000000000000000000000000000-app"),
+        "app",
+        service,
+        &config,
+        UnitMode::System,
+        &options,
+    )?;
+    let temporary = directory.path().display().to_string();
+    for (_, value) in &mut unit.properties {
+        *value = value.replace(&temporary, "/uplink");
+    }
+    Ok(unit)
+}
+
+fn network_lines(unit: &CompiledUnit) -> Vec<String> {
+    unit.properties
+        .iter()
+        .filter(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "RestrictAddressFamilies"
+                    | "PrivateNetwork"
+                    | "SocketBindAllow"
+                    | "SocketBindDeny"
+                    | "IPAddressAllow"
+                    | "IPAddressDeny"
+                    | "NetworkNamespacePath"
+            ) || value.ends_with(":/etc/resolv.conf")
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect()
+}
+
+#[test]
+fn egress_outside_a_pod_dials_out_with_loopback_and_pods_closed() {
+    let unit = egress_unit(
+        r#""egress""#,
+        "",
+        Some("nameserver 127.0.0.53\nnameserver 192.0.2.53\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        network_lines(&unit),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "SocketBindDeny=any",
+            "IPAddressDeny=localhost",
+            "BindReadOnlyPaths=/uplink/resolv.conf:/etc/resolv.conf",
+            "IPAddressDeny=10.231.0.0/16",
+        ]
+    );
+
+    let with_port = egress_unit(
+        r#""egress""#,
+        r#","ports":{"dns":{"value":5353,"protocol":"udp"}}"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        network_lines(&with_port),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "SocketBindAllow=udp:5353",
+            "SocketBindDeny=any",
+            "IPAddressDeny=localhost",
+            "IPAddressDeny=10.231.0.0/16",
+        ]
+    );
+}
+
+#[test]
+fn egress_asks_for_loopback_when_the_only_resolver_lives_there() {
+    let error = egress_unit(r#""egress""#, "", Some("nameserver 127.0.0.1\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("declare CLAIM loopback"), "{error}");
+    let claimed =
+        egress_unit(r#""egress","loopback""#, "", Some("nameserver 127.0.0.1\n")).unwrap();
+    assert_eq!(
+        network_lines(&claimed),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "SocketBindDeny=any",
+            "IPAddressDeny=10.231.0.0/16",
+        ]
+    );
+}
+
+#[test]
+fn loopback_without_egress_reaches_only_loopback() {
+    let only = egress_unit(r#""loopback""#, "", None).unwrap();
+    assert_eq!(
+        network_lines(&only),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "SocketBindDeny=any",
+            "IPAddressAllow=localhost",
+            "IPAddressDeny=any",
+        ]
+    );
+}
+
+#[test]
+fn a_port_only_service_cannot_reach_the_pods() {
+    let unit = egress_unit(
+        "",
+        r#","ports":{"http":{"value":8080,"protocol":"tcp"}}"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        network_lines(&unit),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "SocketBindAllow=tcp:8080",
+            "SocketBindDeny=any",
+            "IPAddressDeny=10.231.0.0/16",
+        ]
+    );
+}
+
+#[test]
+fn pod_members_use_the_pod_namespace() {
+    let spec = Spec::from_slice(br#"{"cixManifest":0,"start":["bin/app"]}"#).unwrap();
+    let service = service(&spec);
+    let config = ResolvedConfig::resolve(service, &[], &[]).unwrap();
+    let mut options = UnitCompileOptions::cix_run("app");
+    options.network_namespace = Some("/run/netns/pod".into());
+    let unit = compile_unit(
+        Path::new("/nix/store/00000000000000000000000000000000-app"),
+        "app",
+        service,
+        &config,
+        UnitMode::System,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(
+        network_lines(&unit),
+        [
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+            "NetworkNamespacePath=/run/netns/pod",
+            "IPAddressAllow=localhost",
+            "IPAddressDeny=any",
+            "SocketBindDeny=any",
+        ]
+    );
+}
+
+#[test]
+fn shared_memory_is_private_by_default_and_a_group_joins_both_kinds() {
+    let spec = Spec::from_slice(br#"{"cixManifest":0,"start":["bin/app"]}"#).unwrap();
+    let service = service(&spec);
+    let config = ResolvedConfig::resolve(service, &[], &[]).unwrap();
+    let mut options = UnitCompileOptions::cix_run("app");
+    let compile = |options: &UnitCompileOptions, mode| {
+        compile_unit(
+            Path::new("/nix/store/00000000000000000000000000000000-app"),
+            "app",
+            service,
+            &config,
+            mode,
+            options,
+        )
+        .unwrap()
+    };
+    let private = compile(&options, UnitMode::System);
+    assert!(private
+        .text
+        .contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev\nPrivateIPC=yes\n"));
+
+    let degraded = compile(&options, UnitMode::UserDegraded);
+    assert!(!degraded.text.contains("PrivateIPC"));
+    assert_eq!(
+        degraded
+            .degradations
+            .iter()
+            .map(|degradation| degradation.property.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev",
+            "PrivateIPC=yes"
+        ]
+    );
+
+    options.shm_group = Some(ShmGroup {
+        directory: "/run/cix-compose/c/shm/bus".into(),
+        ipc_namespace: "/run/cix-compose/c/ipc/bus".into(),
+    });
+    let grouped = compile(&options, UnitMode::System);
+    assert!(grouped.text.contains(
+        "BindPaths=/run/cix-compose/c/shm/bus:/dev/shm\nIPCNamespacePath=/run/cix-compose/c/ipc/bus\n"
+    ));
+    assert!(!grouped.text.contains("PrivateIPC"));
+    assert!(!grouped.text.contains("TemporaryFileSystem=/dev/shm"));
 }

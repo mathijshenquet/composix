@@ -8,7 +8,10 @@ use anyhow::{Context, Result};
 use cix_run::{
     capabilities::HostCapabilities,
     closed_root::options_for_unit,
-    unit::{compile_unit_for_host, UnitCompileOptions, UnitMode, UnitNaming},
+    unit::{
+        compile_unit_for_host, RestartPolicy, ShmGroup, StartLimit, UnitCompileOptions, UnitMode,
+        UnitNaming,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,12 +20,14 @@ use crate::{
         bind_value, collect_shared_directories, manifest_directory, private_service,
         render_shared_directory_unit, shared_group, DirectoryBacking, DirectoryRole,
     },
+    model::Restart,
     network::{
         default_leases, filesystem_segment, namespace_name, netns_unit_name, parent_path,
-        pod_address, publish_socket_name, render_netns_unit, render_proxy_unit, render_socket_unit,
+        pod_address, publish_socket_name, render_netns_unit, render_proxy_unit,
+        render_shm_holder_unit, render_socket_unit, shm_group_name, shm_holder_name, shm_paths,
         veth_name, PodLease, PublishKind,
     },
-    resolve::CheckResult,
+    resolve::{CheckResult, CheckedService},
     unit_path,
 };
 
@@ -353,6 +358,37 @@ fn render_units(
         target_after.insert(unit);
     }
 
+    let mut shm_groups: BTreeMap<&str, (Option<&str>, Vec<String>)> = BTreeMap::new();
+    for (service_name, service) in &checked.services {
+        if let Some(group) = &service.shm_group {
+            let entry = shm_groups.entry(group).or_default();
+            entry.0 = entry.0.or(service
+                .declaration
+                .shm
+                .as_ref()
+                .and_then(|shm| shm.size.as_deref()));
+            entry.1.push(service_unit_name(composite, service_name));
+        }
+    }
+    for (group, (size, members)) in &shm_groups {
+        let unit = shm_holder_name(composite, group);
+        sysusers.push_str(&format!("g {} - -\n", shm_group_name(composite, group)));
+        units.insert(
+            unit.clone(),
+            render_shm_holder_unit(composite, group, &target, *size, members),
+        );
+        manifest_units.insert(
+            unit.clone(),
+            ManifestUnit {
+                kind: UnitKind::Edge,
+                service: None,
+                scheduled: false,
+            },
+        );
+        target_wants.insert(unit.clone());
+        target_after.insert(unit);
+    }
+
     for (edge_name, edge) in &checked.edges {
         let edge_unit = format!("{prefix}-edge-{}.service", unit_path(edge_name));
         let runtime = format!("{prefix}-edge-{}", filesystem_segment(edge_name));
@@ -417,20 +453,14 @@ fn render_units(
             .unwrap_or_default();
         let mut extra_properties = Vec::new();
         let mut unit_properties = Vec::new();
-        let pod_unit = checked_service.pod.as_ref().map(|pod| {
-            let namespace = namespace_name(composite, pod);
-            extra_properties.push((
-                "NetworkNamespacePath".into(),
-                format!("/run/netns/{namespace}"),
-            ));
-            if !checked_service.egress {
-                extra_properties.extend([
-                    ("IPAddressAllow".into(), "localhost".into()),
-                    ("IPAddressDeny".into(), "any".into()),
-                ]);
-            }
-            netns_unit_name(composite, pod)
-        });
+        let pod_unit = checked_service
+            .pod
+            .as_ref()
+            .map(|pod| netns_unit_name(composite, pod));
+        let network_namespace = checked_service
+            .pod
+            .as_ref()
+            .map(|pod| PathBuf::from(format!("/run/netns/{}", namespace_name(composite, pod))));
         if checked_service.pod.is_some() && checked_service.egress && !closed_root {
             extra_properties.push((
                 "BindReadOnlyPaths".into(),
@@ -462,7 +492,18 @@ fn render_units(
                 DirectoryBacking::Shared { name } => Some(shared_group(composite, name)),
                 _ => None,
             })
+            .chain(
+                checked_service
+                    .shm_group
+                    .iter()
+                    .map(|group| shm_group_name(composite, group)),
+            )
             .collect::<BTreeSet<_>>();
+        if let Some(group) = &checked_service.shm_group {
+            let holder = shm_holder_name(composite, group);
+            unit_properties.push(("Requires".into(), holder.clone()));
+            unit_properties.push(("After".into(), holder));
+        }
         if !claims.is_empty() || !directory_groups.is_empty() {
             extra_properties.push((
                 "SupplementaryGroups".into(),
@@ -554,11 +595,14 @@ fn render_units(
                 .claims
                 .push(cix_manifest::Claim::Named("egress".into()));
         }
-        if let Some(shm) = &declaration.shm {
-            compiled_service.shm = Some(shm.clone());
+        if let Some(size) = declaration.shm.as_ref().and_then(|shm| shm.size.as_ref()) {
+            compiled_service.shm = Some(size.clone());
         }
         if let Some(stop_timeout) = &declaration.stop_timeout {
             extra_properties.push(("TimeoutStopSec".into(), stop_timeout.clone()));
+        }
+        if let Some(limits) = &declaration.limits {
+            extra_properties.extend(limits.properties());
         }
         if let Some(identity) = &declaration.identity {
             extra_properties.extend([
@@ -594,6 +638,18 @@ fn render_units(
                     ("CIX_SERVICE".into(), service_name.clone()),
                 ],
                 probe_binary: None,
+                restart: restart_policy(checked_service),
+                resolver_source: network_namespace
+                    .is_none()
+                    .then(|| resolver_source.to_owned()),
+                network_namespace,
+                shm_group: checked_service.shm_group.as_ref().map(|group| {
+                    let (directory, ipc_namespace) = shm_paths(composite, group);
+                    ShmGroup {
+                        directory,
+                        ipc_namespace,
+                    }
+                }),
                 closed_root: closed_root
                     .then(|| {
                         let options = options_for_unit(&service_unit, false)?;
@@ -854,6 +910,32 @@ fn render_edge_unit(
     )
 }
 
+fn restart_policy(service: &CheckedService) -> Option<RestartPolicy> {
+    if service.kind == cix_manifest::ManifestKind::App {
+        return None;
+    }
+    let mut policy = RestartPolicy::default();
+    let tuning = match &service.declaration.restart {
+        Some(Restart::Off) => return None,
+        None => return Some(policy),
+        Some(Restart::On(tuning)) => tuning,
+    };
+    if let Some(delay) = &tuning.delay {
+        // The delay grows to at least a minute, and never shrinks below the first one.
+        let longer = cix_manifest::parse_duration(delay).ok()
+            > cix_manifest::parse_duration(&policy.max_delay).ok();
+        if longer {
+            policy.max_delay = delay.clone();
+        }
+        policy.delay = delay.clone();
+    }
+    policy.limit = tuning.burst.map(|burst| StartLimit {
+        burst,
+        window: tuning.window.clone().unwrap_or_else(|| "5min".into()),
+    });
+    Some(policy)
+}
+
 fn render_timer_unit(
     service_name: &str,
     service: &str,
@@ -953,10 +1035,25 @@ mod tests {
     use crate::{
         directories::{DirectoryClaim, DirectoryRole},
         model::{
-            Child, Compose, ComposeService, Edge, Lock, LockedService, Producer, UpdatePolicy,
+            Child, Compose, ComposeService, Edge, Lock, LockedService, Producer, Shm, UpdatePolicy,
         },
-        resolve::CheckedService,
     };
+
+    /// Compares with tests/fixtures/`name`; `CIX_BLESS=1` rewrites the fixture instead.
+    fn assert_golden(actual: &str, name: &str) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        if std::env::var_os("CIX_BLESS").is_some() {
+            fs::write(&path, actual).unwrap();
+            return;
+        }
+        let expected = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            actual, expected,
+            "golden {name} differs; rerun with CIX_BLESS=1 to accept"
+        );
+    }
 
     fn fixture() -> (tempfile::TempDir, CheckResult, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
@@ -991,6 +1088,8 @@ mod tests {
             shm: None,
             stop_timeout: None,
             egress: None,
+            restart: None,
+            limits: None,
         };
         let worker_declaration = ComposeService {
             item: "worker:v1".into(),
@@ -1005,6 +1104,8 @@ mod tests {
             shm: None,
             stop_timeout: None,
             egress: None,
+            restart: None,
+            limits: None,
         };
         let edges = BTreeMap::from([(
             "shared".into(),
@@ -1076,6 +1177,8 @@ mod tests {
                         declaration: web_declaration,
                         pod: None,
                         egress: false,
+                        kind: cix_manifest::ManifestKind::Service,
+                        shm_group: None,
                     },
                 ),
                 (
@@ -1105,6 +1208,8 @@ mod tests {
                         declaration: worker_declaration,
                         pod: None,
                         egress: false,
+                        kind: cix_manifest::ManifestKind::Service,
+                        shm_group: None,
                     },
                 ),
             ]),
@@ -1132,10 +1237,7 @@ mod tests {
             "cix-stack.target",
         ] {
             let actual = fs::read_to_string(generation.join("units").join(name)).unwrap();
-            let fixture = format!("tests/fixtures/{name}");
-            let expected =
-                fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(&fixture)).unwrap();
-            assert_eq!(actual, expected, "{name}");
+            assert_golden(&actual, name);
         }
         let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
         assert!(!web.contains("RuntimeDirectory="));
@@ -1246,8 +1348,9 @@ mod tests {
     #[test]
     fn scheduled_apps_render_timer_snapshots_and_are_wanted_instead_of_services() {
         let (directory, mut checked, compose_path) = fixture();
-        let worker = &mut checked.services.get_mut("worker").unwrap().declaration;
-        worker.schedule = Some("Mon *-*-* 12:00:00".into());
+        let worker = checked.services.get_mut("worker").unwrap();
+        worker.kind = cix_manifest::ManifestKind::App;
+        worker.declaration.schedule = Some("Mon *-*-* 12:00:00".into());
         let generation = directory.path().join("generation");
         render_generation(
             &checked,
@@ -1298,7 +1401,10 @@ mod tests {
     #[test]
     fn compose_shm_override_wins_over_the_item() {
         let (directory, mut checked, compose_path) = fixture();
-        checked.services.get_mut("web").unwrap().declaration.shm = Some("96M".into());
+        checked.services.get_mut("web").unwrap().declaration.shm = Some(Shm {
+            group: None,
+            size: Some("96M".into()),
+        });
         let generation = directory.path().join("generation");
         let manifest = render_generation(
             &checked,
@@ -1309,7 +1415,7 @@ mod tests {
         .unwrap();
         let unit = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
         assert!(
-            unit.contains("TemporaryFileSystem=/dev/shm:size=96M"),
+            unit.contains("TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=96M"),
             "{unit}"
         );
         assert_eq!(manifest.services["web"].shm.as_deref(), Some("96M"));
@@ -1334,6 +1440,159 @@ mod tests {
         .unwrap();
         let unit = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
         assert!(unit.contains("TimeoutStopSec=45s"), "{unit}");
+    }
+
+    #[test]
+    fn compose_limits_and_restart_project_to_the_unit_and_apps_never_restart() {
+        let (directory, mut checked, compose_path) = fixture();
+        let web = checked.services.get_mut("web").unwrap();
+        web.declaration.limits = Some(Box::new(crate::model::Limits {
+            memory: Some("512M".into()),
+            memory_high: Some("400M".into()),
+            cpu: Some("50%".into()),
+            cpus: Some("0,2-3".into()),
+            nice: Some(5),
+            files: Some(2048),
+        }));
+        web.declaration.restart = Some(Restart::On(crate::model::RestartTuning {
+            delay: Some("2s".into()),
+            burst: Some(3),
+            window: Some("2min".into()),
+        }));
+        checked
+            .services
+            .get_mut("worker")
+            .unwrap()
+            .declaration
+            .restart = Some(Restart::Off);
+        let generation = directory.path().join("generation");
+        render_generation(
+            &checked,
+            &compose_path,
+            &generation,
+            &HostCapabilities::all_supported(),
+        )
+        .unwrap();
+        let web = fs::read_to_string(generation.join("units/cix-stack-web.service")).unwrap();
+        for line in [
+            "MemoryMax=512M\n",
+            "MemoryHigh=400M\n",
+            "CPUQuota=50%\n",
+            "AllowedCPUs=0,2-3\n",
+            "Nice=5\n",
+            "LimitNOFILE=2048\n",
+            "Restart=on-failure\nRestartSec=2s\nRestartSteps=6\nRestartMaxDelaySec=1min\n",
+            "StartLimitIntervalSec=2min\nStartLimitBurst=3\n",
+        ] {
+            assert!(web.contains(line), "{line}: {web}");
+        }
+        let worker = fs::read_to_string(generation.join("units/cix-stack-worker.service")).unwrap();
+        assert!(!worker.contains("Restart"), "{worker}");
+
+        let app = checked.services.get_mut("worker").unwrap();
+        app.declaration.restart = None;
+        app.kind = cix_manifest::ManifestKind::App;
+        let generation = directory.path().join("generation-app");
+        render_generation(
+            &checked,
+            &compose_path,
+            &generation,
+            &HostCapabilities::all_supported(),
+        )
+        .unwrap();
+        let app = fs::read_to_string(generation.join("units/cix-stack-worker.service")).unwrap();
+        assert!(!app.contains("Restart"), "{app}");
+    }
+
+    #[test]
+    fn an_shm_group_gets_one_holder_and_its_members_join_both_kinds() {
+        let (directory, mut checked, compose_path) = fixture();
+        for (name, size) in [("web", Some("64M")), ("worker", None)] {
+            let service = checked.services.get_mut(name).unwrap();
+            service.shm_group = Some("bus".into());
+            service.declaration.shm = Some(Shm {
+                group: Some("bus".into()),
+                size: size.map(str::to_owned),
+            });
+        }
+        let generation = directory.path().join("generation");
+        let manifest = render_generation(
+            &checked,
+            &compose_path,
+            &generation,
+            &HostCapabilities::all_supported(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.units["cix-stack-shm-bus.service"].kind,
+            UnitKind::Edge
+        );
+        let holder =
+            fs::read_to_string(generation.join("units/cix-stack-shm-bus.service")).unwrap();
+        assert_golden(&holder, "cix-stack-shm-bus.service");
+        let group = shm_group_name("stack", "bus");
+        let sysusers = fs::read_to_string(generation.join("sysusers.d/cix-stack.conf")).unwrap();
+        assert!(sysusers.contains(&format!("g {group} - -")), "{sysusers}");
+        for name in ["web", "worker"] {
+            let unit =
+                fs::read_to_string(generation.join(format!("units/cix-stack-{name}.service")))
+                    .unwrap();
+            for line in [
+                "BindPaths=/run/cix-compose/stack/shm/bus:/dev/shm\n",
+                "IPCNamespacePath=/run/cix-compose/stack/ipc/bus\n",
+                "UMask=0002\n",
+            ] {
+                assert!(unit.contains(line), "{line}: {unit}");
+            }
+            assert!(!unit.contains("PrivateIPC"), "{unit}");
+            assert!(
+                unit.lines().any(|line| line.starts_with("Requires=")
+                    && line.contains("cix-stack-shm-bus.service")),
+                "{unit}"
+            );
+            assert!(
+                unit.lines()
+                    .any(|line| line.starts_with("SupplementaryGroups=")
+                        && line.split_whitespace().any(|value| value.ends_with(&group))),
+                "{unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_egress_reads_the_uplink_resolver_and_asks_for_loopback_without_one() {
+        let (directory, mut checked, compose_path) = fixture();
+        checked.services.get_mut("web").unwrap().egress = true;
+        let resolv = directory.path().join("uplink-resolv.conf");
+        let render = |checked: &CheckResult, name: &str| {
+            render_generation_with_leases(
+                checked,
+                &compose_path,
+                &directory.path().join(name),
+                &HostCapabilities::all_supported(),
+                false,
+                &BTreeMap::new(),
+                &resolv,
+            )
+        };
+        fs::write(&resolv, "nameserver 192.0.2.53\n").unwrap();
+        render(&checked, "uplink").unwrap();
+        let web = fs::read_to_string(directory.path().join("uplink/units/cix-stack-web.service"))
+            .unwrap();
+        assert!(
+            web.contains(&format!(
+                "IPAddressDeny=localhost\nBindReadOnlyPaths={}:/etc/resolv.conf\nIPAddressDeny=10.231.0.0/16\n",
+                resolv.display()
+            )),
+            "{web}"
+        );
+        assert!(!web.contains("IPAddressAllow"), "{web}");
+        assert!(!web.contains("PrivateNetwork"), "{web}");
+
+        fs::write(&resolv, "nameserver 127.0.0.53\n").unwrap();
+        let error = format!("{:#}", render(&checked, "stub").unwrap_err());
+        assert!(error.contains("children.web"), "{error}");
+        assert!(error.contains("declare CLAIM loopback"), "{error}");
     }
 
     #[test]
@@ -1636,7 +1895,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(netns, fixture("cix-stack-netns.service"));
-        assert_eq!(web, fixture("cix-stack-web-pod.service"));
+        assert_golden(&web, "cix-stack-web-pod.service");
         assert_eq!(proxy, fixture("cix-stack-publish-tcp-proxy.service"));
         assert_eq!(
             fs::read_to_string(generation.join("network/80-cix-stack-cix0.network")).unwrap(),

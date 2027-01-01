@@ -1,0 +1,11 @@
+[Unit]
+Description=cix compose shared memory: bus
+PartOf=cix-stack.target
+Before=cix-stack-web.service cix-stack-worker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Slice=cix-stack.slice
+ExecStart=/bin/sh -ec '/run/current-system/sw/bin/mkdir -p /run/cix-compose/stack/shm/bus /run/cix-compose/stack/ipc; /run/current-system/sw/bin/mountpoint -q /run/cix-compose/stack/shm/bus || /run/current-system/sw/bin/mount -t tmpfs -o mode=3770,nosuid,nodev,size=64M cix-shm /run/cix-compose/stack/shm/bus; /run/current-system/sw/bin/chgrp cix-m-97d1d014c7c7f011 /run/cix-compose/stack/shm/bus; /run/current-system/sw/bin/chmod 3770 /run/cix-compose/stack/shm/bus; /run/current-system/sw/bin/touch /run/cix-compose/stack/ipc/bus; /run/current-system/sw/bin/mountpoint -q /run/cix-compose/stack/ipc/bus || /run/current-system/sw/bin/unshare --ipc=/run/cix-compose/stack/ipc/bus /run/current-system/sw/bin/true'
+ExecStop=/bin/sh -c '/run/current-system/sw/bin/umount /run/cix-compose/stack/ipc/bus; /run/current-system/sw/bin/rm -f /run/cix-compose/stack/ipc/bus; /run/current-system/sw/bin/umount /run/cix-compose/stack/shm/bus; /run/current-system/sw/bin/rmdir /run/cix-compose/stack/shm/bus; true'

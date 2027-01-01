@@ -1,5 +1,6 @@
 [Unit]
 Description=cix run: worker
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -23,4 +24,11 @@ SystemCallFilter=@system-service
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 PrivateNetwork=yes
+SocketBindDeny=any
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateIPC=yes
+Restart=on-failure
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=1min
 ExecStart="/nix/store/00000000000000000000000000000000-worker/bin/worker"

@@ -1,8 +1,10 @@
-//! Pod namespaces, egress leases, and host publication surfaces.
+//! Pod namespaces, egress leases, host publication surfaces, and the shared
+//! memory of a `shm.group`.
 
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
 };
 
 use anyhow::{bail, Context, Result};
@@ -107,6 +109,50 @@ pub(crate) fn render_netns_unit(
         "[Unit]\nDescription=cix compose network namespace: {description}\nPartOf={target}\n{before}{requires}{after}\n[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStopSec=10s\nSlice={}.slice\nExecStart=/bin/sh -ec '{start}'\nExecStop=/bin/sh -ec '/run/current-system/sw/bin/ip link delete {} 2>/dev/null || true; /run/current-system/sw/bin/ip netns delete {namespace}'\n",
         target.trim_end_matches(".target"),
         veth_name(composite, path, 'h')
+    )
+}
+
+/// The holder unit of a `shm.group`: a tmpfs for `/dev/shm` and a System V IPC
+/// namespace, both kept in `/run` for the members to join (CIP-115 §3.6).
+pub(crate) fn render_shm_holder_unit(
+    composite: &str,
+    group: &str,
+    target: &str,
+    size: Option<&str>,
+    members: &[String],
+) -> String {
+    const BIN: &str = "/run/current-system/sw/bin";
+    let (directory, namespace) = shm_paths(composite, group);
+    let parent = namespace
+        .parent()
+        .expect("namespace has a parent")
+        .display();
+    let (directory, namespace) = (directory.display(), namespace.display());
+    let size = size.map(|size| format!(",size={size}")).unwrap_or_default();
+    let unix_group = shm_group_name(composite, group);
+    format!(
+        "[Unit]\nDescription=cix compose shared memory: {group}\nPartOf={target}\nBefore={}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nSlice={}.slice\nExecStart=/bin/sh -ec '{BIN}/mkdir -p {directory} {parent}; {BIN}/mountpoint -q {directory} || {BIN}/mount -t tmpfs -o mode=3770,nosuid,nodev{size} cix-shm {directory}; {BIN}/chgrp {unix_group} {directory}; {BIN}/chmod 3770 {directory}; {BIN}/touch {namespace}; {BIN}/mountpoint -q {namespace} || {BIN}/unshare --ipc={namespace} {BIN}/true'\nExecStop=/bin/sh -c '{BIN}/umount {namespace}; {BIN}/rm -f {namespace}; {BIN}/umount {directory}; {BIN}/rmdir {directory}; true'\n",
+        members.join(" "),
+        target.trim_end_matches(".target")
+    )
+}
+
+pub(crate) fn shm_holder_name(composite: &str, group: &str) -> String {
+    format!("cix-{composite}-shm-{}.service", unit_path(group))
+}
+
+/// The unix group that owns a `shm.group`'s tmpfs.
+pub(crate) fn shm_group_name(composite: &str, group: &str) -> String {
+    format!("cix-m-{:016x}", stable_hash(composite, group))
+}
+
+/// The tmpfs mounted on members' `/dev/shm`, and the bind-mounted IPC namespace they join.
+pub(crate) fn shm_paths(composite: &str, group: &str) -> (PathBuf, PathBuf) {
+    let root = PathBuf::from("/run/cix-compose").join(composite);
+    let segment = filesystem_segment(group);
+    (
+        root.join("shm").join(&segment),
+        root.join("ipc").join(segment),
     )
 }
 
