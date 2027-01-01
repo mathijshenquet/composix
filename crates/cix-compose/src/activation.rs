@@ -413,18 +413,24 @@ pub(crate) fn transition(
 /// `READY` never stops the target.
 pub(crate) fn abort_handovers(host: &Lock, name: &str) -> Result<()> {
     let candidates = instances::withdraw(name)?;
-    stop(host, &candidates)
+    stop(host, &candidates.into_keys().collect())
 }
 
 /// Returns an open handover of `name` to `active`: stops the candidates, and
-/// repairs what the change left. `None` when no handover was open.
-pub(crate) fn abort(layout: &Layout, host: &Lock, name: &str) -> Result<Option<PathBuf>> {
+/// repairs what the change left. `None` when no handover was open; else `active`, and
+/// the generations the handover was heading for.
+pub(crate) fn abort(
+    layout: &Layout,
+    host: &Lock,
+    name: &str,
+) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>> {
     let candidates = instances::withdraw(name)?;
     if candidates.is_empty() {
         return Ok(None);
     }
-    stop(host, &candidates)?;
-    return_to_active(layout, host, name).map(Some)
+    stop(host, &candidates.keys().cloned().collect())?;
+    let active = return_to_active(layout, host, name)?;
+    Ok(Some((active, candidates.into_values().collect())))
 }
 
 /// Repairs composite `name` back to `active`, as after a failed activation.
@@ -436,6 +442,28 @@ pub(crate) fn return_to_active(layout: &Layout, host: &Lock, name: &str) -> Resu
     repair(layout, host, name, &mut journal)?;
     clear_journal(layout, name)?;
     Ok(active)
+}
+
+/// `cix rollback --stop-first` before its transition to `goal`.
+pub(crate) fn stop_first(host: &Lock, name: &str, goal: &Path) -> Result<()> {
+    let units = instances::stop_first(name, goal)?;
+    stop(host, &units)
+}
+
+/// Stops each instance of `name` that handed over and still runs, with its own stop
+/// signal and timeout, so that a rollback can start it afresh (CIP-117 §3.1). Never a
+/// target.
+pub(crate) fn stop_leaving(host: &Lock, name: &str) -> Result<()> {
+    let leaving = instances::leaving(name)?;
+    stop(host, &leaving)?;
+    let still = instances::leaving(name)?;
+    if !still.is_empty() {
+        bail!(
+            "{} still run after their stop",
+            still.into_iter().collect::<Vec<_>>().join(" ")
+        );
+    }
+    Ok(())
 }
 
 /// Rule 1 of CIP-116: when no service of `name` has a candidate left and

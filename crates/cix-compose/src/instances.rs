@@ -266,11 +266,13 @@ pub(crate) fn records(composite: &str) -> Result<BTreeMap<String, Place>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
+        // The file name is the escaped path of the service, as in its unit name.
         let service = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .context("a record file name")?
-            .to_owned();
+            .replace('-', "/")
+            .replace("\\x2d", "-");
         records.insert(
             service.clone(),
             read_record(composite, &service)?.context("a record that was just listed")?,
@@ -330,7 +332,13 @@ fn replace(path: &Path, contents: &[u8]) -> Result<()> {
 /// `cix instance-hook`. A hook never takes a healthy service down: the condition exits
 /// with 1 only for "not wanted" and with 255 on an error, so that systemd tries the start
 /// again; the others may fail without touching the program.
-pub(crate) fn hook(composite: &str, service: &str, instance: &str, event: &str) -> Result<()> {
+pub(crate) fn hook(
+    composite: &str,
+    service: &str,
+    instance: &str,
+    event: &str,
+    invocation: Option<&str>,
+) -> Result<()> {
     if !INSTANCES.contains(&instance) {
         bail!("{instance:?} is not an instance");
     }
@@ -346,6 +354,10 @@ pub(crate) fn hook(composite: &str, service: &str, instance: &str, event: &str) 
         },
         "ready" => entered.and_then(|()| ready(composite, service, instance)),
         "stopped" => entered.and_then(|()| stopped(composite, service, instance)),
+        "retire" => {
+            let invocation = invocation.context("retire names the run it retires")?;
+            entered.and_then(|()| retire(composite, service, instance, invocation))
+        }
         _ => bail!("{event:?} is not an instance hook"),
     }
 }
@@ -414,10 +426,95 @@ pub(crate) fn ready(composite: &str, service: &str, instance: &str) -> Result<()
             place.target = instance.to_owned();
             place.candidate = None;
             write_record(composite, service, &place)?;
+            let other = Place::other(instance);
+            if let Some(run) = runs.get(other) {
+                if let Err(error) =
+                    arm_retire(composite, service, &place.generation[instance], other, run)
+                {
+                    eprintln!("warning: {other} of {service} will not be retired: {error:#}");
+                }
+            }
         }
     }
     crate::activation::complete_after_release(composite);
     Ok(())
+}
+
+/// With `handover.retire`, a transient timer sends the old instance its stop signal that
+/// long after this `READY`. It names the run it retires, so that it touches no later one.
+fn arm_retire(
+    composite: &str,
+    service: &str,
+    generation: &Path,
+    instance: &str,
+    run: &Run,
+) -> Result<()> {
+    let manifest = crate::activation::load_manifest(generation)?;
+    let Some(retire) = manifest
+        .services
+        .get(service)
+        .and_then(|service| service.handover.as_ref())
+        .and_then(|handover| handover.retire.clone())
+    else {
+        return Ok(());
+    };
+    let unit = unit_name(
+        &crate::activation::service_unit_name(composite, service),
+        instance,
+    );
+    let timer = format!(
+        "{}-retire-{}",
+        unit.strip_suffix(".service").expect("a service unit name"),
+        run.invocation
+    );
+    let mut arguments = vec![
+        format!("--unit={timer}"),
+        format!("--on-active={retire}"),
+        "--timer-property=AccuracySec=1s".into(),
+        "--collect".into(),
+        "--quiet".into(),
+    ];
+    arguments.extend(hook_command(composite, service, instance)?);
+    arguments.extend(["retire".into(), run.invocation.clone()]);
+    host::command(
+        "systemd-run",
+        &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    Ok(())
+}
+
+/// The retire timer: the stop signal, once, to the main process of the run it names, and
+/// only while that run is neither target nor candidate. Never SIGKILL.
+pub(crate) fn retire(
+    composite: &str,
+    service: &str,
+    instance: &str,
+    invocation: &str,
+) -> Result<()> {
+    let _lock = lock(composite, service)?;
+    let place = read_record(composite, service)?
+        .with_context(|| format!("no record of the instances of {service}"))?;
+    let runs = runs(composite, service)?;
+    if place.target == instance
+        || place.candidate.as_deref() == Some(instance)
+        || runs
+            .get(instance)
+            .is_none_or(|run| run.invocation != invocation)
+    {
+        return Ok(());
+    }
+    let unit = unit_name(
+        &crate::activation::service_unit_name(composite, service),
+        instance,
+    );
+    let signal = host::command("systemctl", &["show", "-P", "KillSignal", &unit])?;
+    let signal = String::from_utf8_lossy(&signal.stdout).trim().to_owned();
+    host::systemctl(&[
+        "kill",
+        "--kill-whom=main",
+        &format!("--signal={signal}"),
+        &unit,
+    ])
 }
 
 /// `ExecStopPost=`: a candidate that stops is no longer one. A target that leaves by
@@ -464,7 +561,9 @@ pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<
                 &crate::activation::service_unit_name(composite, service),
                 instance,
             );
-            host::systemctl(&["stop", "--no-block", &unit])?;
+            if let Err(error) = host::systemctl(&["stop", "--no-block", &unit]) {
+                eprintln!("warning: {unit} may restart only to be refused: {error:#}");
+            }
         }
     }
     crate::activation::complete_after_release(composite);
@@ -603,6 +702,9 @@ pub(crate) fn begin(
         let mut place = read_record(composite, service)?
             .with_context(|| format!("no record of the instances of {service}"))?;
         let other = Place::other(&place.target);
+        if runs(composite, service)?.contains_key(other) {
+            bail!("{other} of {service} still runs, so it cannot start as the new version");
+        }
         place.candidate = Some(other.to_owned());
         place
             .generation
@@ -620,9 +722,9 @@ pub(crate) fn begin(
 }
 
 /// Each candidate stops being one, so that its `READY` changes nothing; returns their
-/// units, for the caller to stop.
-pub(crate) fn withdraw(composite: &str) -> Result<BTreeSet<String>> {
-    let mut units = BTreeSet::new();
+/// units, for the caller to stop, with the generation each was to run.
+pub(crate) fn withdraw(composite: &str) -> Result<BTreeMap<String, PathBuf>> {
+    let mut units = BTreeMap::new();
     for service in records(composite)?.into_keys() {
         let _lock = lock(composite, &service)?;
         let Some(mut place) = read_record(composite, &service)? else {
@@ -630,28 +732,82 @@ pub(crate) fn withdraw(composite: &str) -> Result<BTreeSet<String>> {
         };
         if let Some(candidate) = place.candidate.take() {
             write_record(composite, &service, &place)?;
-            units.insert(unit_name(
-                &crate::activation::service_unit_name(composite, &service),
-                &candidate,
-            ));
+            units.insert(
+                unit_name(
+                    &crate::activation::service_unit_name(composite, &service),
+                    &candidate,
+                ),
+                place.generation[&candidate].clone(),
+            );
         }
     }
     Ok(units)
 }
 
-/// An up or a rollback while a candidate runs is refused (CIP-116 §3.4).
+/// An up or a rollback during an overlap is refused (CIP-116 §3.4): while a candidate
+/// runs, or while the instance that handed over has not left yet.
 pub(crate) fn refuse_overlap(composite: &str) -> Result<()> {
     for (service, place) in records(composite)? {
-        if let Some(candidate) = &place.candidate {
-            if runs(composite, &service)?.contains_key(candidate) {
-                bail!(
-                    "{service} of {composite} is handing over from {} to {candidate}; wait for its READY, or run cix rollback {composite} to stop {candidate}",
-                    place.target
-                );
+        let other = Place::other(&place.target);
+        if !runs(composite, &service)?.contains_key(other) {
+            continue;
+        }
+        if place.candidate.as_deref() == Some(other) {
+            bail!(
+                "{service} of {composite} is handing over from {} to {other}; wait for its READY, or run cix rollback {composite} to stop {other}",
+                place.target
+            );
+        }
+        bail!(
+            "{other} of {service} in {composite} still runs after it handed over to {}; a next version can start only once it has left: by itself, at handover.retire, or with systemctl stop {}",
+            place.target,
+            unit_name(&crate::activation::service_unit_name(composite, &service), other)
+        );
+    }
+    Ok(())
+}
+
+/// The instances that run although they are neither target nor candidate: each
+/// handed over and has not left yet.
+pub(crate) fn leaving(composite: &str) -> Result<BTreeSet<String>> {
+    let mut units = BTreeSet::new();
+    for (service, place) in records(composite)? {
+        for instance in runs(composite, &service)?.into_keys() {
+            if instance != place.target && place.candidate.as_deref() != Some(instance.as_str()) {
+                units.insert(unit_name(
+                    &crate::activation::service_unit_name(composite, &service),
+                    &instance,
+                ));
             }
         }
     }
-    Ok(())
+    Ok(units)
+}
+
+/// `cix rollback --stop-first`: stops both instances of each service whose instance in
+/// `goal` differs from its target's, and makes the other colour the target, from `goal`.
+/// Its start then comes with a gap, but needs no lease from the stopped one. Returns
+/// the units it stopped, for the caller to wait on outside the locks.
+pub(crate) fn stop_first(composite: &str, goal: &Path) -> Result<BTreeSet<String>> {
+    let manifest = crate::activation::load_manifest(goal)?;
+    let mut units = BTreeSet::new();
+    for (service, instances) in services(&manifest) {
+        let _lock = lock(composite, &service)?;
+        let Some(mut place) = read_record(composite, &service)? else {
+            continue;
+        };
+        let target = &instances[&place.target];
+        if same_text(goal, &place.generation[&place.target], target)? {
+            continue;
+        }
+        units.extend(instances.values().cloned());
+        let other = Place::other(&place.target).to_owned();
+        place.generation.insert(other.clone(), goal.to_path_buf());
+        place.target = other;
+        place.candidate = None;
+        write_record(composite, &service, &place)?;
+    }
+    Ok(units)
 }
 
 /// Every generation a record names: an instance may run from it.
