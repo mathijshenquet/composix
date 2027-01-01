@@ -63,8 +63,8 @@ let
       "children": {
         "writer": { "item": "scenario-shm-writer:v1" },
         "reader": { "item": "scenario-shm-reader:v1" },
-        "bus-writer": { "item": "scenario-shm-writer:v1", "shm": { "group": "bus", "size": "16M" } },
-        "bus-reader": { "item": "scenario-shm-reader:v1", "shm": { "group": "bus" } }
+        "publisher": { "item": "scenario-shm-writer:v1", "shm": { "group": "bus", "size": "16M" } },
+        "subscriber": { "item": "scenario-shm-reader:v1", "shm": { "group": "bus" } }
       }
     }
   '';
@@ -94,7 +94,7 @@ scenario.node ''
   machine.succeed(env + "cix up /tmp/scenario/compose.json")
 
   stranger = wrote("cix-shm-writer.service")
-  member = wrote("cix-shm-bus-writer.service")
+  member = wrote("cix-shm-publisher.service")
 
   with subtest("two strangers share neither kind of shared memory"):
       seen = read_after_write("cix-shm-reader.service")
@@ -103,7 +103,7 @@ scenario.node ''
       assert seen["ipc"] != stranger["ipc"], (seen, stranger)
 
   with subtest("two members of one group share both kinds"):
-      seen = read_after_write("cix-shm-bus-reader.service")
+      seen = read_after_write("cix-shm-subscriber.service")
       assert seen["posix"] == "cix-shared-memory", seen
       assert seen["sysv"] == "cix-shared-memory", seen
       assert seen["ipc"] == member["ipc"], (seen, member)

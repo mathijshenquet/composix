@@ -40,7 +40,7 @@ let
         "hog": {
           "item": "scenario-limits-hog:v1",
           "restart": false,
-          "limits": { "memory": "64M", "memoryHigh": "48M" }
+          "limits": { "memory": "64M" }
         },
         "idle": {
           "item": "scenario-limits-idle:v1",
@@ -49,7 +49,9 @@ let
       }
     }
   '';
-  good = compose ''{ "cpu": "50%", "cpus": "0,2-3", "nice": 5, "files": 2048 }'';
+  # memoryHigh sits on the idle service: without swap it throttles the hog so hard
+  # that it never reaches its memory limit.
+  good = compose ''{ "memoryHigh": "48M", "cpu": "50%", "cpus": "0,2-3", "nice": 5, "files": 2048 }'';
   bad = compose ''{ "memory": "48M", "memoryHigh": "64M" }'';
 in
 scenario.nodeWith { virtualisation.cores = 4; } ''
@@ -74,7 +76,7 @@ scenario.nodeWith { virtualisation.cores = 4; } ''
       assert "limits-hog survived" not in journal, journal
       assert "limits-hog holds 80M" not in journal, journal
 
-  with subtest("cpu, cpus, nice and files reach the running process"):
+  with subtest("memoryHigh, cpu, cpus, nice and files reach the running process"):
       unit = "cix-limits-idle.service"
       machine.wait_until_succeeds(f"systemctl is-active --quiet {unit}")
       pid = machine.succeed(f"systemctl show {unit} --property=MainPID --value").strip()
@@ -83,6 +85,7 @@ scenario.nodeWith { virtualisation.cores = 4; } ''
       machine.succeed(f"grep -E '^Cpus_allowed_list:\\s+0,2-3$' /proc/{pid}/status")
       cgroup = machine.succeed(f"systemctl show {unit} --property=ControlGroup --value").strip()
       assert machine.succeed(f"cat /sys/fs/cgroup{cgroup}/cpu.max").split()[0] == "50000", "cpu.max"
+      assert machine.succeed(f"cat /sys/fs/cgroup{cgroup}/memory.high").strip() == str(48 * 1024 * 1024), "memory.high"
 
   machine.succeed(env + "cix down limits")
 ''
