@@ -217,7 +217,32 @@ fn record_directory(composite: &str) -> PathBuf {
 }
 
 fn record_path(composite: &str, service: &str) -> PathBuf {
-    record_directory(composite).join(format!("{}.json", unit_path(service)))
+    record_directory(composite).join(record_file(service))
+}
+
+/// The file name of the record of `service`: its path escaped as in its unit name.
+fn record_file(service: &str) -> String {
+    format!("{}.json", unit_path(service))
+}
+
+/// The service whose record `file` is: what `record_file` escaped, undone.
+fn record_service(file: &str) -> Option<String> {
+    Some(
+        file.strip_suffix(".json")?
+            .replace('-', "/")
+            .replace("\\x2d", "-"),
+    )
+}
+
+/// The recorded services that `services` no longer has.
+fn forgotten<'a>(
+    recorded: impl IntoIterator<Item = &'a String>,
+    services: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<&'a String> {
+    recorded
+        .into_iter()
+        .filter(|service| !services.contains_key(*service))
+        .collect()
 }
 
 /// The lock of a service's record and runs. Never held while waiting for a job.
@@ -278,16 +303,13 @@ pub(crate) fn records(composite: &str) -> Result<BTreeMap<String, Place>> {
     let mut records = BTreeMap::new();
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
+        let Some(service) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(record_service)
+        else {
             continue;
-        }
-        // The file name is the escaped path of the service, as in its unit name.
-        let service = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .context("a record file name")?
-            .replace('-', "/")
-            .replace("\\x2d", "-");
+        };
         records.insert(
             service.clone(),
             read_record(composite, &service)?.context("a record that was just listed")?,
@@ -671,6 +693,17 @@ pub(crate) fn plan(composite: &str, goal: &Path, manifest: &Manifest) -> Result<
         let mut place = match read_record(composite, &service)? {
             Some(place) => place,
             None => {
+                // Only a first start has no record; an instance that runs without one
+                // would run next to the blue one that this would start.
+                let running = running(units.values())?;
+                if !running.is_empty() {
+                    bail!(
+                        "{} of {service} in {composite} runs, but the record of its instances ({}) is gone, so cix cannot tell which one is the target; stop it with systemctl stop {}, then run cix up again, which starts {service} afresh as blue",
+                        running.join(" and "),
+                        record_path(composite, &service).display(),
+                        running.join(" ")
+                    );
+                }
                 let place = Place {
                     target: INSTANCES[0].to_owned(),
                     candidate: None,
@@ -719,6 +752,26 @@ pub(crate) fn plan(composite: &str, goal: &Path, manifest: &Manifest) -> Result<
     Ok(plan)
 }
 
+/// The units of `units` that run, start, stop or wait to restart.
+fn running<'a>(units: impl IntoIterator<Item = &'a String>) -> Result<Vec<String>> {
+    let mut running = Vec::new();
+    for unit in units {
+        let output = host::command(
+            "systemctl",
+            &["show", "-p", "ActiveState", "-p", "SubState", unit],
+        )?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        let idle = output
+            .lines()
+            .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
+            && !output.lines().any(|line| line == "SubState=auto-restart");
+        if !idle {
+            running.push(unit.clone());
+        }
+    }
+    Ok(running)
+}
+
 fn same_text(one: &Path, other: &Path, unit: &str) -> Result<bool> {
     Ok(one == other
         || crate::activation::unit_text(one, unit)? == crate::activation::unit_text(other, unit)?)
@@ -756,11 +809,10 @@ pub(crate) fn advance(composite: &str, goal: &Path, manifest: &Manifest) -> Resu
             write_record(composite, service, &place)?;
         }
     }
-    for service in records(composite)?.into_keys() {
-        if !services.keys().any(|kept| unit_path(kept) == service) {
-            let path = record_path(composite, &service);
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        }
+    let recorded = records(composite)?;
+    for service in forgotten(recorded.keys(), &services) {
+        let path = record_path(composite, service);
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
     }
     Ok(())
 }
@@ -1001,6 +1053,26 @@ pub(crate) fn generations(composite: &str) -> Result<BTreeSet<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_file_names_its_service_and_no_other() {
+        let names = ["my-api", "tier/api", "a-b/c", "a/b-c", "plain"];
+        for name in names {
+            assert_eq!(record_service(&record_file(name)).as_deref(), Some(name));
+        }
+        assert_ne!(record_file("a-b/c"), record_file("a/b-c"));
+        assert_eq!(record_service("my-api.lock"), None);
+        let services = names
+            .iter()
+            .map(|name| (name.to_string(), BTreeMap::new()))
+            .collect::<BTreeMap<_, _>>();
+        let recorded = names
+            .iter()
+            .filter_map(|name| record_service(&record_file(name)))
+            .chain(["gone-one".to_owned()])
+            .collect::<Vec<_>>();
+        assert_eq!(forgotten(&recorded, &services), vec!["gone-one"]);
+    }
 
     #[test]
     fn an_instance_keeps_what_the_service_shares_and_owns_its_run_directory() {

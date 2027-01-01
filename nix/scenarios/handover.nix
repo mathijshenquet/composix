@@ -4,8 +4,9 @@
 # Crashes and reboots in each phase, a shutdown during an overlap, a power cut
 # right after READY, an unreadable record, a process that runs out of memory,
 # a rollback that races with READY, a `cix up` killed while it waits, an old
-# instance that stays after READY, two services of which one fails, and a
-# service that uses only `retire`. Each part ends with two checks: never two
+# instance that stays after READY, two services of which one fails, a
+# service that uses only `retire`, closed roots, services with a hyphen or a
+# nested path, and a lost record. Each part ends with two checks: never two
 # active at once, and exactly one instance runs or restarts.
 #
 # The program is lib.nix's `lease`.
@@ -133,11 +134,15 @@ scenario.nodeWith {
           raise
       return int(machine.succeed(f"cat /tmp/{file}.rc")), machine.succeed(f"cat /tmp/{file}.log")
 
+  def escaped(service):
+      # As cix names units and files after a service path.
+      return service.replace("-", "\\x2d").replace("/", "-")
+
   def state(composite, service):
-      return f"/var/lib/cix-{composite}-{service}/var/lib/lease"
+      return f"'/var/lib/cix-{composite}-{escaped(service)}/var/lib/lease'"
 
   def sign(composite, service, name):
-      machine.succeed(f"touch {state(composite, service)}/{name}")
+      machine.succeed(f"touch {state(composite, service)}/'{name}'")
 
   def mark(composite, service, event):
       # A boot counts from when the kernel started, before anything of it ran.
@@ -145,10 +150,10 @@ scenario.nodeWith {
       machine.succeed(f"echo \"{when} test - {event}\" >> {state(composite, service)}/log")
 
   def unit(composite, service, colour):
-      return f"cix-{composite}-{service}@{colour}.service"
+      return f"cix-{composite}-{escaped(service)}@{colour}.service"
 
   def record(composite, service):
-      return json.loads(machine.succeed(f"cat /var/lib/cix-compose/{composite}/instances/{service}.json"))["main"]
+      return json.loads(machine.succeed(f"cat '/var/lib/cix-compose/{composite}/instances/{escaped(service)}.json'"))["main"]
 
   def active(composite):
       return machine.succeed(f"readlink -f /var/lib/cix-compose/{composite}/active").strip()
@@ -179,11 +184,11 @@ scenario.nodeWith {
                   holder = None
 
   def exactly_one(composite, service):
-      units = f"{unit(composite, service, 'blue')} {unit(composite, service, 'green')}"
+      units = f"'{unit(composite, service, 'blue')}' '{unit(composite, service, 'green')}'"
       count = "systemctl show -p ActiveState -p SubState " + units + " | grep -cE '^ActiveState=(active|activating|deactivating|reloading)$|^SubState=auto-restart$'"
       machine.wait_until_succeeds(f"test $({count}) = 1", timeout=90)
       target = record(composite, service)["target"]
-      machine.succeed(f"systemctl show -p ActiveState -p SubState {unit(composite, service, target)} | grep -qE '=(active|activating|auto-restart)$'")
+      machine.succeed(f"systemctl show -p ActiveState -p SubState '{unit(composite, service, target)}' | grep -qE '=(active|activating|auto-restart)$'")
 
   def closing(composite, service):
       never_two_active(composite, service)
@@ -448,8 +453,51 @@ scenario.nodeWith {
       machine.succeed(env + "cix down " + sealed)
       machine.succeed(f"test ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')} -a ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'green')}")
 
+  with subtest("names with a hyphen and a nested path: a commit, a crash, a handover and a reboot"):
+      paths = ["my-lease", "tier/lease"]
+      def names(version):
+          compose("names-" + version, "names", {"my-lease": lease_service(version), "tier": {"children": {"lease": lease_service(version)}}})
+          return "names-" + version
+      status, output = up(names("n1"))
+      assert status == 0, output
+      for path in paths:
+          settled("names", path)
+          sign("names", path, "warm-n2")
+          sign("names", path, "warm-n3")
+          sign("names", path, "warm-n4")
+      status, output = up(names("n2"))
+      assert status == 0, output
+      for path in paths:
+          place = settled("names", path)
+          assert place["target"] == "green", (path, place)
+          green = machine.succeed(f"systemctl show -P MainPID '{unit('names', path, 'green')}'").strip()
+          machine.succeed(f"kill -9 {green}")
+          mark("names", path, "killed green")
+          wait_for_log("names", path, "green n2 active", count=2)
+          closing("names", path)
+      status, output = up(names("n3"))
+      assert status == 0, output
+      for path in paths:
+          assert settled("names", path)["target"] == "blue", path
+      mark("names", "my-lease", "boot")
+      mark("names", "tier/lease", "boot")
+      reboot()
+      for path in paths:
+          assert settled("names", path)["target"] == "blue", path
+          wait_for_log("names", path, "blue n3 active", count=2)
+
+  with subtest("a lost record of a running service fails up"):
+      machine.succeed("rm '/var/lib/cix-compose/names/instances/my\\x2dlease.json'")
+      status, output = up(names("n4"))
+      assert status != 0, output
+      assert "the record of its instances" in output and "systemctl stop " + unit("names", "my-lease", "blue") in output, output
+      machine.succeed(f"systemctl stop '{unit('names', 'my-lease', 'blue')}'")
+      status, output = up(names("n4"))
+      assert status == 0, output
+      assert settled("names", "my-lease")["target"] == "blue"
+
   with subtest("down removes the records"):
-      for name in ["solo", "pair", "web"]:
+      for name in ["solo", "pair", "web", "names"]:
           machine.succeed(env + "cix down " + name)
           machine.succeed(f"test ! -e /var/lib/cix-compose/{name}/instances")
           machine.succeed(f"test -z \"$(systemctl list-units --all --no-legend 'cix-{name}-*@*' | awk 'NF {{ print $1 }}')\"")
