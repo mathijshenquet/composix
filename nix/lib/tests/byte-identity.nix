@@ -6,33 +6,8 @@
 }:
 
 let
-  offlineNix = pkgs.writeShellScriptBin "nix" ''
-    exec ${pkgs.nix}/bin/nix --offline "$@"
-  '';
-  offlinePath = "${offlineNix}/bin:/run/current-system/sw/bin";
-  offlineCix = pkgs.writeShellScriptBin "cix" ''
-    export XDG_CACHE_HOME=/root/.cache
-    export PATH=${offlineNix}/bin:${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.strace ]}:$PATH
-    exec ${cix}/bin/.cix-wrapped "$@"
-  '';
-  fetcherCache = pkgs.runCommand "cip94-fetcher-cache" {
-    nativeBuildInputs = [ pkgs.git pkgs.sqlite ];
-  } ''
-    mkdir -p "$out/nix"
-    git init --bare --quiet "$out/nix/tarball-cache-v2"
-    git --git-dir="$out/nix/tarball-cache-v2" --work-tree=${nixpkgsSource} add -f .
-    tree=$(git --git-dir="$out/nix/tarball-cache-v2" write-tree)
-    test "$tree" = 75c877e125eee86e5eb69e8f4543f376212a85b8
-    git --git-dir="$out/nix/tarball-cache-v2" update-ref refs/tags/cip94-cache "$tree"
-    rm "$out/nix/tarball-cache-v2/index"
-    git -c pack.threads="$NIX_BUILD_CORES" --git-dir="$out/nix/tarball-cache-v2" gc --prune=now
-    sqlite3 "$out/nix/fetcher-cache-v4.sqlite" <<'SQL'
-    CREATE TABLE Cache (domain text not null, key text not null, value text not null, timestamp integer not null, primary key(domain,key));
-    INSERT INTO Cache VALUES ('gitRevToLastModified', '{"rev":"624af665418d3c65d544145b4d34ad696439570e"}', '{"lastModified":1785090369}', 0);
-    INSERT INTO Cache VALUES ('gitRevToTreeHash', '{"rev":"624af665418d3c65d544145b4d34ad696439570e"}', '{"treeHash":"75c877e125eee86e5eb69e8f4543f376212a85b8"}', 0);
-    INSERT INTO Cache VALUES ('sourcePathToHash', '{"fingerprint":"624af665418d3c65d544145b4d34ad696439570e","method":"nar","path":"/"}', '{"hash":"sha256-m0pDuRJG7EDo9ri+4Ksu83VsI+PlxNC9lNBfydejce4="}', 0);
-    SQL
-  '';
+  offline = import ../../offline-cix.nix { inherit pkgs cix nixpkgsSource; };
+  offlinePath = "${offline.nix}/bin:/run/current-system/sw/bin";
   cixfileLib = import ../default.nix;
   assemblyBuild = cixfileLib.buildCixfile {
     src = ./fixtures/assembly;
@@ -67,9 +42,8 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     start_all()
-    machine.succeed("mkdir -p /var/lib/cix-index /var/lib/cix-workspaces /tmp/cip94 /root/.cache")
-    machine.succeed("cp -a ${fetcherCache}/nix /root/.cache/nix")
-    machine.succeed("sqlite3 /root/.cache/nix/fetcher-cache-v4.sqlite 'UPDATE Cache SET timestamp = unixepoch();'")
+    machine.succeed("mkdir -p /var/lib/cix-index /var/lib/cix-workspaces /tmp/cip94")
+    machine.succeed("${offline.setup}")
 
     def fixture(name):
         path = "/tmp/cip94/" + name
@@ -78,7 +52,7 @@ pkgs.testers.runNixOSTest {
         return path
 
     def cold(path, item):
-        command = "env CIX_STATE_DIR=/var/lib/cix-index CIX_BUILD_WORKSPACE_DIR=/var/lib/cix-workspaces ${offlineCix}/bin/cix build --cold " + path
+        command = "env CIX_STATE_DIR=/var/lib/cix-index CIX_BUILD_WORKSPACE_DIR=/var/lib/cix-workspaces ${offline.cix}/bin/cix build --cold " + path
         return machine.succeed(command + " | jq -r ." + item).strip()
 
     def assert_same_nar(left, right):
@@ -90,7 +64,7 @@ pkgs.testers.runNixOSTest {
     assert_same_nar(cold(assembly, "assembly"), "${assemblyBuild}")
 
     builder = fixture("builder")
-    machine.succeed("env CIX_STATE_DIR=/var/lib/cix-index CIX_BUILD_WORKSPACE_DIR=/var/lib/cix-workspaces ${offlineCix}/bin/cix build --update-lock=build " + builder)
+    machine.succeed("env CIX_STATE_DIR=/var/lib/cix-index CIX_BUILD_WORKSPACE_DIR=/var/lib/cix-workspaces ${offline.cix}/bin/cix build --update-lock=build " + builder)
     cold_builder = cold(builder, "builder")
     machine.succeed("sysctl -w user.max_user_namespaces=0")
     machine.succeed("test $(sysctl -n user.max_user_namespaces) = 0")
