@@ -7,6 +7,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Output},
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -186,6 +187,29 @@ fn generation_number(file: &str, prefix: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The newest profile generation older than the one that names `reference`
+/// (the current one if several do) whose path differs from it.
+pub(crate) fn generation_before<'a>(
+    generations: &'a ProfileGenerations,
+    reference: &Path,
+) -> Option<(&'a u64, &'a PathBuf)> {
+    let naming = generations
+        .paths
+        .iter()
+        .filter(|(_, path)| path.as_path() == reference)
+        .map(|(number, _)| *number)
+        .collect::<Vec<_>>();
+    let from = generations
+        .current
+        .filter(|current| naming.contains(current))
+        .or_else(|| naming.last().copied())?;
+    generations
+        .paths
+        .range(..from)
+        .rev()
+        .find(|(_, path)| path.as_path() != reference)
 }
 
 pub(crate) fn set_profile(name: &str, generation: &Path) -> Result<()> {
@@ -412,36 +436,72 @@ pub(crate) fn systemctl_is_active(unit: &str) -> Result<bool> {
     Ok(output.status.success())
 }
 
-/// `ActiveState` and `SubState` of each unit, in one call.
-pub(crate) fn unit_states(units: &[&str]) -> Result<Vec<(String, String)>> {
+/// The named properties of each unit, in one `systemctl show` call.
+pub(crate) fn unit_properties(
+    units: &[&str],
+    properties: &[&str],
+) -> Result<Vec<BTreeMap<String, String>>> {
     if units.is_empty() {
         return Ok(Vec::new());
     }
-    let mut arguments = vec!["show", "--property=ActiveState,SubState"];
+    let selection = format!("--property={}", properties.join(","));
+    let mut arguments = vec!["show", selection.as_str()];
     arguments.extend(units);
     let output = command("systemctl", &arguments)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let states = text
+    let blocks = text
         .split("\n\n")
         .map(|block| {
-            let value = |key: &str| {
-                block
-                    .lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            (value("ActiveState="), value("SubState="))
+            block
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect::<BTreeMap<_, _>>()
         })
         .collect::<Vec<_>>();
-    if states.len() != units.len() {
+    if blocks.len() != units.len() {
         bail!(
-            "systemctl show returned {} states for {} units",
-            states.len(),
+            "systemctl show returned {} blocks for {} units",
+            blocks.len(),
             units.len()
         );
     }
-    Ok(states)
+    Ok(blocks)
+}
+
+/// Ids of the queued or running jobs of `units`.
+pub(crate) fn jobs_of(units: &BTreeSet<String>) -> Result<Vec<String>> {
+    let output = command("systemctl", &["list-jobs", "--no-legend", "--plain"])?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let id = words.next()?;
+            let unit = words.next()?;
+            units.contains(unit).then(|| id.to_owned())
+        })
+        .collect())
+}
+
+/// A systemd time span such as `100ms`, `3s` or `1min 30s`.
+pub(crate) fn parse_time_span(text: &str) -> Option<Duration> {
+    let mut total = Duration::ZERO;
+    for word in text.split_whitespace() {
+        let split = word.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (number, unit) = word.split_at(split);
+        let number = number.parse::<f64>().ok()?;
+        let seconds = match unit {
+            "us" | "usec" => 1e-6,
+            "ms" | "msec" => 1e-3,
+            "s" | "sec" => 1.0,
+            "min" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+        total += Duration::from_secs_f64(number * seconds);
+    }
+    Some(total)
 }
 
 pub(crate) fn nix_env(arguments: &[&str]) -> Result<()> {
@@ -521,6 +581,39 @@ mod tests {
             profile_generations_in(&profiles, "a-2").unwrap().current,
             None
         );
+    }
+
+    #[test]
+    fn rollback_goes_to_the_version_before_the_active_one() {
+        let path = |name: &str| PathBuf::from(format!("/nix/store/{name}"));
+        let generations = ProfileGenerations {
+            current: Some(4),
+            paths: BTreeMap::from([
+                (1, path("g1")),
+                (2, path("g2")),
+                (3, path("g3")),
+                (4, path("g3")),
+                (5, path("g4")),
+            ]),
+        };
+        assert_eq!(
+            generation_before(&generations, &path("g3")),
+            Some((&2, &path("g2")))
+        );
+        assert_eq!(
+            generation_before(&generations, &path("g4")),
+            Some((&4, &path("g3")))
+        );
+        assert_eq!(generation_before(&generations, &path("g1")), None);
+        assert_eq!(generation_before(&generations, &path("g9")), None);
+    }
+
+    #[test]
+    fn time_spans_parse_as_systemd_prints_them() {
+        assert_eq!(parse_time_span("100ms"), Some(Duration::from_millis(100)));
+        assert_eq!(parse_time_span("1min 30s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_time_span("0"), None);
+        assert_eq!(parse_time_span("infinity"), None);
     }
 
     #[test]

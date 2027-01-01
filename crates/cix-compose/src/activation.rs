@@ -25,13 +25,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     generation::{Manifest, UnitKind},
-    host::{command, systemctl, systemctl_is_active, unit_states},
+    host::{command, jobs_of, parse_time_span, systemctl, systemctl_is_active, unit_properties},
     unit_path, Compose,
 };
 
-/// How long a freshly started service must stay up before activation counts
-/// it as started; a crash inside this window fails the transition.
-const SETTLE: Duration = Duration::from_millis(1500);
+/// A started service counts as up once it has run for one restart delay, and
+/// at least this long, without failing or restarting.
+const SETTLE_MINIMUM: Duration = Duration::from_secs(1);
 const SETTLE_POLL: Duration = Duration::from_millis(250);
 
 pub(crate) struct Layout {
@@ -180,22 +180,24 @@ pub(crate) fn clear_journal(layout: &Layout, name: &str) -> Result<()> {
 
 /// The state a transition starts from: an unfinished run's journal if there is
 /// one, since its links may be half moved and not yet loaded, else the links.
-fn baseline(layout: &Layout, name: &str) -> Result<Journal> {
+fn baseline(layout: &Layout, name: &str) -> Result<(Journal, bool)> {
     if let Some(journal) = read_journal(layout, name)? {
         eprintln!(
             "warning: an earlier cix run on {name} did not finish; comparing with the units linked before it"
         );
-        return Ok(journal);
+        return Ok((journal, true));
     }
     let links = linked(layout, name)?;
     let units = links.units.keys().map(String::as_str).collect::<Vec<_>>();
-    let active = unit_states(&units)?
+    let active = unit_properties(&units, &["ActiveState"])?
         .into_iter()
         .zip(&units)
-        .filter(|((state, _), _)| state == "active")
+        .filter(|(properties, _)| {
+            properties.get("ActiveState").map(String::as_str) == Some("active")
+        })
         .map(|(_, unit)| (*unit).to_owned())
         .collect();
-    Ok(Journal { links, active })
+    Ok((Journal { links, active }, false))
 }
 
 pub(crate) fn load_manifest(generation: &Path) -> Result<Manifest> {
@@ -245,11 +247,14 @@ pub(crate) fn changes(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnFailure {
-    /// `up` and `rollback`: put the links found before back.
-    Restore,
-    /// `activate`: `active` is the desired state, so leave it linked.
-    Keep,
+pub(crate) enum Mode {
+    /// `up` and `rollback`: wait until the units are up, and on a failure put
+    /// the links found before back.
+    Transaction,
+    /// `activate`: `active` is the desired state, so it stays linked; start jobs
+    /// are queued without waiting, so that a service that takes long to get
+    /// ready holds neither the host lock nor the boot.
+    Activate,
 }
 
 #[derive(Default)]
@@ -259,14 +264,14 @@ struct Progress {
 }
 
 /// Links, loads and starts generation `new` of composite `name`, restarting
-/// what changed and the services in `rotated`, then runs `commit`. With
-/// [`OnFailure::Restore`] a failure in either returns to the links found before.
+/// what changed and the services in `rotated`, then runs `commit`. In a
+/// [`Mode::Transaction`] a failure in either returns to the links found before.
 pub(crate) fn transition(
     layout: &Layout,
     name: &str,
     new: &Path,
     rotated: &BTreeSet<String>,
-    on_failure: OnFailure,
+    mode: Mode,
     commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let manifest = load_manifest(new)?;
@@ -277,23 +282,23 @@ pub(crate) fn transition(
             manifest.name
         );
     }
-    let before = baseline(layout, name)?;
+    let (before, unfinished) = baseline(layout, name)?;
     write_journal(layout, name, &before)?;
     let mut progress = Progress::default();
-    let result = forward(
-        layout,
+    let plan = Plan {
         name,
         new,
-        &manifest,
-        &before,
+        manifest: &manifest,
+        before: &before,
         rotated,
-        &mut progress,
-    )
-    .and_then(|()| commit());
+        mode,
+        unfinished,
+    };
+    let result = forward(layout, &plan, &mut progress).and_then(|()| commit());
     let Err(error) = result else {
         return clear_journal(layout, name);
     };
-    if on_failure == OnFailure::Keep {
+    if mode == Mode::Activate {
         if progress.loaded {
             clear_journal(layout, name)?;
         }
@@ -314,17 +319,31 @@ pub(crate) fn transition(
     }
 }
 
-fn forward(
-    layout: &Layout,
-    name: &str,
-    new: &Path,
-    manifest: &Manifest,
-    before: &Journal,
-    rotated: &BTreeSet<String>,
-    progress: &mut Progress,
-) -> Result<()> {
+struct Plan<'a> {
+    name: &'a str,
+    new: &'a Path,
+    manifest: &'a Manifest,
+    before: &'a Journal,
+    rotated: &'a BTreeSet<String>,
+    mode: Mode,
+    unfinished: bool,
+}
+
+fn forward(layout: &Layout, plan: &Plan, progress: &mut Progress) -> Result<()> {
+    let Plan {
+        name,
+        new,
+        manifest,
+        before,
+        rotated,
+        mode,
+        unfinished,
+    } = *plan;
     let touched = &mut progress.touched;
     let now = linked(layout, name)?;
+    if unfinished {
+        cancel_stale_jobs(&before.links, &now)?;
+    }
     let changes = changes(&before.links, &now, new, manifest)?;
     apply_sysusers(name, new)?;
     prepare_closed_roots(manifest)?;
@@ -362,9 +381,14 @@ fn forward(
     progress.loaded = true;
     reload_network(
         !manifest.network_files.is_empty(),
-        !before.links.network.is_empty(),
+        !before.links.network.is_empty() || !now.network.is_empty(),
     )?;
-    systemctl(&["start", &target])?;
+    let block = if mode == Mode::Activate {
+        "--no-block"
+    } else {
+        "--job-mode=replace"
+    };
+    systemctl(&["start", block, &target])?;
 
     let mut started = changes
         .added
@@ -385,9 +409,12 @@ fn forward(
         let (infrastructure, services) = restart_plan(name, manifest, &changes.changed, rotated);
         touched.extend(infrastructure.iter().cloned());
         touched.extend(services.iter().cloned());
-        restart(&infrastructure)?;
-        restart(&services)?;
+        restart(&infrastructure, block)?;
+        restart(&services, block)?;
         started.extend(services);
+    }
+    if mode == Mode::Activate {
+        return Ok(());
     }
     let failed = settle_failures(manifest, &started)?;
     if !failed.is_empty() {
@@ -406,16 +433,20 @@ fn is_long_running(manifest: &Manifest, unit: &str) -> bool {
         .is_some_and(|entry| entry.kind == UnitKind::Service && !entry.scheduled)
 }
 
-fn restart(units: &BTreeSet<String>) -> Result<()> {
+fn restart(units: &BTreeSet<String>, block: &str) -> Result<()> {
     if units.is_empty() {
         return Ok(());
     }
-    let mut arguments = vec!["restart"];
+    let mut arguments = vec!["restart", block];
     arguments.extend(units.iter().map(String::as_str));
     systemctl(&arguments)
 }
 
 /// Infrastructure units and services to restart for a set of changed units.
+///
+/// Restarting an edge or netns unit also restarts its consumers and pod
+/// members through their `Requires=`, and a socket its service; CIP-116
+/// handover instances must not be caught by that.
 fn restart_plan(
     name: &str,
     manifest: &Manifest,
@@ -467,8 +498,8 @@ fn restart_plan(
     (infrastructure, services)
 }
 
-/// Long-running services that failed or are waiting for an automatic restart;
-/// the ones just started are watched for [`SETTLE`] first.
+/// Long-running services that failed or wait for an automatic restart. Those
+/// just started must also run for one restart delay without a restart.
 fn settle_failures(manifest: &Manifest, started: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let services = manifest
         .units
@@ -476,24 +507,65 @@ fn settle_failures(manifest: &Manifest, started: &BTreeSet<String>) -> Result<BT
         .filter(|unit| is_long_running(manifest, unit))
         .map(String::as_str)
         .collect::<Vec<_>>();
+    let properties = ["ActiveState", "SubState", "NRestarts", "RestartUSec"];
+    let first = unit_properties(&services, &properties)?;
+    let settle = first
+        .iter()
+        .zip(&services)
+        .filter(|(_, unit)| started.contains(**unit))
+        .filter_map(|(values, _)| {
+            values
+                .get("RestartUSec")
+                .and_then(|span| parse_time_span(span))
+        })
+        .max()
+        .unwrap_or_default()
+        .max(SETTLE_MINIMUM);
     let deadline = Instant::now()
         + if started.is_empty() {
             Duration::ZERO
         } else {
-            SETTLE
+            settle
         };
+    let mut current = first.clone();
     loop {
-        let failed = unit_states(&services)?
-            .into_iter()
+        let failed = current
+            .iter()
+            .zip(&first)
             .zip(&services)
-            .filter(|((state, sub), _)| state == "failed" || sub == "auto-restart")
+            .filter(|((now, then), _)| {
+                let value = |key: &str| now.get(key).map(String::as_str).unwrap_or_default();
+                value("ActiveState") == "failed"
+                    || value("SubState") == "auto-restart"
+                    || now.get("NRestarts") != then.get("NRestarts")
+            })
             .map(|(_, unit)| (*unit).to_owned())
             .collect::<BTreeSet<_>>();
         if !failed.is_empty() || Instant::now() >= deadline {
             return Ok(failed);
         }
         thread::sleep(SETTLE_POLL);
+        current = unit_properties(&services, &properties)?;
     }
+}
+
+/// Jobs a killed run left queued, such as a start that waits for readiness,
+/// would otherwise hold up the run that repairs it.
+fn cancel_stale_jobs(before: &Links, now: &Links) -> Result<()> {
+    let units = before
+        .units
+        .keys()
+        .chain(now.units.keys())
+        .cloned()
+        .collect();
+    let jobs = jobs_of(&units)?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut arguments = vec!["cancel"];
+    arguments.extend(jobs.iter().map(String::as_str));
+    let _ = systemctl(&arguments);
+    Ok(())
 }
 
 /// Puts back the links of `before`, stops and forgets the units only `new`
@@ -562,8 +634,8 @@ fn restore(
     let (services, infrastructure): (BTreeSet<_>, BTreeSet<_>) = again
         .into_iter()
         .partition(|unit| unit.ends_with(".service"));
-    restart(&infrastructure)?;
-    restart(&services)?;
+    restart(&infrastructure, "--job-mode=replace")?;
+    restart(&services, "--job-mode=replace")?;
     Ok(())
 }
 
@@ -927,7 +999,8 @@ mod tests {
             active: BTreeSet::from(["cix-a-web.service".to_owned()]),
         };
         write_journal(&layout, "a", &journal).unwrap();
-        let read = baseline(&layout, "a").unwrap();
+        let (read, unfinished) = baseline(&layout, "a").unwrap();
+        assert!(unfinished);
         assert_eq!(read.links, journal.links);
         assert_eq!(read.active, journal.active);
         clear_journal(&layout, "a").unwrap();

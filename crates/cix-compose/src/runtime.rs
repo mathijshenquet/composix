@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::{
-    activation::{self, load_manifest, service_unit_name, Layout, OnFailure},
+    activation::{self, load_manifest, service_unit_name, Layout, Mode},
     build_generation_with_closed_root,
     cli::CleanWhat,
     generation::{build_generation_with_leases, DirectoryBackingKind, Manifest},
@@ -118,7 +118,7 @@ pub fn up(
                 &name,
                 &generation,
                 &rotated,
-                OnFailure::Restore,
+                Mode::Transaction,
                 || {
                     save_secret_state(&name, &secret_state)?;
                     let previous = host::profile_generations(&name)?.current;
@@ -365,30 +365,41 @@ fn capabilities_for_diff(manifest: Option<&Manifest>) -> HostCapabilities {
         .unwrap_or_else(HostCapabilities::all_supported)
 }
 
+/// Returns to the generation before the active one; with nothing active, to
+/// the one before the profile's current generation.
 pub fn rollback(name: &str) -> Result<()> {
     require_root("cix rollback")?;
     validate_composite_name(name)?;
     let _lock = HostLock::acquire()?;
     let generations = host::profile_generations(name)?;
-    let current = generations
-        .current
-        .with_context(|| format!("composite {name:?} has no profile to roll back"))?;
-    let (&number, previous) = generations
-        .paths
-        .range(..current)
-        .next_back()
-        .with_context(|| format!("composite {name:?} has no previous generation"))?;
+    let reference = match active_generation(name)? {
+        Some(active) => active,
+        None => generations
+            .current
+            .and_then(|current| generations.paths.get(&current).cloned())
+            .with_context(|| format!("composite {name:?} has no profile to roll back"))?,
+    };
+    let (&number, previous) =
+        host::generation_before(&generations, &reference).with_context(|| {
+            format!(
+                "composite {name:?} has no generation before {}",
+                reference.display()
+            )
+        })?;
     let previous = previous.clone();
+    let current = generations.current;
     activation::transition(
         &Layout::system(),
         name,
         &previous,
         &BTreeSet::new(),
-        OnFailure::Restore,
+        Mode::Transaction,
         || {
             host::switch_profile(name, number)?;
             host::set_active(name, &previous).inspect_err(|_| {
-                let _ = host::switch_profile(name, current);
+                if let Some(current) = current {
+                    let _ = host::switch_profile(name, current);
+                }
             })
         },
     )
@@ -452,7 +463,7 @@ pub fn activate(names: &[String], all: bool) -> Result<()> {
                 name,
                 &generation,
                 &BTreeSet::new(),
-                OnFailure::Keep,
+                Mode::Activate,
                 || Ok(()),
             )?;
             Ok(generation)
