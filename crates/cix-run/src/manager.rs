@@ -469,7 +469,7 @@ fn gc_root_cleanup_line(rm: &Path, link: &Path) -> Result<String> {
         .to_owned();
     // A user manager's ExecStopPost still has the caller's UID with `+`, but
     // runs outside PrivateUsers so it can unlink the caller-owned runtime root.
-    Ok(format!("+{rm} -f {link}"))
+    crate::host_command::host_command(&format!("{rm} -f {link}"))
 }
 
 pub(crate) fn find_path_program(name: &str, store_only: bool) -> Result<PathBuf> {

@@ -14,6 +14,7 @@
 //! - `directories`: owns declared-directory projection.
 //! - `exec`: owns commands executed in a running service.
 //! - `health`: owns health-check projection.
+//! - `host_command`: owns commands that run as root beside a service.
 //! - `ipc`: owns shared-memory and System V IPC projection.
 //! - `manager`: owns persistent units, listeners, GC roots, and journal control.
 //! - `network`: owns network sandbox projection.
@@ -36,6 +37,7 @@ mod devices;
 mod directories;
 pub mod exec;
 mod health;
+pub mod host_command;
 mod ipc;
 mod manager;
 pub mod network;
