@@ -110,6 +110,9 @@ out.
 - Not closed: the host's other addresses, and abstract unix sockets. systemd
   has no setting for either. A service that must be kept from them belongs in a
   pod.
+- Not closed either: a service can read the state of systemd units over the system
+  bus, but not change it. `nix/scenarios/host-surface.nix` tries this and eleven
+  other doors, which are closed.
 - One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
   libraries do that. Such a service has to declare a UDP port.
 - The operator can open loopback too, with `"loopback": true` on a service in
