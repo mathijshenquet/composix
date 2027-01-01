@@ -14,7 +14,9 @@
 //! - `directories`: owns declared-directory projection.
 //! - `exec`: owns commands executed in a running service.
 //! - `health`: owns health-check projection.
+//! - `ipc`: owns shared-memory and System V IPC projection.
 //! - `manager`: owns persistent units, listeners, GC roots, and journal control.
+//! - `network`: owns network sandbox projection.
 //! - `probe`: owns readiness and liveness probe execution.
 //! - `refusals`: observes refused socket binds live via BPF.
 //! - `runtime`: validates run options and conducts service selection.
@@ -33,7 +35,9 @@ mod devices;
 mod directories;
 pub mod exec;
 mod health;
+mod ipc;
 mod manager;
+pub mod network;
 pub mod probe;
 pub mod refusals;
 pub mod runtime;

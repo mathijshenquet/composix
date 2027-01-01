@@ -42,6 +42,9 @@ pub struct CheckedService {
     pub declaration: ComposeService,
     pub pod: Option<String>,
     pub egress: bool,
+    pub kind: ManifestKind,
+    /// The `shm.group`, scoped to the compose group that declares the service.
+    pub shm_group: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,15 +144,21 @@ fn check_with_calendar(
     }
     validate_edges(&edges, &services)?;
     validate_shared_directories(&services)?;
+    validate_shm_groups(&services)?;
     for (path, service) in &services {
+        let loopback = service.spec.has_claim("loopback");
         if let Some(pod_path) = &service.pod {
             pods.get_mut(pod_path)
                 .expect("service pod was registered")
                 .egress |= service.egress;
-        } else if service.egress {
+            if loopback {
+                warnings.push(format!(
+                    "children.{path}: CLAIM loopback inside a pod reaches the pod's own loopback, never the host's"
+                ));
+            }
+        } else if service.egress && !loopback {
             warnings.push(format!(
-                "children.{}: CLAIM egress has no pod ancestor and is a loud host-network no-op (D43)",
-                path
+                "children.{path}: egress outside a pod dials out over the host network; it binds only its declared ports and cannot reach host loopback or cix's pods, unless the item declares CLAIM loopback for loopback; the host's other addresses and abstract unix sockets stay reachable, so a service that must be kept from them belongs in a pod (CIP-115)"
             ));
         }
     }
@@ -350,6 +359,17 @@ impl TreeBuilder<'_> {
                 *name = join_path(group_path, name);
             }
         }
+        if spec.kind == ManifestKind::App && declaration.restart.is_some() {
+            bail!(
+                "children.{path}.restart: {} is an APP, which runs to completion and is never restarted; restart tunes SERVICE items",
+                declaration.item
+            );
+        }
+        let shm_group = declaration
+            .shm
+            .as_ref()
+            .and_then(|shm| shm.group.as_deref())
+            .map(|group| join_path(group_path, group));
         let declared_egress = service.has_claim("egress");
         let egress = declaration.egress.unwrap_or(declared_egress);
         if declaration.egress == Some(true) && !declared_egress {
@@ -369,6 +389,8 @@ impl TreeBuilder<'_> {
                 declaration: declaration.clone(),
                 pod: pod.map(str::to_owned),
                 egress,
+                kind: spec.kind,
+                shm_group,
             },
         );
         let mut surfaces = BTreeMap::new();
@@ -616,6 +638,30 @@ fn reject_secret_env_delivery(
             bail!(
                 "services.{service_name}.env.{name}: secret-shaped values must use CIP-81 credentials, not compose env or .env"
             );
+        }
+    }
+    Ok(())
+}
+
+fn validate_shm_groups(services: &BTreeMap<String, CheckedService>) -> Result<()> {
+    let mut sizes: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for (path, service) in services {
+        let (Some(group), Some(size)) = (
+            service.shm_group.as_deref(),
+            service
+                .declaration
+                .shm
+                .as_ref()
+                .and_then(|shm| shm.size.as_deref()),
+        ) else {
+            continue;
+        };
+        if let Some((other, other_size)) = sizes.insert(group, (path, size)) {
+            if other_size != size {
+                bail!(
+                    "children.{path}.shm.size: {size:?} differs from {other_size:?} of children.{other}, which names the same group {group:?}; a group has one size, so give it once or the same on every member"
+                );
+            }
         }
     }
     Ok(())
@@ -1219,6 +1265,93 @@ mod tests {
         assert_eq!(checked.lock.paths["sealed"].nar_hash, "suite-new");
         assert_eq!(checked.lock.paths["sealed/leaf"].nar_hash, "item-new");
         assert_eq!(&*calls.borrow(), &["suite:v1", "same:v1"]);
+    }
+
+    fn check_children(item: &Path, children: &str) -> Result<CheckResult> {
+        let compose: Compose = serde_json::from_str(&format!(
+            r#"{{"cixCompose":1,"name":"stack","children":{children}}}"#
+        ))
+        .unwrap();
+        check_with(&compose, &Lock::default(), &UpdateRequest::None, &|_| {
+            Ok(output(item, "hash"))
+        })
+    }
+
+    #[test]
+    fn restart_is_refused_for_an_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = write_item(
+            directory.path(),
+            "job",
+            r#"{"cixManifest":0,"kind":"app","start":["/nix/store/fake/bin/job"]}"#,
+        );
+        let error = check_children(&app, r#"{"job":{"item":"job:v1","restart":false}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("runs to completion"), "{error}");
+        let checked = check_children(&app, r#"{"job":{"item":"job:v1"}}"#).unwrap();
+        assert_eq!(checked.services["job"].kind, ManifestKind::App);
+    }
+
+    #[test]
+    fn shm_groups_are_scoped_like_shared_directories_and_have_one_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let item = write_item(
+            directory.path(),
+            "server",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"]"#),
+        );
+        let checked = check_children(
+            &item,
+            r#"{"a":{"item":"server:v1","shm":{"group":"bus","size":"64M"}},
+               "b":{"item":"server:v1","shm":{"group":"bus"}},
+               "inner":{"children":{"c":{"item":"server:v1","shm":{"group":"bus","size":"32M"}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(checked.services["a"].shm_group.as_deref(), Some("bus"));
+        assert_eq!(checked.services["b"].shm_group.as_deref(), Some("bus"));
+        assert_eq!(
+            checked.services["inner/c"].shm_group.as_deref(),
+            Some("inner/bus")
+        );
+        let error = check_children(
+            &item,
+            r#"{"a":{"item":"server:v1","shm":{"group":"bus","size":"64M"}},
+               "b":{"item":"server:v1","shm":{"group":"bus","size":"32M"}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("a group has one size"), "{error}");
+    }
+
+    #[test]
+    fn host_egress_teaches_loopback_instead_of_calling_itself_a_no_op() {
+        let directory = tempfile::tempdir().unwrap();
+        let egress = write_item(
+            directory.path(),
+            "egress",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"],"claims":["egress"]"#),
+        );
+        let checked = check_children(&egress, r#"{"client":{"item":"egress:v1"}}"#).unwrap();
+        assert!(
+            checked
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unless the item declares CLAIM loopback")),
+            "{:?}",
+            checked.warnings
+        );
+        assert!(!checked
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no-op")));
+        let loopback = write_item(
+            directory.path(),
+            "loopback",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"],"claims":["egress","loopback"]"#),
+        );
+        let checked = check_children(&loopback, r#"{"client":{"item":"loopback:v1"}}"#).unwrap();
+        assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
     }
 
     #[test]

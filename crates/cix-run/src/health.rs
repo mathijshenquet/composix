@@ -55,12 +55,6 @@ pub(crate) fn add_properties(
                 probe_command(options, "pinger", &liveness.probe, Some(&liveness.interval))?,
             ));
         }
-        properties.extend([
-            ("Restart".into(), "on-failure".into()),
-            ("RestartSec".into(), liveness.interval.clone()),
-            ("StartLimitIntervalSec".into(), "5min".into()),
-            ("StartLimitBurst".into(), "5".into()),
-        ]);
     }
     Ok(())
 }

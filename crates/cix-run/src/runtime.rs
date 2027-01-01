@@ -6,9 +6,10 @@ use anyhow::{bail, Context, Result};
 
 use crate::app;
 use crate::manager;
+use crate::network::uplink_resolver_source;
 use crate::spec::{DataDir, ManifestKind, Service};
 use crate::target::{resolve_service, InstallableResolver};
-use crate::unit::{UnitCompileOptions, UnitNaming};
+use crate::unit::{RestartPolicy, UnitCompileOptions, UnitNaming};
 
 pub use crate::manager::{start_service, stop_service, StartedUnit};
 pub struct RunOptions {
@@ -67,7 +68,9 @@ pub(crate) fn materialize_run_directories(
     options: &RunOptions,
 ) -> Result<UnitCompileOptions> {
     if options.dirs.is_empty() {
-        return Ok(UnitCompileOptions::cix_run("service"));
+        let mut unit_options = UnitCompileOptions::cix_run("service");
+        unit_options.resolver_source = Some(uplink_resolver_source());
+        return Ok(unit_options);
     }
     let mut declarations = declared_directories(service);
     let mut extra_properties = Vec::new();
@@ -164,6 +167,10 @@ pub(crate) fn materialize_run_directories(
         log_fields: vec![("CIX_RUN".into(), "cix-run.service".into())],
         probe_binary: None,
         closed_root: None,
+        restart: Some(RestartPolicy::default()),
+        network_namespace: None,
+        resolver_source: Some(uplink_resolver_source()),
+        shm_group: None,
     })
 }
 

@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use crate::capabilities::HostCapabilities;
 use crate::closed_root::ClosedRootOptions;
 use crate::config::ResolvedConfig;
-use crate::spec::{Protocol, Service};
+use crate::spec::Service;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitMode {
@@ -72,6 +72,60 @@ pub struct UnitCompileOptions {
     pub probe_binary: Option<PathBuf>,
     /// CIP-84 phase-1 sealed root configuration. None preserves the pre-audit runtime.
     pub closed_root: Option<ClosedRootOptions>,
+    /// Restart after a crash (CIP-115 §3.3). None: the unit stays down, as a finished app does.
+    pub restart: Option<RestartPolicy>,
+    /// The pod network namespace the service joins. None: host network or none.
+    pub network_namespace: Option<PathBuf>,
+    /// The uplink resolv.conf mounted for an `egress` service on the host network.
+    /// None keeps the host's /etc/resolv.conf unchecked.
+    pub resolver_source: Option<PathBuf>,
+    /// Shared memory of a compose `shm.group`. None: private shared memory.
+    pub shm_group: Option<ShmGroup>,
+}
+
+/// How systemd restarts a service after a crash; an exit with status 0 stays down.
+///
+/// Without a [`StartLimit`] it never gives up: the delay grows from `delay` to
+/// `max_delay` while the service keeps failing (CIP-115 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// `RestartSec=`: the wait before the first restart.
+    pub delay: String,
+    /// `RestartMaxDelaySec=`: the longest wait, reached after `steps` restarts.
+    pub max_delay: String,
+    /// `RestartSteps=`.
+    pub steps: u32,
+    /// The opt-in to giving up.
+    pub limit: Option<StartLimit>,
+}
+
+/// At most `burst` starts within `window`, after which the unit stays failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartLimit {
+    /// `StartLimitBurst=`.
+    pub burst: u32,
+    /// `StartLimitIntervalSec=`.
+    pub window: String,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            delay: "1s".into(),
+            max_delay: "1min".into(),
+            steps: 6,
+            limit: None,
+        }
+    }
+}
+
+/// The host side of a compose `shm.group`, prepared by the group's holder unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShmGroup {
+    /// The group's tmpfs, mounted on `/dev/shm`.
+    pub directory: PathBuf,
+    /// The group's bind-mounted IPC namespace, joined with `IPCNamespacePath=`.
+    pub ipc_namespace: PathBuf,
 }
 
 impl UnitCompileOptions {
@@ -84,6 +138,10 @@ impl UnitCompileOptions {
             log_fields: vec![("CIX_RUN".into(), format!("cix-run-{service_name}.service"))],
             probe_binary: None,
             closed_root: None,
+            restart: Some(RestartPolicy::default()),
+            network_namespace: None,
+            resolver_source: None,
+            shm_group: None,
         }
     }
 }
@@ -131,6 +189,21 @@ impl CompiledUnit {
 }
 
 pub(crate) type UnitDefinition = CompiledUnit;
+
+/// The unit without its crash restart: an app runs to completion, and its failure is reported.
+pub(crate) fn without_restart(definition: &UnitDefinition) -> UnitDefinition {
+    crate::degradation::without_properties(
+        definition,
+        &[
+            "Restart",
+            "RestartSec",
+            "RestartSteps",
+            "RestartMaxDelaySec",
+            "StartLimitIntervalSec",
+            "StartLimitBurst",
+        ],
+    )
+}
 
 pub fn generate_unit(
     output: &Path,
@@ -313,6 +386,7 @@ pub(crate) fn build_unit_with_options(
         properties.push(("MemoryDenyWriteExecute".into(), "yes".into()));
     }
     properties.push(("SystemCallFilter".into(), "@system-service".into()));
+    let mut degradations = Vec::new();
     if mode != UnitMode::UserDegraded {
         if config.ports.values().any(|port| *port < 1024) {
             properties.push(("AmbientCapabilities".into(), "CAP_NET_BIND_SERVICE".into()));
@@ -324,19 +398,8 @@ pub(crate) fn build_unit_with_options(
             properties.push(("CapabilityBoundingSet".into(), String::new()));
         }
     }
-    if service.has_network() {
-        properties.push((
-            "RestrictAddressFamilies".into(),
-            "AF_UNIX AF_INET AF_INET6".into(),
-        ));
-    } else {
-        properties.push(("RestrictAddressFamilies".into(), "AF_UNIX".into()));
-        properties.push(("PrivateNetwork".into(), "yes".into()));
-    }
-    add_socket_bind_restrictions(&mut properties, service, config);
-    if let Some(shm) = &service.shm {
-        properties.push(("TemporaryFileSystem".into(), format!("/dev/shm:size={shm}")));
-    }
+    crate::network::add_properties(&mut properties, service, config, options)?;
+    crate::ipc::add_properties(&mut properties, &mut degradations, service, mode, options);
     if let Some(start_pre) = &service.start_pre {
         let start_pre = resolved_argv(output, "start_pre", start_pre, &item_env)?;
         if options.closed_root.is_some() {
@@ -345,6 +408,21 @@ pub(crate) fn build_unit_with_options(
         properties.push(("ExecStartPre".into(), exec_command(&start_pre)));
     }
     crate::health::add_properties(&mut properties, service, options)?;
+    if let Some(restart) = &options.restart {
+        properties.extend([
+            ("Restart".into(), "on-failure".into()),
+            ("RestartSec".into(), restart.delay.clone()),
+            ("RestartSteps".into(), restart.steps.to_string()),
+            ("RestartMaxDelaySec".into(), restart.max_delay.clone()),
+        ]);
+        match &restart.limit {
+            None => properties.push(("StartLimitIntervalSec".into(), "0".into())),
+            Some(limit) => properties.extend([
+                ("StartLimitIntervalSec".into(), limit.window.clone()),
+                ("StartLimitBurst".into(), limit.burst.to_string()),
+            ]),
+        }
+    }
 
     let mut environment = item_env
         .iter()
@@ -367,7 +445,7 @@ pub(crate) fn build_unit_with_options(
     }
 
     properties.extend(options.extra_properties.iter().cloned());
-    let degradations = apply_host_capabilities(&mut properties, mode, capabilities);
+    degradations.extend(apply_host_capabilities(&mut properties, mode, capabilities));
     let mut text = render(
         service_name,
         &argv,
@@ -474,8 +552,12 @@ fn add_closed_root(
         properties.push(("PrivateUsers".into(), "yes".into()));
     }
     if service.has_claim("egress") {
-        let resolver = closed_root
-            .resolver_source()
+        // Host-network egress without loopback reads the uplink resolver (CIP-115 §3.4).
+        let resolver = options
+            .resolver_source
+            .as_deref()
+            .filter(|_| options.network_namespace.is_none() && !service.has_claim("loopback"))
+            .unwrap_or(closed_root.resolver_source())
             .to_str()
             .context("closed-root resolver source is not valid UTF-8")?;
         properties.push((
@@ -618,6 +700,21 @@ fn apply_host_capabilities(
         }
     }
 
+    if capabilities.systemd_version < 254 {
+        for name in ["RestartSteps", "RestartMaxDelaySec"] {
+            if let Some((_, value)) = properties.iter().find(|(candidate, _)| candidate == name) {
+                degradations.push(UnitDegradation {
+                    property: format!("{name}={value}"),
+                    reason: format!(
+                        "systemd {} predates a growing restart delay (v254); this service restarts at a fixed delay",
+                        capabilities.systemd_version
+                    ),
+                });
+                properties.retain(|(candidate, _)| candidate != name);
+            }
+        }
+    }
+
     for (name, value) in properties.clone() {
         if let Some(reason) = capabilities.unsupported_directive_reason(&name) {
             properties.retain(|(candidate, _)| candidate != &name);
@@ -629,25 +726,6 @@ fn apply_host_capabilities(
     }
 
     degradations
-}
-
-fn add_socket_bind_restrictions(
-    properties: &mut Vec<(String, String)>,
-    service: &Service,
-    config: &ResolvedConfig,
-) {
-    if service.ports.is_empty() && service.listeners.is_empty() {
-        return;
-    }
-    for (name, port) in &service.ports {
-        let value = config.ports.get(name).expect("resolved declared port");
-        let protocol = match port.protocol {
-            Protocol::Tcp => "tcp",
-            Protocol::Udp => "udp",
-        };
-        properties.push(("SocketBindAllow".into(), format!("{protocol}:{value}")));
-    }
-    properties.push(("SocketBindDeny".into(), "any".into()));
 }
 
 fn add_mounts(

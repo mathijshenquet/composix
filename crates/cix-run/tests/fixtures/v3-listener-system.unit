@@ -1,5 +1,6 @@
 [Unit]
 Description=cix run: web
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -24,4 +25,10 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 PrivateNetwork=yes
 SocketBindDeny=any
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateIPC=yes
+Restart=on-failure
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=1min
 ExecStart="/nix/store/00000000000000000000000000000000-web/bin/web"

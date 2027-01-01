@@ -140,11 +140,172 @@ pub struct ComposeService {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jitter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shm: Option<String>,
+    pub shm: Option<Shm>,
     #[serde(rename = "stopTimeout", skip_serializing_if = "Option::is_none")]
     pub stop_timeout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Box<Limits>>,
+}
+
+/// `shm`: a size, or `{ "group": ..., "size": ... }` (CIP-115 §3.6).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Shm {
+    /// Services that name the same group share POSIX and System V shared memory.
+    pub group: Option<String>,
+    pub size: Option<String>,
+}
+
+/// `restart`: `false`, `true`, or `{ "delay": ..., "burst": ..., "window": ... }` (CIP-115 §3.3).
+///
+/// `delay` is the first wait, which then grows; `burst` starts within `window` is the opt-in
+/// to giving up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Restart {
+    Off,
+    On(RestartTuning),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RestartTuning {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// `limits`: operator policy that maps one to one onto systemd (CIP-115 §3.5).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Limits {
+    /// `MemoryMax=`: above it the kernel kills the service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    /// `MemoryHigh=`: above it the kernel throttles and reclaims.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_high: Option<String>,
+    /// `CPUQuota=`: a percentage of one CPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    /// `AllowedCPUs=`: a CPU list such as `0,2-3`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    /// `Nice=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nice: Option<i32>,
+    /// `LimitNOFILE=`: open files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+}
+
+impl Limits {
+    /// The systemd unit properties, in a fixed order.
+    pub fn properties(&self) -> Vec<(String, String)> {
+        [
+            ("MemoryMax", self.memory.clone()),
+            ("MemoryHigh", self.memory_high.clone()),
+            ("CPUQuota", self.cpu.clone()),
+            ("AllowedCPUs", self.cpus.clone()),
+            ("Nice", self.nice.map(|nice| nice.to_string())),
+            ("LimitNOFILE", self.files.map(|files| files.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value)))
+        .collect()
+    }
+}
+
+impl<'de> Deserialize<'de> for Shm {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            group: Option<String>,
+            size: Option<String>,
+        }
+        use serde::de::Error;
+        match Value::deserialize(deserializer)? {
+            Value::String(size) => Ok(Self {
+                group: None,
+                size: Some(size),
+            }),
+            value @ Value::Object(_) => {
+                let fields: Fields = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(Self {
+                    group: fields.group,
+                    size: fields.size,
+                })
+            }
+            _ => Err(D::Error::custom(
+                r#"shm is a size such as "64M", or an object such as {"group": "bus", "size": "1G"}"#,
+            )),
+        }
+    }
+}
+
+impl Serialize for Shm {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        match (&self.group, &self.size) {
+            (None, Some(size)) => serializer.serialize_str(size),
+            _ => {
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(group) = &self.group {
+                    map.serialize_entry("group", group)?;
+                }
+                if let Some(size) = &self.size {
+                    map.serialize_entry("size", size)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Restart {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        match Value::deserialize(deserializer)? {
+            Value::Bool(false) => Ok(Self::Off),
+            Value::Bool(true) => Ok(Self::On(RestartTuning::default())),
+            value @ Value::Object(_) => serde_json::from_value(value)
+                .map(Self::On)
+                .map_err(D::Error::custom),
+            _ => Err(D::Error::custom(
+                r#"restart is false, true, or an object such as {"delay": "1s", "burst": 4, "window": "2min"}"#,
+            )),
+        }
+    }
+}
+
+impl Serialize for Restart {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::On(tuning) if tuning == &RestartTuning::default() => {
+                serializer.serialize_bool(true)
+            }
+            Self::On(tuning) => tuning.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -300,6 +461,8 @@ fn insert_child(
                 shm: None,
                 stop_timeout: None,
                 egress: None,
+                restart: None,
+                limits: None,
             }),
         );
         return Ok(());
@@ -456,7 +619,13 @@ fn validate_service(parent: &str, name: &str, service: &ComposeService) -> Resul
         bail!("{service_path}: persistent and jitter require schedule");
     }
     if let Some(shm) = &service.shm {
-        cix_manifest::validate_systemd_size(shm).with_context(|| format!("{service_path}.shm"))?;
+        validate_shm(&service_path, shm)?;
+    }
+    if let Some(Restart::On(tuning)) = &service.restart {
+        validate_restart(&service_path, tuning)?;
+    }
+    if let Some(limits) = &service.limits {
+        validate_limits(&format!("{service_path}.limits"), limits)?;
     }
     if let Some(stop_timeout) = &service.stop_timeout {
         cix_manifest::parse_duration(stop_timeout)
@@ -518,6 +687,145 @@ fn validate_service(parent: &str, name: &str, service: &ComposeService) -> Resul
                 shared,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn validate_shm(service_path: &str, shm: &Shm) -> Result<()> {
+    if let Some(size) = &shm.size {
+        let field = if shm.group.is_some() {
+            format!("{service_path}.shm.size")
+        } else {
+            format!("{service_path}.shm")
+        };
+        cix_manifest::validate_systemd_size(size).with_context(|| field)?;
+    }
+    match &shm.group {
+        Some(group) => validate_name(&format!("{service_path}.shm.group"), group),
+        None if shm.size.is_none() => bail!(
+            r#"{service_path}.shm: name a group, a size, or both, for example {{"group": "bus", "size": "1G"}}"#
+        ),
+        None => Ok(()),
+    }
+}
+
+fn validate_restart(service_path: &str, tuning: &RestartTuning) -> Result<()> {
+    if let Some(delay) = &tuning.delay {
+        cix_manifest::parse_duration(delay).with_context(|| {
+            format!("{service_path}.restart.delay: the wait before each restart")
+        })?;
+    }
+    if let Some(window) = &tuning.window {
+        cix_manifest::parse_duration(window).with_context(|| {
+            format!("{service_path}.restart.window: the period in which at most `burst` starts may happen")
+        })?;
+    }
+    if tuning.window.is_some() && tuning.burst.is_none() {
+        bail!(
+            "{service_path}.restart.window: a window only counts starts for `burst`; without burst cix never gives up, so give burst too or drop window"
+        );
+    }
+    if tuning.burst == Some(0) {
+        bail!(
+            "{service_path}.restart.burst: 0 would refuse even the first start; use at least 1, or \"restart\": false to never restart"
+        );
+    }
+    Ok(())
+}
+
+fn validate_limits(path: &str, limits: &Limits) -> Result<()> {
+    let memory = limits
+        .memory
+        .as_deref()
+        .map(|value| parse_memory(&format!("{path}.memory"), value))
+        .transpose()?;
+    let memory_high = limits
+        .memory_high
+        .as_deref()
+        .map(|value| parse_memory(&format!("{path}.memoryHigh"), value))
+        .transpose()?;
+    if let (Some(Some(memory)), Some(Some(high))) = (memory, memory_high) {
+        if high >= memory {
+            bail!(
+                "{path}.memoryHigh: {:?} is not below memory {:?}; memoryHigh throttles the service before memory kills it, so it must be lower",
+                limits.memory_high.as_deref().unwrap_or_default(),
+                limits.memory.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    if let Some(cpu) = &limits.cpu {
+        let valid = cpu.strip_suffix('%').is_some_and(|percent| {
+            !percent.is_empty()
+                && percent.bytes().all(|byte| byte.is_ascii_digit())
+                && percent.parse::<u32>().is_ok_and(|percent| percent > 0)
+        });
+        if !valid {
+            bail!(
+                r#"{path}.cpu: {cpu:?} must be a percentage of one CPU, for example "50%", or "150%" for one and a half CPUs"#
+            );
+        }
+    }
+    if let Some(cpus) = &limits.cpus {
+        validate_cpu_list(&format!("{path}.cpus"), cpus)?;
+    }
+    if let Some(nice) = limits.nice {
+        if !(-20..=19).contains(&nice) {
+            bail!("{path}.nice: {nice} is outside -20 (first) to 19 (last)");
+        }
+    }
+    if limits.files == Some(0) {
+        bail!("{path}.files: 0 would leave the service no open files; give the most it may have open, for example 2048");
+    }
+    Ok(())
+}
+
+/// Bytes of a memory limit; None for a percentage of RAM or infinity.
+fn parse_memory(path: &str, value: &str) -> Result<Option<u64>> {
+    const TEACH: &str = r#"for example "512M", "50%" of RAM, or "infinity""#;
+    if value == "infinity" {
+        return Ok(None);
+    }
+    if let Some(percent) = value.strip_suffix('%') {
+        return match percent.parse::<u32>() {
+            Ok(1..=100) if percent.bytes().all(|byte| byte.is_ascii_digit()) => Ok(None),
+            _ => bail!("{path}: {value:?} is not a percentage from 1% to 100%; {TEACH}"),
+        };
+    }
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let amount = value[..digits].parse::<u64>().ok();
+    let scale = match value[digits..].to_ascii_uppercase().as_str() {
+        "" | "B" => Some(1u64),
+        "K" | "KB" | "KIB" => Some(1 << 10),
+        "M" | "MB" | "MIB" => Some(1 << 20),
+        "G" | "GB" | "GIB" => Some(1 << 30),
+        "T" | "TB" | "TIB" => Some(1 << 40),
+        _ => None,
+    };
+    match (amount, scale) {
+        (Some(amount), Some(scale)) if amount > 0 => amount
+            .checked_mul(scale)
+            .map(Some)
+            .with_context(|| format!("{path}: {value:?} is too large; {TEACH}")),
+        _ => bail!("{path}: {value:?} is not a memory size; {TEACH}"),
+    }
+}
+
+fn validate_cpu_list(path: &str, list: &str) -> Result<()> {
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let valid = list.split(',').all(|range| match range.split_once('-') {
+        Some((first, last)) => {
+            matches!((number(first), number(last)), (Some(first), Some(last)) if first <= last)
+        }
+        None => number(range).is_some(),
+    });
+    if !valid {
+        bail!(
+            r#"{path}: {list:?} is not a CPU list; name CPUs and ranges by number, for example "0-3" or "0,2-3""#
+        );
     }
     Ok(())
 }
@@ -850,7 +1158,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            item(&Compose::load(&path).unwrap(), "api").shm.as_deref(),
+            item(&Compose::load(&path).unwrap(), "api")
+                .shm
+                .as_ref()
+                .and_then(|shm| shm.size.as_deref()),
             Some("128M")
         );
         fs::write(
@@ -868,6 +1179,116 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("grants"));
+    }
+
+    fn load_item(fields: &str) -> Result<Compose> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("compose.json");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"cixCompose":1,"name":"x","children":{{"api":{{"item":"x:v1",{fields}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        Compose::load(&path)
+    }
+
+    #[test]
+    fn restart_is_false_true_or_a_tuning_and_bad_values_teach() {
+        let compose = load_item(r#""restart":false"#).unwrap();
+        assert_eq!(item(&compose, "api").restart, Some(Restart::Off));
+        let compose = load_item(r#""restart":{"delay":"1s","burst":4,"window":"2min"}"#).unwrap();
+        assert_eq!(
+            item(&compose, "api").restart,
+            Some(Restart::On(RestartTuning {
+                delay: Some("1s".into()),
+                burst: Some(4),
+                window: Some("2min".into()),
+            }))
+        );
+        for (fields, teaching) in [
+            (
+                r#""restart":"always""#,
+                "restart is false, true, or an object",
+            ),
+            (r#""restart":{"delay":"soon"}"#, "restart.delay"),
+            (
+                r#""restart":{"burst":0}"#,
+                "\"restart\": false to never restart",
+            ),
+            (r#""restart":{"tries":3}"#, "unknown field `tries`"),
+        ] {
+            let error = format!("{:#}", load_item(fields).unwrap_err());
+            assert!(error.contains(teaching), "{fields}: {error}");
+        }
+    }
+
+    #[test]
+    fn limits_map_one_to_one_and_bad_values_teach() {
+        let compose = load_item(
+            r#""limits":{"memory":"512M","memoryHigh":"400M","cpu":"50%","cpus":"0,2-3","nice":5,"files":2048}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            item(&compose, "api").limits.as_ref().unwrap().properties(),
+            [
+                ("MemoryMax", "512M"),
+                ("MemoryHigh", "400M"),
+                ("CPUQuota", "50%"),
+                ("AllowedCPUs", "0,2-3"),
+                ("Nice", "5"),
+                ("LimitNOFILE", "2048"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        );
+        load_item(r#""limits":{"memory":"50%","memoryHigh":"infinity"}"#).unwrap();
+        for (fields, teaching) in [
+            (
+                r#""limits":{"memory":"lots"}"#,
+                "limits.memory: \"lots\" is not a memory size",
+            ),
+            (
+                r#""limits":{"memory":"400M","memoryHigh":"512M"}"#,
+                "must be lower",
+            ),
+            (r#""limits":{"cpu":"0.5"}"#, "percentage of one CPU"),
+            (r#""limits":{"cpus":"3-1"}"#, "is not a CPU list"),
+            (r#""limits":{"nice":25}"#, "outside -20"),
+            (r#""limits":{"files":0}"#, "no open files"),
+            (
+                r#""limits":{"memoryMax":"1G"}"#,
+                "unknown field `memoryMax`",
+            ),
+        ] {
+            let error = format!("{:#}", load_item(fields).unwrap_err());
+            assert!(error.contains(teaching), "{fields}: {error}");
+        }
+    }
+
+    #[test]
+    fn shm_is_a_size_or_a_group_and_round_trips() {
+        let compose = load_item(r#""shm":{"group":"bus","size":"64M"}"#).unwrap();
+        let shm = item(&compose, "api").shm.clone().unwrap();
+        assert_eq!(shm.group.as_deref(), Some("bus"));
+        assert_eq!(
+            serde_json::to_value(&shm).unwrap(),
+            serde_json::json!({"group": "bus", "size": "64M"})
+        );
+        let sized = load_item(r#""shm":"64M""#).unwrap();
+        assert_eq!(
+            serde_json::to_value(item(&sized, "api").shm.as_ref().unwrap()).unwrap(),
+            serde_json::json!("64M")
+        );
+        for (fields, teaching) in [
+            (r#""shm":{}"#, "name a group, a size, or both"),
+            (r#""shm":{"group":"Bus"}"#, "shm.group"),
+            (r#""shm":{"group":"bus","size":"big"}"#, "shm.size"),
+            (r#""shm":64"#, "shm is a size"),
+        ] {
+            let error = format!("{:#}", load_item(fields).unwrap_err());
+            assert!(error.contains(teaching), "{fields}: {error}");
+        }
     }
 
     #[test]

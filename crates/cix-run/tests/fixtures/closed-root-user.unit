@@ -1,5 +1,6 @@
 [Unit]
 Description=cix run: audit
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -49,9 +50,16 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX
-PrivateNetwork=yes
-TemporaryFileSystem=/dev/shm:size=64M
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+IPAddressDeny=localhost
+IPAddressDeny=10.231.0.0/16
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=64M
+PrivateIPC=yes
+Restart=on-failure
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=1min
 SupplementaryGroups=cix-shared
 BindPaths=/srv/shared:/data
 BindReadOnlyPaths=/srv/input:/input

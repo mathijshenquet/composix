@@ -1,5 +1,6 @@
 [Unit]
 Description=cix run: web
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -28,7 +29,14 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SocketBindAllow=tcp:9000
 SocketBindAllow=tcp:80
 SocketBindDeny=any
+IPAddressDeny=10.231.0.0/16
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+PrivateIPC=yes
 ExecStartPre="/nix/store/00000000000000000000000000000000-web-v2/bin/setup" "--admin-port" "9000"
+Restart=on-failure
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=1min
 ExecStart="/nix/store/00000000000000000000000000000000-web-v2/bin/web" "--admin-port" "9000"
 Environment="ADMIN_PORT=9000"
 Environment="RUNTIME_DIRECTORY=/run/web"
