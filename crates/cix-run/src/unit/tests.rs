@@ -153,6 +153,19 @@ fn closed_root_teaches_explicit_shell_and_env_dependencies() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("COPY ${pkgs.coreutils}/bin/env"), "{error}");
+    for (line, said) in [
+        ("#!/bin/sh", "START sh <path>"),
+        ("#! /bin/sh -e", "START sh <path>"),
+        ("#!\t/bin/bash", "names /bin/bash, a program of the host"),
+        ("#!/usr/bin/python3", "names /usr/bin/python3, a program"),
+    ] {
+        let script = output.path().join("script");
+        std::fs::write(&script, format!("{line}\n")).unwrap();
+        let error = validate_closed_root_executable(output.path(), script.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(said), "{line}: {error}");
+    }
     std::fs::create_dir_all(output.path().join("bin")).unwrap();
     std::fs::write(output.path().join("bin/env"), "env").unwrap();
     validate_closed_root_executable(output.path(), executable.to_str().unwrap()).unwrap();

@@ -2,10 +2,10 @@ use std::process::{self, ExitStatus};
 
 use anyhow::{bail, Result};
 
-use crate::closed_root::{options_for_unit, remove};
+use crate::closed_root::options_for_unit;
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
-use crate::manager::{build_app_unit, nonce, run_transient_app, start_scheduled_app};
+use crate::manager::{build_app_unit, nonce, remove_root, run_transient_app, start_scheduled_app};
 use crate::runtime::RunOptions;
 use crate::target::ResolvedService;
 use crate::unit::{UnitDefinition, UnitMode};
@@ -20,9 +20,7 @@ pub(crate) fn run_app(target: ResolvedService, options: &RunOptions) -> Result<(
     let name = format!("cix-run-{}-{}.service", target.name, nonce());
     let definition = settled_app_unit(&target, options, &name)?;
     let status = run_transient_app(&name, options.user, &target.output, &definition)?;
-    if let Err(error) = options_for_unit(&name, options.user).and_then(|root| remove(&root)) {
-        eprintln!("warning: {error:#}");
-    }
+    remove_root(&options_for_unit(&name, options.user)?, &name, options.user);
     finish_app(status)
 }
 

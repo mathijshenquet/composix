@@ -216,13 +216,11 @@ fn write_nss_file(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn validate_identity(identity: &str) -> Result<()> {
+    // What would break the line in passwd. Which names a host allows is not for cix to say.
     if identity.is_empty()
-        || identity.contains(['\n', '\r', ':'])
-        || !identity
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || identity.contains(|c: char| c == ':' || c == '/' || c.is_whitespace() || c.is_control())
     {
-        bail!("closed-root identity {identity:?} is not a safe passwd/group name");
+        bail!("the user name {identity:?} cannot stand in the passwd of a service");
     }
     Ok(())
 }
@@ -261,6 +259,9 @@ mod tests {
     fn unsafe_identity_is_refused() {
         assert!(validate_identity("escape:0:0").is_err());
         assert!(validate_identity("line\nbreak").is_err());
+        for name in ["first.last", "user@domain", r"DOMAIN\user", "backup$"] {
+            validate_identity(name).unwrap();
+        }
     }
 
     #[test]

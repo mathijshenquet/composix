@@ -24,11 +24,16 @@ let
     inherit env;
     start = sh "ls -d /run/cix/gcroots; echo IDLE-UP; exec sleep infinity";
   };
+  dotted = item "dotted" {
+    inherit env;
+    dirs.state = [ "/var/lib/dotted" ];
+    start = sh "id -un; exec sleep infinity";
+  };
   bare = item "bare" { start = [ "${pkgs.coreutils}/bin/sleep" "infinity" ]; };
 in
 scenario.node ''
   env = "CIX_STATE_DIR=/var/lib/cix-index "
-  for name, path in [("worker", "${worker}"), ("tick", "${tick}"), ("idle", "${idle}"), ("bare", "${bare}")]:
+  for name, path in [("worker", "${worker}"), ("tick", "${tick}"), ("idle", "${idle}"), ("bare", "${bare}"), ("dotted", "${dotted}")]:
       machine.succeed(env + f"cix tag $(nix store add-path {path}) scenario-{name}:v1")
 
   # An app is "activating" for as long as it runs.
@@ -60,6 +65,16 @@ scenario.node ''
       assert set(workers) <= set(units())
       machine.fail("grep -x WORKER-BLIND /tmp/run-*.log")
 
+  with subtest("an app keeps its root when only its systemd-run ends"):
+      machine.succeed(env + "cix run scenario-worker:v1 > /tmp/run-three.log 2>&1 < /dev/null & true")
+      machine.wait_until_succeeds("grep -x WORKER-UP /tmp/run-three.log", timeout=30)
+      third = next(unit for unit in units() if unit not in workers + [first])
+      machine.succeed(f"pkill -TERM -f '[s]ystemd-run.*{third}'")
+      machine.wait_until_fails("pgrep -f '[s]ystemd-run.*" + third + "'", timeout=30)
+      machine.sleep(2)
+      assert third in units()
+      machine.succeed(f"test -e {show(third, 'RootDirectory')}/etc/hosts && systemctl stop {third}")
+
   with subtest("the root of an app goes with it"):
       machine.succeed("systemctl stop " + " ".join(workers))
       machine.wait_until_fails("pgrep -f '[s]cenario-worker:v1'", timeout=30)
@@ -87,6 +102,11 @@ scenario.node ''
           age_roots()
           machine.succeed("systemctl stop " + start("idle"))
       machine.succeed(f"systemctl stop {timer}")
+
+  with subtest("a user with a dot in the name"):
+      machine.succeed("useradd --system --user-group first.last && install -d -o first.last /srv/dotted")
+      unit = machine.succeed(env + "cix run --detach --dir /var/lib/dotted=host:/srv/dotted --identity first.last scenario-dotted:v1").strip().splitlines()[-1]
+      machine.wait_until_succeeds(f"journalctl --no-pager -o cat -u {unit} | grep -x first.last", timeout=30)
 
   with subtest("cix exec looks for a program where the service looks"):
       machine.succeed(env + f"cix exec {second} -- ls /proc/self/stat")

@@ -202,6 +202,19 @@ pub(crate) fn prepared_root(unit: &str, user: bool) -> Result<ClosedRootOptions>
     Ok(root)
 }
 
+/// Removes the root of a unit that ended. systemd-run can end before its unit, and then the
+/// root stays for the sweep.
+pub(crate) fn remove_root(root: &ClosedRootOptions, name: &str, user: bool) {
+    let ended = systemctl_value(user, name, "ActiveState")
+        .is_ok_and(|state| matches!(state.as_str(), "inactive" | "failed"));
+    if !ended {
+        return;
+    }
+    if let Err(error) = crate::closed_root::remove(root) {
+        eprintln!("warning: {error:#}");
+    }
+}
+
 /// The options of an app's unit: it runs to completion, is never restarted, and resolves names
 /// through the uplink resolver.
 pub(crate) fn app_unit_options(service_name: &str) -> UnitCompileOptions {

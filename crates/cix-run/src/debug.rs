@@ -7,7 +7,7 @@ use crate::capabilities::HostCapabilities;
 use crate::config::ResolvedConfig;
 use crate::degradation::warn_degradations;
 use crate::manager::{
-    app_unit_options, current_uid, host_capabilities, nonce, prepared_root,
+    app_unit_options, current_uid, host_capabilities, nonce, prepared_root, remove_root,
     run_transient_foreground,
 };
 use crate::shell::{resolve_program, resolve_shell, ShellSource};
@@ -96,9 +96,7 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
         build(UnitMode::UserDegraded, &HostCapabilities::all_supported())
     })?;
     let status = run_transient_foreground(&name, options.user, &settled.definition, interactive);
-    if let Err(error) = crate::closed_root::remove(&root) {
-        eprintln!("warning: {error:#}");
-    }
+    remove_root(&root, &name, options.user);
     finish(status?)
 }
 

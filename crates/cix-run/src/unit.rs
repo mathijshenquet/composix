@@ -891,14 +891,27 @@ fn validate_closed_root_executable(output: &Path, executable: &str) -> Result<()
         .split(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
-    if first_line == b"#!/bin/sh" || first_line.starts_with(b"#!/bin/sh ") {
+    let interpreter = first_line
+        .strip_prefix(b"#!")
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_default();
+    if interpreter == "/bin/sh" {
         bail!(
             "closed-root executable {executable} names /bin/sh, which does not exist in the root of a service; IMPORT ${{pkgs.bash}} and start the script with `START sh <path>`"
         );
     }
-    if (first_line == b"#!/usr/bin/env" || first_line.starts_with(b"#!/usr/bin/env "))
-        && !output.join("bin/env").is_file()
+    if interpreter != "/usr/bin/env"
+        && ["/bin/", "/usr/bin/", "/usr/local/bin/"]
+            .iter()
+            .any(|directory| interpreter.starts_with(directory))
+        && !output.join(&interpreter[1..]).is_file()
     {
+        bail!(
+            "closed-root executable {executable} names {interpreter}, a program of the host, which does not exist in the root of a service; IMPORT the package that has it and start the script with `START <program> <path>`"
+        );
+    }
+    if interpreter == "/usr/bin/env" && !output.join("bin/env").is_file() {
         bail!(
             "closed-root executable {executable} needs /usr/bin/env; COPY ${{pkgs.coreutils}}/bin/env /bin/env or provide another declared env implementation"
         );
