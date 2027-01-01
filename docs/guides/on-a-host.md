@@ -33,9 +33,12 @@ system switch.
 ```python
 #!/usr/bin/env python3
 import os
+import signal
+import sys
 import time
 import urllib.request
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 print("station started", flush=True)
 while True:
     with urllib.request.urlopen(os.environ["FEED"], timeout=5) as answer:
@@ -54,7 +57,9 @@ while True:
 ```python
 #!/usr/bin/env python3
 import os
+import signal
 import socket
+import sys
 import time
 
 
@@ -64,6 +69,7 @@ def ready():
         notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
 
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 token = open(os.environ["TOKEN_FILE"]).read().strip()
 limit = float(os.environ["LIMIT"])
 print(f"alerts started, limit {limit:g}", flush=True)
@@ -79,6 +85,10 @@ while True:
             sent.write(f"wind {wind:g} is over {limit:g}\n")
     time.sleep(0.5)
 ```
+
+Both handle SIGTERM. They must: a service is process 1 in its own process space,
+and there a signal without a handler does nothing, so every stop would wait for
+its time limit.
 
 `CLAIM egress` lets `station` dial out. `alerts` has no such line, so it has no
 network at all.

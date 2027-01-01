@@ -595,6 +595,11 @@ widen device access.
 known signal name such as `SIGQUIT`; it compiles directly to `KillSignal=`. The compose-side
 `stopTimeout: "30s"` sets `TimeoutStopSec=` for that member.
 
+A service is process 1 in a process space of its own, as in a docker container, and Linux drops
+a signal that process 1 has no handler for. So handle SIGTERM in the program. Without a handler
+each stop, update and rollback waits for the whole stop limit and then kills it. That limit is
+`stopTimeout` in compose, else the `IN` time of `READINESS`, else the host's default.
+
 <a id="closed-root"></a>
 
 ### Closed-root audit mode
