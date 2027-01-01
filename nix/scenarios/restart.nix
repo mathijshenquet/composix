@@ -128,7 +128,8 @@ scenario.node ''
   machine.succeed(env + "cix down restart")
 
   with subtest("cix run --detach restarts after kill -9 too"):
-      unit = machine.succeed("cix run ${worker} --detach").strip()
+      item = machine.succeed("nix-store --add ${worker}").strip()
+      unit = machine.succeed(f"cix run {item} --detach").strip()
       machine.wait_until_succeeds(f"systemctl is-active --quiet {unit}", timeout=30)
       old = crash(unit)
       wait_restarted(unit, old, 1)
