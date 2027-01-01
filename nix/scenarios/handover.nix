@@ -73,6 +73,8 @@ let
 in
 scenario.nodeWith {
   imports = [ scenario.moduleConfig ];
+  # A NixOS switch during an overlap.
+  specialisation.switched.configuration.environment.etc."cix-scenario-switched".text = "switched";
   virtualisation = { cores = 4; memorySize = 2048; };
   # The test VM panics on every OOM kill, also one inside a cgroup.
   boot.kernel.sysctl."vm.panic_on_oom" = pkgs.lib.mkForce 0;
@@ -289,6 +291,15 @@ scenario.nodeWith {
       assert status == 0, output
       wait_for_log("solo", "lease", "blue v3 passive")
       assert record("solo", "lease")["target"] == "green"
+      # Nothing that cleans up the host ends the overlap or takes what the old one runs from.
+      old = record("solo", "lease")["generation"]["blue"]
+      machine.succeed(env + "cix prune solo --keep 1")
+      machine.succeed("nix-collect-garbage")
+      machine.succeed("/run/current-system/specialisation/switched/bin/switch-to-configuration test")
+      machine.succeed(f"test -e {old}/units/{unit('solo', 'lease', 'blue')}")
+      machine.succeed(f"test \"$(readlink -f /run/systemd/system/{unit('solo', 'lease', 'blue')})\" = {old}/units/{unit('solo', 'lease', 'blue')}")
+      machine.succeed("systemctl is-active " + unit("solo", "lease", "blue") + " && systemctl is-active " + unit("solo", "lease", "green"))
+      assert log_count("solo", "lease", "blue v3 starts") == 1 and log_count("solo", "lease", "green v4 starts") == 1
       status, output = up(solo("v5"))
       assert status != 0, output
       assert "blue of lease in solo still runs after it handed over to green" in output, output
