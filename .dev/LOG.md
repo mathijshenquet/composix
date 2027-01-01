@@ -1,5 +1,43 @@
 # composix work log
 
+## 2027-01-01 night (CIP-116 on main; CIP-115 stage 2 complete)
+
+- **Merged**: PR 9 and PR 10 (hidden processes, a static user in a closed root,
+  the control socket), PR 11 (root helpers run through a static launcher on the
+  mounts of the host; units keep the store paths they name; directories of
+  names with a hyphen; a name another composite uses is refused), PR 8
+  (`handover`, CIP-116), PR 13 (five fields in `cix ps --json`). PR 12 went in
+  as part of PR 11.
+- **Gate for PR 8**: 52 flake checks, 398 workspace tests, CI, and three review
+  rounds.
+- **Decided** by the orchestrator, recorded in CIP-116: `handover` only with
+  `READINESS notify`; the start of a composite's target waits for a candidate
+  that warms up; only the first version ever is stopped when it misses
+  `within`.
+- **Lessons**. A new check over "every composite" read the state directory and
+  took `ipam.json` for one: every `cix up` failed on a host with a pod. Three
+  chosen scenarios and a review missed it, the full matrix did not. A change in
+  the path of every `up` gets the scenarios with pods before a push. A cost per
+  boot shows first as a timeout on the slow CI machine: measure it, do not
+  rerun it. Tests that wait a fixed time went red five times today; wait for the
+  event. The console of the test driver may lose part of a long command.
+- **Flaky tests, each explained before a rerun**: the proj1 tests shared one counter
+  of Nix subprocesses; scenario-handover sorted log lines of one millisecond by
+  name; the guide without-a-gap waited for the version that leaves, not for the
+  new one.
+- **Decided by Mathijs**: a closed root for every service, after a test of all
+  examples. That is phase 2 of CIP-84; branch `track/closed-root-default`. Four old
+  Actions runs are deleted.
+- **Open with Mathijs**: the PR for the closed root; from before: 0.1 scope,
+  naming table, k8s wave, ribbon trio, tour read.
+- **Open for agents**: CIP-118, the pod range closed for `egress` in a pod.
+  CIP-119, groups in /run/userdb. Two first ups at the same moment pass the
+  name check; generated units (netns, shm, slice) are not in it. An unreadable
+  instance record blocks rollback and prune of its composite. `cix run --user`
+  as root with a closed root fails at the launcher. Small:
+  `pod_resolver_source` in compose `runtime.rs` doubles cix-run `network.rs`;
+  the "transaction is destructive" race with `cix-run.slice`.
+
 ## 2027-01-01 evening (CIP-115 on main; CIP-116 in PR 8)
 
 - **Merged**: PR 1 activation (units in /run, `active`, journal, repair, boot),
