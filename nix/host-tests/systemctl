@@ -74,6 +74,10 @@ elif command in ("start", "restart", "stop"):
         if command == "stop":
             properties["InvocationID"] = ""
         write(unit, properties)
+elif command == "list-jobs":
+    for unit in sorted(os.listdir(FAKE)):
+        if read(unit)["Job"]:
+            print(f"{read(unit)['Job']} {unit} start running")
 elif command == "is-active":
     units = [unit for unit in arguments[1:] if not unit.startswith("-")]
     sys.exit(0 if any(read(unit)["ActiveState"] == "active" for unit in units) else 3)

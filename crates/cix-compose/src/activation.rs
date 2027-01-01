@@ -892,16 +892,38 @@ fn restart_plan(
 }
 
 /// Waits until no unit of `manifest` has a job left: with `READINESS`, a
-/// start job ends when the probe passed. There is no time limit here; each
-/// unit's own start timeout bounds it.
+/// start job ends when the probe passed. Each unit's own start timeout bounds
+/// that, except for an instance, which has none so that a candidate may warm
+/// up as long as it needs: the wait for one ends after its handover's `within`.
 fn wait_for_jobs(manifest: &Manifest) -> Result<()> {
     let units = manifest.units.keys().cloned().collect::<BTreeSet<_>>();
+    let mut within = BTreeMap::new();
+    for (unit, entry) in &manifest.units {
+        let handover = entry
+            .service
+            .as_ref()
+            .and_then(|service| manifest.services.get(service)?.handover.as_ref());
+        if let (UnitKind::Instance, Some(handover)) = (entry.kind, handover) {
+            within.insert(unit, cix_manifest::parse_duration(&handover.within)?);
+        }
+    }
     let started = Instant::now();
     let mut announced = false;
     loop {
         let jobs = jobs_of(&units)?;
         if jobs.is_empty() {
             return Ok(());
+        }
+        if let Some((unit, limit)) = jobs.iter().find_map(|(_, unit)| {
+            within
+                .get(unit)
+                .filter(|limit| started.elapsed() > **limit)
+                .map(|limit| (unit, limit))
+        }) {
+            bail!(
+                "{unit} did not say READY within {}, the within of its handover",
+                cix_manifest::format_duration(*limit)
+            );
         }
         if !announced && started.elapsed() > WAIT_NOTICE {
             eprintln!(
