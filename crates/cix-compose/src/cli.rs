@@ -55,6 +55,23 @@ pub enum Command {
         /// Composite name.
         name: String,
     },
+    /// Start the active generation of composites again, without a build or network (run at boot).
+    Activate {
+        /// Composite names.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        names: Vec<String>,
+        /// Every composite that has an active generation.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Drop older generations and their GC roots; the active one always stays.
+    Prune {
+        /// Composite name; defaults to every composite on this host.
+        name: Option<String>,
+        /// How many of the newest generations to keep.
+        #[arg(long)]
+        keep: usize,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -93,7 +110,7 @@ pub enum ComposeCommand {
         #[arg(default_value = "compose.json")]
         file: PathBuf,
     },
-    /// Dry-build and compare against the active profile generation.
+    /// Dry-build and compare against the active generation.
     Diff {
         /// Path to compose.json.
         #[arg(default_value = "compose.json")]
@@ -160,6 +177,8 @@ impl Command {
                 name.map(|name| format!(" in composite {name}")).unwrap_or_default()
             ),
             Self::Rollback { name } => crate::rollback(&name),
+            Self::Activate { names, all } => crate::activate(&names, all),
+            Self::Prune { name, keep } => crate::prune(name.as_deref(), keep),
         }
     }
 }

@@ -1,0 +1,15 @@
+# Starts every cix composite that has an active generation, without a build or
+# network access. Installed by nixosModules.default; on other distributions copy
+# it to /etc/systemd/system and run `systemctl enable cix-boot.service`.
+[Unit]
+Description=Start the active cix composites
+After=local-fs.target network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=CIX_STATE_DIR=/var/lib/cix-index
+ExecStart=@out@/bin/cix activate --all
+
+[Install]
+WantedBy=multi-user.target

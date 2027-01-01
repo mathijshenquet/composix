@@ -79,6 +79,24 @@ let
     EOF
   '';
 
+  # Same shape as `api`, but its process exits at once with status 3.
+  crashingApi = pkgs.runCommand "scenario-api-crashing" { } ''
+    mkdir -p "$out"
+    cat > "$out/cix-manifest.json" <<EOF
+    {"cixManifest":0,"start":["${python}/bin/python3","-c","import sys; sys.exit(3)"],"listeners":{"http":{"type":"stream"}},"dirs":{"state":["/var/lib/api"],"run":["/run/api"]}}
+    EOF
+  '';
+
+  # `api` whose readiness probe never passes: its start stays pending for two
+  # minutes, long enough to kill `cix up` halfway through.
+  slowApi = pkgs.runCommand "scenario-api-slow" { } ''
+    mkdir -p "$out"
+    cp -r ${api "slow"}/opt "$out/opt"
+    cat > "$out/cix-manifest.json" <<EOF
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/scenario/api.py"],"mounts":["/opt/scenario"],"env":{"MESSAGE":{"default":"slow"}},"listeners":{"http":{"type":"stream"}},"dirs":{"state":["/var/lib/api"],"run":["/run/api"]},"readiness":{"type":"http","target":"http://127.0.0.1:18099/","timeout":"120s"}}
+    EOF
+  '';
+
   job = pkgs.runCommand "scenario-job" { } ''
     mkdir -p "$out/bin"
     cat > "$out/bin/scenario-job" <<'SH'
@@ -151,13 +169,23 @@ let
     testScript = ''
       start_all()
       machine.succeed("mkdir -p /var/lib/cix-index /tmp/scenario")
-      machine.succeed("mkdir /run/cix-units; cp -a /etc/systemd/system/. /run/cix-units/; mount --bind /run/cix-units /etc/systemd/system; systemctl daemon-reload")
       ${script}
     '';
   };
 
   node = nodeWith { };
+
+  # A host that installs cix through `nixosModules.default`, and whose Nix
+  # store writes survive a reboot of the test VM.
+  moduleConfig = {
+    imports = [ ../module.nix ];
+    services.cix = {
+      enable = true;
+      package = cix;
+    };
+    virtualisation.writableStoreUseTmpfs = false;
+  };
 in
 {
-  inherit api compose composeFile db job node nodeWith timerComposeFile trackedComposeFile;
+  inherit api compose composeFile crashingApi db job moduleConfig node nodeWith slowApi timerComposeFile trackedComposeFile;
 }

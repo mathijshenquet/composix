@@ -43,6 +43,13 @@
   ],
   "rules": [
     {
+      "surface": "host-boot",
+      "paths": [
+        "nix/module.nix",
+        "nix/cix-boot.service"
+      ]
+    },
+    {
       "surface": "index-remote",
       "paths": [
         "crates/cix-index/src/pull.rs",
@@ -138,6 +145,15 @@
     }
   ],
   "scenarios": {
+    "scenario-boot": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "host-boot",
+      "index-local",
+      "runtime-core",
+      "runtime-directories"
+    ],
     "scenario-closedroot-audit": [
       "compose-core",
       "compose-directories",
@@ -163,6 +179,15 @@
       "runtime-core",
       "runtime-directories"
     ],
+    "scenario-failed-up": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-gc-survival": [
       "compose-core",
       "index-local",
@@ -180,6 +205,15 @@
       "index-local",
       "runtime-core",
       "runtime-health"
+    ],
+    "scenario-host-switch": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "host-boot",
+      "index-local",
+      "runtime-core",
+      "runtime-directories"
     ],
     "scenario-lifecycle": [
       "compose-core",

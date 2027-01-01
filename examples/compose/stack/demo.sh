@@ -111,7 +111,7 @@ sudo systemctl reset-failed 'cix-stack*' >/dev/null 2>&1 || true
 for path in /run/redis /run/backend; do
   [[ ! -e $path ]]
 done
-for link in /etc/systemd/system/cix-stack*; do
+for link in /run/systemd/system/cix-stack*; do
   [[ ! -e $link && ! -L $link ]]
 done
 assert_manager_clean system
