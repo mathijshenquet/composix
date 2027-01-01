@@ -394,6 +394,28 @@
       "runtime-directories",
       "runtime-health"
     ],
+    "scenario-steps-handover-fail": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "compose-observability",
+      "host-boot",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
+    "scenario-steps-handover-kill": [
+      "compose-core",
+      "compose-directories",
+      "compose-network",
+      "compose-observability",
+      "host-boot",
+      "index-local",
+      "runtime-core",
+      "runtime-directories",
+      "runtime-health"
+    ],
     "scenario-steps-repair-fail": [
       "compose-core",
       "compose-directories",
