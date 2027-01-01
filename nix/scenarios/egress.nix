@@ -228,7 +228,7 @@ scenario.nodeWith {
       app_item = machine.succeed("nix-store --add ${app}").strip()
       ran = machine.succeed(f"cix run {app_item} 2>&1")
       print(ran)
-      machine.succeed("journalctl --no-pager -o cat | grep -qx 'egress-app 10.99.0.1 tcp-pong'")
+      assert "egress-app 10.99.0.1 tcp-pong" in ran.splitlines(), ran
 
   with subtest("a resolver only on loopback makes cix ask for CLAIM loopback"):
       machine.succeed("echo 'nameserver 127.0.0.1' > /tmp/loopback-resolv.conf")

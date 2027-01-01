@@ -520,7 +520,8 @@ scenario.node ''
       machine.succeed("systemctl is-active " + unit)
       assert_closed_unit(unit)
       machine.wait_until_succeeds(probe, timeout=90)
-      machine.succeed("systemctl kill --kill-whom=main --signal=KILL " + unit)
+      # A stop, not a kill: every service restarts after a crash (CIP-115 §3.3).
+      machine.succeed("systemctl stop " + unit)
       machine.wait_until_succeeds("test ! -e /run/cix/gcroots/" + unit + ".root")
       machine.succeed("systemctl reset-failed " + unit + " || true")
 
