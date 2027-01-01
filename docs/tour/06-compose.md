@@ -22,6 +22,8 @@ IMPORT ${pkgs.coreutils} ${pkgs.python3}
 COPY listenfds.py /bin/listenfds
 START listenfds
 LISTENER http
+# Python as PID 1 ignores the default SIGTERM.
+STOPSIGNAL SIGINT
 ```
 
 #### `listener-fixture/listenfds.py`
@@ -196,7 +198,8 @@ $ listener_item=$(cix build listener-fixture | jq -r '.["listener-demo"]'); prin
   ],
   "start": [
     "bin/listenfds"
-  ]
+  ],
+  "stopSignal": "SIGINT"
 }
 ```
 

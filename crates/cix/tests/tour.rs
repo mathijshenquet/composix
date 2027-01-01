@@ -216,6 +216,14 @@ fn stop_failure_is_already_unloaded(load_state: &str) -> bool {
 }
 
 fn stop_user_unit_if_loaded(unit: &str, receipt: &str) {
+    // Some examples run `sleep` or a shell as PID 1, which ignores SIGTERM, so a plain stop waits out
+    // the 90 s timeout. With the stop already queued, the kill cannot trigger a restart.
+    for arguments in [
+        ["--user", "stop", "--no-block", unit],
+        ["--user", "kill", "--signal=KILL", unit],
+    ] {
+        let _ = Command::new("systemctl").args(arguments).output();
+    }
     let output = Command::new("systemctl")
         .args(["--user", "stop", unit])
         .output()
@@ -578,6 +586,11 @@ fn normalize(raw: &str, base: &Path) -> String {
     )
     .expect("valid nix progress regex");
     let normalized = nix_progress.replace_all(&normalized, "");
+    // A unit can be gone before the stop that follows it; idempotent_user_stop_command accepts that.
+    let already_stopped =
+        Regex::new(r"(?m)^Failed to stop [^\n]+: Unit [^\n]+ not loaded\.(?:\n|$)")
+            .expect("valid already stopped regex");
+    let normalized = already_stopped.replace_all(&normalized, "");
     // Older systemd prefixes transient unit descriptions with "[systemd-run] "; newer does
     // not. The prefix is environment noise.
     let normalized = normalized.replace("[systemd-run] ", "");
@@ -698,6 +711,8 @@ IMPORT ${pkgs.coreutils} ${pkgs.python3}
 COPY listenfds.py /bin/listenfds
 START listenfds
 LISTENER http
+# Python as PID 1 ignores the default SIGTERM.
+STOPSIGNAL SIGINT
 "#,
     )
     .expect("writing listener Cixfile");
