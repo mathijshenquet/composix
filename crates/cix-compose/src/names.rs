@@ -24,7 +24,15 @@ pub(crate) fn taken(composite: &str) -> Result<BTreeMap<String, String>> {
             continue;
         }
         for generation in host::history(&other)? {
-            for service in load_manifest(&generation)?.services.keys() {
+            // One that another version of cix wrote must not stop every `cix up` on the host.
+            let manifest = match load_manifest(&generation) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    eprintln!("warning: not comparing names with composite {other}: {error:#}");
+                    continue;
+                }
+            };
+            for service in manifest.services.keys() {
                 taken.insert(directory_name(&other, service), other.clone());
             }
         }
