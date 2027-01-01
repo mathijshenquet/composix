@@ -31,8 +31,9 @@ scenario.node ''
   for name, path in [("worker", "${worker}"), ("tick", "${tick}"), ("idle", "${idle}"), ("bare", "${bare}")]:
       machine.succeed(env + f"cix tag $(nix store add-path {path}) scenario-{name}:v1")
 
-  def units(pattern):
-      return machine.succeed(f"systemctl list-units --plain --no-legend --state=active '{pattern}' | cut -d' ' -f1").split()
+  # An app is "activating" for as long as it runs.
+  def units():
+      return machine.succeed("systemctl list-units --plain --no-legend --state=active,activating 'cix-run-*.service' | cut -d' ' -f1").split()
 
   def show(unit, name):
       return machine.succeed(f"systemctl show -P {name} {unit}").strip()
@@ -47,8 +48,8 @@ scenario.node ''
   with subtest("two runs of one app have a root each, and keep it when another run sweeps"):
       for run in ["one", "two"]:
           machine.succeed(env + f"cix run scenario-worker:v1 > /tmp/run-{run}.log 2>&1 < /dev/null & true")
-      machine.wait_until_succeeds("test $(journalctl --no-pager -o cat -u 'cix-run-scenario-worker-*' | grep -cx WORKER-UP) = 2", timeout=60)
-      workers = units("cix-run-scenario-worker-*.service")
+      machine.wait_until_succeeds("test $(journalctl --no-pager -o cat -u 'cix-run-*' | grep -cx WORKER-UP) = 2", timeout=30)
+      workers = units()
       roots = {show(unit, "RootDirectory") for unit in workers}
       assert len(workers) == 2 and len(roots) == 2, (workers, roots)
       machine.succeed("mkdir -p /run/cix/closed-roots/cix-run-left-behind.service")
@@ -56,8 +57,8 @@ scenario.node ''
       first = start("idle")
       machine.fail("test -e /run/cix/closed-roots/cix-run-left-behind.service")
       machine.sleep(2)
-      assert units("cix-run-scenario-worker-*.service") == workers
-      machine.fail("journalctl --no-pager -o cat -u 'cix-run-scenario-worker-*' | grep -x WORKER-BLIND")
+      assert set(workers) <= set(units())
+      machine.fail("journalctl --no-pager -o cat -u 'cix-run-*' | grep -x WORKER-BLIND")
 
   with subtest("the root of an app goes with it"):
       machine.succeed("systemctl stop " + " ".join(workers))
@@ -81,11 +82,11 @@ scenario.node ''
       timer = machine.succeed(env + "cix run --schedule '*:*:0/2' scenario-tick:v1").strip().splitlines()[-1]
       service = timer.replace(".timer", ".service")
       seen = f"test $(journalctl --no-pager -o cat -u {service} | grep -cx TICK-SEES) -ge "
-      machine.wait_until_succeeds(seen + "1", timeout=60)
+      machine.wait_until_succeeds(seen + "1", timeout=30)
       age_roots()
       machine.succeed("systemctl stop " + start("idle"))
       count = int(machine.succeed(f"journalctl --no-pager -o cat -u {service} | grep -cx TICK-SEES"))
-      machine.wait_until_succeeds(seen + str(count + 2), timeout=60)
+      machine.wait_until_succeeds(seen + str(count + 2), timeout=30)
       assert show(service, "Result") == "success"
       machine.succeed(f"systemctl stop {timer}")
 
