@@ -145,6 +145,10 @@ pub struct ComposeService {
     pub stop_timeout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress: Option<bool>,
+    /// Opens host loopback as `CLAIM loopback` does: whether the host's resolver lives on
+    /// loopback is a fact of the host, which the item's maker cannot know (CIP-115 §3.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loopback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<Restart>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,6 +465,7 @@ fn insert_child(
                 shm: None,
                 stop_timeout: None,
                 egress: None,
+                loopback: None,
                 restart: None,
                 limits: None,
             }),
