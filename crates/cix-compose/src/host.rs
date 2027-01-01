@@ -62,6 +62,8 @@ impl Lock {
     }
 
     /// The composite's lock if nobody holds it, without waiting.
+    /// The composite lock for completing a handover. Its release completes nothing more:
+    /// a commit that fails would otherwise be tried again at every release.
     pub(crate) fn try_composite(name: &str) -> Result<Option<Self>> {
         let path = composite_lock_path(name)?;
         let file = open_lock(&path)?;
@@ -69,7 +71,7 @@ impl Lock {
             Ok(()) => Ok(Some(Self {
                 file,
                 path,
-                composite: Some(name.to_owned()),
+                composite: None,
             })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => {
