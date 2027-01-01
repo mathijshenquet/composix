@@ -637,3 +637,48 @@ fn an_unreadable_record_keeps_only_its_own_service_down_at_a_boot() {
     assert_eq!(active_state("cix-w-a@blue.service"), "active");
     assert_eq!(active_state("cix-w-b@blue.service"), "inactive");
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn an_up_whose_candidate_a_rollback_withdrew_says_so() {
+    reset();
+    let (one, two, _) = three();
+    active(&one, &[&one]);
+    linked(&one, &[BLUE]);
+    linked(&two, &[GREEN]);
+    journal(&[&one, &two], Some((&two, &[&one, &two])));
+    running(&[("blue", true), ("green", false)]);
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", Some("green"), &[("blue", &one), ("green", &two)]),
+    )
+    .unwrap();
+    let manifest = activation::load_manifest(&two).unwrap();
+    let goal = two.clone();
+    let up = std::thread::spawn(move || {
+        crate::runtime::watch_handovers(
+            COMPOSITE,
+            &goal,
+            &manifest,
+            &BTreeSet::from([SERVICE.to_owned()]),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    {
+        // What cix rollback does first, with its locks.
+        let _composite = Lock::composite(COMPOSITE).unwrap();
+        let host = host_lock();
+        assert!(activation::abort(&Layout::system(), &host, COMPOSITE)
+            .unwrap()
+            .is_some());
+    }
+    let said = format!("{:#}", up.join().unwrap().unwrap_err());
+    assert!(
+        said.contains(
+            "a later cix up or cix rollback of w stopped or replaced the new instance of alerts"
+        ),
+        "{said}"
+    );
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(one));
+}

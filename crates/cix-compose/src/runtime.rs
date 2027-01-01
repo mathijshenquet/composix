@@ -230,7 +230,7 @@ pub(crate) fn watch_handovers(
             // a change of its own, with a candidate that this must not stop.
             if activation::pending(&layout, name)?.as_deref() != Some(goal) {
                 bail!(
-                    "a later cix up or cix rollback of {name} took over before {} said READY; this one changed nothing",
+                    "a later cix up or cix rollback of {name} stopped or replaced the new instance of {} before it said READY",
                     names(&exited)
                 );
             }
