@@ -194,7 +194,8 @@ scenario.nodeWith {
 
   def never_two_active(composite, service):
       holder = None
-      lines = machine.succeed(f"sort -n {state(composite, service)}/log").splitlines()
+      # Stable: a handover can take less than the millisecond that the log counts in.
+      lines = machine.succeed(f"sort -s -n {state(composite, service)}/log").splitlines()
       for line in lines:
           _, who, _, event = line.split(" ", 3)
           if who == "test":
