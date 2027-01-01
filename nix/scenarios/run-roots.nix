@@ -48,7 +48,7 @@ scenario.node ''
   with subtest("two runs of one app have a root each, and keep it when another run sweeps"):
       for run in ["one", "two"]:
           machine.succeed(env + f"cix run scenario-worker:v1 > /tmp/run-{run}.log 2>&1 < /dev/null & true")
-      machine.wait_until_succeeds("test $(journalctl --no-pager -o cat -u 'cix-run-*' | grep -cx WORKER-UP) = 2", timeout=30)
+      machine.wait_until_succeeds("grep -x WORKER-UP /tmp/run-one.log && grep -x WORKER-UP /tmp/run-two.log", timeout=30)
       workers = units()
       roots = {show(unit, "RootDirectory") for unit in workers}
       assert len(workers) == 2 and len(roots) == 2, (workers, roots)
@@ -58,7 +58,7 @@ scenario.node ''
       machine.fail("test -e /run/cix/closed-roots/cix-run-left-behind.service")
       machine.sleep(2)
       assert set(workers) <= set(units())
-      machine.fail("journalctl --no-pager -o cat -u 'cix-run-*' | grep -x WORKER-BLIND")
+      machine.fail("grep -x WORKER-BLIND /tmp/run-*.log")
 
   with subtest("the root of an app goes with it"):
       machine.succeed("systemctl stop " + " ".join(workers))
