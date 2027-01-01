@@ -457,6 +457,15 @@ pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<
                 write_record(composite, service, &place)?;
             }
         }
+        if place.target != instance && place.candidate.as_deref() != Some(instance) {
+            // Else it restarts only for its condition to refuse it. Queued under the lock,
+            // so that the start of a later candidate replaces this stop.
+            let unit = unit_name(
+                &crate::activation::service_unit_name(composite, service),
+                instance,
+            );
+            host::systemctl(&["stop", "--no-block", &unit])?;
+        }
     }
     crate::activation::complete_after_release(composite);
     Ok(())
