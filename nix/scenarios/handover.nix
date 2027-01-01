@@ -213,7 +213,9 @@ scenario.nodeWith {
       machine.succeed(f"touch {state(composite, service)}/{name}")
 
   def mark(composite, service, event):
-      machine.succeed(f"echo \"$(date +%s.%N) test - {event}\" >> {state(composite, service)}/log")
+      # A boot counts from when the kernel started, before anything of it ran.
+      when = "$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) - 1 ))" if event == "boot" else "$(date +%s.%N)"
+      machine.succeed(f"echo \"{when} test - {event}\" >> {state(composite, service)}/log")
 
   def unit(composite, service, colour):
       return f"cix-{composite}-{service}@{colour}.service"
