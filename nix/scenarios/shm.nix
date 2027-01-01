@@ -121,7 +121,7 @@ scenario.node ''
   with subtest("SHM works under the service's own user and keeps its size"):
       machine.succeed("systemctl show cix-shm-writer.service --property=DynamicUser --value | grep -qx yes")
       pid = machine.succeed("systemctl show cix-shm-writer.service --property=MainPID --value").strip()
-      machine.succeed(f"nsenter -t {pid} -m ${pkgs.util-linux}/bin/findmnt -n -o OPTIONS --target /dev/shm | grep -E '(^|,)size=(8192k|8M)(,|$)'")
+      machine.succeed(f"grep -E ' /dev/shm .*[ ,]size=(8192k|8M)(,|$)' /proc/{pid}/mountinfo")
 
   machine.succeed(env + "cix down shm")
   machine.fail("test -e /run/cix-compose/shm/ipc/bus")

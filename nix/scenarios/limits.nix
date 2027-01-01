@@ -54,7 +54,11 @@ let
   good = compose ''{ "memoryHigh": "48M", "cpu": "50%", "cpus": "0,2-3", "nice": 5, "files": 2048 }'';
   bad = compose ''{ "memory": "48M", "memoryHigh": "64M" }'';
 in
-scenario.nodeWith { virtualisation.cores = 4; } ''
+scenario.nodeWith {
+  virtualisation.cores = 4;
+  # The test VM panics on every OOM kill, also one inside a cgroup.
+  boot.kernel.sysctl."vm.panic_on_oom" = pkgs.lib.mkForce 0;
+} ''
   env = "CIX_STATE_DIR=/var/lib/cix-index "
   machine.succeed(env + "cix tag $(nix store add-path ${hog}) scenario-limits-hog:v1")
   machine.succeed(env + "cix tag $(nix store add-path ${idle}) scenario-limits-idle:v1")
