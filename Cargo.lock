@@ -265,7 +265,6 @@ dependencies = [
  "cix-run",
  "clap",
  "hmac",
- "libc",
  "serde",
  "serde_json",
  "serde_path_to_error",

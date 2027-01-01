@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    directory_segment,
     generation::{Manifest, UnitKind},
     host::{self, Lock},
     unit_path,
@@ -20,9 +21,34 @@ use crate::{
 
 pub(crate) const INSTANCES: [&str; 2] = ["blue", "green"];
 
-/// Where the condition hook writes `CIX_ROLE` for the start it allowed.
+/// Where the condition hook writes `CIX_ROLE` for the start it allowed. systemd reads the
+/// name of an `EnvironmentFile=` as a glob, so it holds no backslash.
 pub(crate) fn env_file(composite: &str, service: &str, instance: &str) -> PathBuf {
-    directory(composite).join(format!("{}@{instance}.env", unit_path(service)))
+    directory(composite).join(format!("{}@{instance}.env", directory_segment(service)))
+}
+
+/// Creates the empty env file that the instance `unit` needs to start at all, where it is
+/// missing: after a boot `/run` is empty. Empty means no role, and the condition hook
+/// exits with 0 only after it wrote one.
+pub(crate) fn create_env_file(unit: &Path) -> Result<()> {
+    let text = fs::read_to_string(unit).with_context(|| format!("reading {}", unit.display()))?;
+    let file = text
+        .lines()
+        .find_map(|line| line.strip_prefix("EnvironmentFile="))
+        .map(PathBuf::from)
+        .with_context(|| format!("{} names no env file", unit.display()))?;
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("creating {}", file.display())),
+    }
 }
 
 /// The directory in `/run` with what the hooks know about the instances of `composite`.
@@ -32,18 +58,48 @@ pub(crate) fn directory(composite: &str) -> PathBuf {
         .join("instances")
 }
 
-/// The command line of the hooks, without the event.
-pub(crate) fn hook_command(composite: &str, service: &str, instance: &str) -> Result<Vec<String>> {
-    let binary = match std::env::var_os("CIX_RUNTIME_HELPER") {
-        Some(binary) => PathBuf::from(binary),
-        None => std::env::current_exe().context("finding the cix binary for the instance hooks")?,
-    };
+/// The `+` value that runs the hook `event` of `instance` as root, through the launcher of
+/// `cix_run::host_command`: without the environment of the unit, on the host's mounts.
+fn hook_line(composite: &str, service: &str, instance: &str, event: &[&str]) -> Result<String> {
+    let binary =
+        std::env::current_exe().context("finding the cix binary for the instance hooks")?;
+    let words = [binary.display().to_string(), "instance-hook".into()]
+        .into_iter()
+        .chain([composite, service, instance].map(str::to_owned))
+        .chain(event.iter().map(|word| (*word).to_owned()))
+        .collect::<Vec<_>>();
+    // Checked names and paths: a word that systemd would split or expand is a bug.
+    if let Some(word) = words.iter().find(|word| {
+        word.is_empty()
+            || !word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._+-@".contains(c))
+    }) {
+        bail!("{word:?} cannot be a word of an instance hook");
+    }
+    cix_run::host_command::host_command(&words.join(" "))
+}
+
+/// What makes a unit an instance, beside `render`: each value goes through the compiler of
+/// the unit, as the properties of a service do.
+pub(crate) fn unit_properties(
+    composite: &str,
+    service: &str,
+    instance: &str,
+) -> Result<Vec<(String, String)>> {
+    let hook = |event: &str| hook_line(composite, service, instance, &[event]);
     Ok(vec![
-        binary.display().to_string(),
-        "instance-hook".into(),
-        composite.into(),
-        service.into(),
-        instance.into(),
+        ("Environment".into(), format!("CIX_INSTANCE={instance}")),
+        // Without `-`: a missing file fails the start. cix creates it empty when it links
+        // the instance, and only a condition that wrote CIX_ROLE to it exits with 0.
+        (
+            "EnvironmentFile".into(),
+            env_file(composite, service, instance).display().to_string(),
+        ),
+        ("ExecCondition".into(), hook("condition")?),
+        // With `-`: a READY or stop hook that fails leaves the program alone.
+        ("ExecStartPost".into(), format!("-{}", hook("ready")?)),
+        ("ExecStopPost".into(), format!("-{}", hook("stopped")?)),
     ])
 }
 
@@ -62,28 +118,15 @@ pub(crate) fn unit_name(service_unit: &str, instance: &str) -> String {
 /// directories. systemd names a dynamic user after the unit name up to the `@`, so both
 /// get the user the service has without handover. Each has its own runtime directory, restarts always (the hooks decide
 /// whether it may start at all), and has no start timeout, since one could hit the moment
-/// at which it takes the lease.
-pub(crate) fn render(
-    service_text: &str,
-    runtime_base: &str,
-    env_file: &Path,
-    hook: &[String],
-    instance: &str,
-    readiness: Option<&str>,
-) -> String {
+/// at which it takes the lease. `text` is compiled with `properties`.
+pub(crate) fn render(text: &str, runtime_base: &str, instance: &str) -> String {
     let own_base = format!("{runtime_base}@{instance}");
-    // A plain stop waits for stopTimeout, else for as long as READINESS gives a start.
-    let stop_limit = readiness.filter(|_| {
-        !service_text
-            .lines()
-            .any(|line| line.starts_with("TimeoutStopSec="))
-    });
     let mut output = String::new();
     let mut section = "";
-    for line in service_text.lines() {
+    for line in text.lines() {
         if line.starts_with('[') {
             if section == "[Service]" {
-                push_instance_properties(&mut output, env_file, hook, instance, stop_limit);
+                output.push_str(INSTANCE_SERVICE);
             }
             section = line;
         }
@@ -116,42 +159,18 @@ pub(crate) fn render(
         }
     }
     if section == "[Service]" {
-        push_instance_properties(&mut output, env_file, hook, instance, stop_limit);
+        output.push_str(INSTANCE_SERVICE);
     }
     output
 }
+
+const INSTANCE_SERVICE: &str = "Restart=always\nTimeoutStartSec=infinity\n";
 
 fn rebase(path: &str, base: &str, own_base: &str) -> String {
     match path.strip_prefix(base) {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{own_base}{rest}"),
         _ => path.to_owned(),
     }
-}
-
-fn push_instance_properties(
-    output: &mut String,
-    env_file: &Path,
-    hook: &[String],
-    instance: &str,
-    stop_limit: Option<&str>,
-) {
-    if let Some(limit) = stop_limit {
-        output.push_str(&format!("TimeoutStopSec={limit}\n"));
-    }
-    let hook = |event: &str| {
-        hook.iter()
-            .map(String::as_str)
-            .chain([event])
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    output.push_str(&format!(
-        "Restart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE={instance}\nEnvironmentFile=-{}\nExecCondition=+{}\nExecStartPost=-+{}\nExecStopPost=-+{}\n",
-        env_file.display(),
-        hook("condition"),
-        hook("ready"),
-        hook("stopped"),
-    ));
 }
 
 /// One place of a service: the target, at most one candidate, and the generation each
@@ -429,9 +448,9 @@ pub(crate) fn hook(
     if !INSTANCES.contains(&instance) {
         bail!("{instance:?} is not an instance");
     }
-    let entered = enter_host_mounts();
+    // The launcher of the `+` lines has moved it to the host's mounts already.
     match event {
-        "condition" => match entered.and_then(|()| condition(composite, service, instance)) {
+        "condition" => match condition(composite, service, instance) {
             Ok(Condition::Start) => Ok(()),
             Ok(Condition::NotWanted) => std::process::exit(1),
             Err(error) => {
@@ -439,36 +458,14 @@ pub(crate) fn hook(
                 std::process::exit(255)
             }
         },
-        "ready" => entered.and_then(|()| ready(composite, service, instance)),
-        "stopped" => entered.and_then(|()| stopped(composite, service, instance)),
+        "ready" => ready(composite, service, instance),
+        "stopped" => stopped(composite, service, instance),
         "retire" => {
             let invocation = invocation.context("retire names the run it retires")?;
-            entered.and_then(|()| retire(composite, service, instance, invocation))
+            retire(composite, service, instance, invocation)
         }
         _ => bail!("{event:?} is not an instance hook"),
     }
-}
-
-/// systemd 261 runs a `+` command in the unit's mount namespace, though without its
-/// other restrictions: there a hook sees the unit's `/var/lib`, not the host's, and so no
-/// record. It joins the mount namespace of PID 1 first; it is still one thread then, as
-/// `setns` needs. A pidfd reaches PID 1 where `/proc/1` is hidden: in a closed root, and
-/// under ProtectProc. The program of the unit gets EPERM from the same setns.
-fn enter_host_mounts() -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: pidfd_open takes two integers and returns a new descriptor or -1.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, 1, 0) };
-    if pidfd < 0 {
-        return Err(std::io::Error::last_os_error()).context("opening PID 1 as a pidfd");
-    }
-    // SAFETY: the descriptor is new and owned by nobody else.
-    let host = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
-    // SAFETY: setns only reads the descriptor, which stays open for the call.
-    if unsafe { libc::setns(host.as_raw_fd(), libc::CLONE_NEWNS) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("joining the mount namespace of PID 1");
-    }
-    Ok(())
 }
 
 /// What the condition hook answers systemd.
@@ -618,8 +615,11 @@ fn arm_retire(
         "--collect".into(),
         "--quiet".into(),
     ];
-    arguments.extend(hook_command(composite, service, instance)?);
-    arguments.extend(["retire".into(), run.invocation.clone()]);
+    let line = hook_line(composite, service, instance, &["retire", &run.invocation])?;
+    let line = line
+        .strip_prefix('+')
+        .context("a host command starts with +")?;
+    arguments.extend(line.split(' ').map(str::to_owned));
     host::command(
         "systemd-run",
         &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1193,29 +1193,46 @@ mod tests {
     #[test]
     fn an_instance_keeps_what_the_service_shares_and_owns_its_run_directory() {
         let service = "[Unit]\nDescription=cix run: alerts\nStartLimitIntervalSec=0\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestart=on-failure\nRestartSec=1s\nTimeoutStartSec=30s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\n";
-        let hook = [
-            "/nix/store/c/bin/cix",
-            "instance-hook",
-            "w",
-            "alerts",
-            "green",
-        ]
-        .map(String::from);
-        let text = render(
-            service,
-            "cix-w-alerts",
-            Path::new("/run/cix-compose/w/instances/alerts@green.env"),
-            &hook,
-            "green",
-            Some("30s"),
-        );
+        let text = render(service, "cix-w-alerts", "green");
         assert_eq!(
             text,
-            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nTimeoutStopSec=30s\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
+            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nRestart=always\nTimeoutStartSec=infinity\n"
         );
         assert_eq!(
             unit_name("cix-w-alerts.service", "blue"),
             "cix-w-alerts@blue.service"
         );
+    }
+
+    #[test]
+    fn an_instance_reads_its_role_from_a_file_it_needs_and_runs_its_hooks_as_host_commands() {
+        let properties = unit_properties("w", "tier-a/api", "green").unwrap();
+        let value = |name: &str| {
+            properties
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap()
+        };
+        assert_eq!(
+            value("EnvironmentFile"),
+            "/run/cix-compose/w/instances/tier+a-api@green.env"
+        );
+        assert_eq!(value("Environment"), "CIX_INSTANCE=green");
+        let binary = std::env::current_exe().unwrap().display().to_string();
+        assert_eq!(
+            value("ExecCondition"),
+            format!("+{binary} instance-hook w tier-a/api green condition")
+        );
+        assert_eq!(
+            value("ExecStartPost"),
+            format!("-+{binary} instance-hook w tier-a/api green ready")
+        );
+        assert_eq!(
+            value("ExecStopPost"),
+            format!("-+{binary} instance-hook w tier-a/api green stopped")
+        );
+        assert!(unit_properties("w", "a b", "green").is_err());
+        assert!(unit_properties("w", "a%n", "green").is_err());
     }
 }

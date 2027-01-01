@@ -785,6 +785,7 @@ fn converge(
 fn link_instances(layout: &Layout, name: &str, links: &BTreeMap<String, PathBuf>) -> Result<()> {
     for (unit, generation) in links {
         link(layout, &layout.units, name, "units", unit, generation)?;
+        instances::create_env_file(&generation.join("units").join(unit))?;
     }
     Ok(())
 }
