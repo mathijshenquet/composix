@@ -77,6 +77,7 @@
           install -Dm444 "${refusalsBpf}/refusals.bpf.o" "$out/share/cix/refusals.bpf.o"
           wrapProgram "$out/bin/cix" \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap pkgs.coreutils pkgs.nix pkgs.strace ]} \
+            --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.systemd ]} \
             --set CIX_RUNTIME_HELPER "$out/bin/cix" \
             --set CIX_REFUSALS_BPF "$out/share/cix/refusals.bpf.o"
           mkdir -p "$out/libexec/cix"
@@ -175,6 +176,7 @@
         scenario-limits = import ./nix/scenarios/limits.nix { inherit pkgs cix; };
         scenario-shm = import ./nix/scenarios/shm.nix { inherit pkgs cix; };
         guide-on-a-host = guides.on-a-host;
+        guide-without-a-gap = guides.without-a-gap;
         with-spec-redis = pkgs.runCommand "with-spec-redis-check" { } ''
           test -f ${withSpecRedis}/cix-manifest.json
           test -L ${withSpecRedis}/etc/redis

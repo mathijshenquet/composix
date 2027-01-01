@@ -57,4 +57,5 @@ let
 in
 {
   on-a-host = guide "on-a-host" ../../docs/guides/on-a-host.md;
+  without-a-gap = guide "without-a-gap" ../../docs/guides/without-a-gap.md;
 }

@@ -187,15 +187,19 @@ fn watch_handovers(
         .into_iter()
         .max()
         .unwrap_or_default();
-    eprintln!(
-        "handing over {} of {name}; waiting up to {} for READY",
-        services.iter().cloned().collect::<Vec<_>>().join(", "),
-        cix_manifest::format_duration(limit)
-    );
     let started = std::time::Instant::now();
+    let mut announced = false;
     loop {
         if active_generation(name)?.as_deref() == Some(goal) {
             return Ok(());
+        }
+        if !announced && started.elapsed() > activation::WAIT_NOTICE {
+            eprintln!(
+                "handing over {} of {name}; waiting up to {} for READY",
+                services.iter().cloned().collect::<Vec<_>>().join(", "),
+                cix_manifest::format_duration(limit)
+            );
+            announced = true;
         }
         for service in services {
             let place = instances::read_record(name, service)?

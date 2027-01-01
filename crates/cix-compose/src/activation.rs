@@ -33,7 +33,7 @@ use crate::{
 /// at least this long, without failing or restarting.
 const SETTLE_MINIMUM: Duration = Duration::from_secs(1);
 const SETTLE_POLL: Duration = Duration::from_millis(250);
-const WAIT_NOTICE: Duration = Duration::from_secs(5);
+pub(crate) const WAIT_NOTICE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Layout {
     pub(crate) units: PathBuf,
