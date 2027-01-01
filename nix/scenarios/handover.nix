@@ -535,7 +535,8 @@ scenario.nodeWith {
       status, output = up("start-2")
       assert status != 0 and "lease did not say READY within 3s" in output, output
       assert record("start", "lease")["candidate"] == "green"
-      machine.succeed("systemctl start cix-start.target")
+      # A target is ordered after what it wants, so a blocking start would wait for READY.
+      machine.succeed("systemctl start --no-block cix-start.target")
       time.sleep(2)
       assert log_count("start", "lease", "green s2 starts candidate") == 1
       assert record("start", "lease")["candidate"] == "green"
