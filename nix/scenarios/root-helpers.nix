@@ -43,7 +43,9 @@ let
   });
   # Handover needs a program that says READY itself, and runs the hooks of CIP-116 beside it.
   ready = pkgs.writeText "scenario-ready.py" ''
-    import os, signal, socket
+    import os, signal, socket, sys
+    # Process 1 of its own PID namespace: without a handler it would ignore the stop signal.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     address = os.environ["NOTIFY_SOCKET"]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
         notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
