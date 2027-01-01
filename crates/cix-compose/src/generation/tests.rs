@@ -323,6 +323,49 @@ fn closed_root_generation_marks_manifest_and_seals_each_service() {
 }
 
 #[test]
+fn closed_root_instances_have_a_root_each_and_the_user_of_the_service() {
+    let (directory, mut checked, compose_path) = fixture();
+    checked
+        .services
+        .get_mut("web")
+        .unwrap()
+        .declaration
+        .handover = Some(Box::new(crate::model::Handover {
+        within: Some("30s".into()),
+        retire: None,
+    }));
+    let generation = directory.path().join("closed-root-generation");
+    render_generation_with_closed_root(
+        &checked,
+        &compose_path,
+        &generation,
+        &HostCapabilities::all_supported(),
+        true,
+    )
+    .unwrap();
+    let nss = |unit: &str| {
+        unit.lines()
+            .find_map(|line| line.strip_prefix("RuntimeDirectory=cix-nss-"))
+            .unwrap()
+            .to_owned()
+    };
+    let mut roots = Vec::new();
+    for instance in ["blue", "green"] {
+        let unit_name = format!("cix-stack-web@{instance}.service");
+        let unit = fs::read_to_string(generation.join("units").join(&unit_name)).unwrap();
+        assert!(
+            unit.contains(&format!(
+                "RootDirectory=/run/cix/closed-roots/{unit_name}\n"
+            )),
+            "{unit}"
+        );
+        assert!(unit.contains("\nUser=cix-stack-web\n"), "{unit}");
+        roots.push(nss(&unit));
+    }
+    assert_ne!(roots[0], roots[1]);
+}
+
+#[test]
 fn scheduled_apps_render_timer_snapshots_and_are_wanted_instead_of_services() {
     let (directory, mut checked, compose_path) = fixture();
     let worker = checked.services.get_mut("worker").unwrap();

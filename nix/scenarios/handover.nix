@@ -189,8 +189,8 @@ scenario.nodeWith {
       compose(name, "solo", {"lease": service})
       return name
 
-  def up(file):
-      return machine.execute(env + "cix up /tmp/scenario/" + file + ".json 2>&1")
+  def up(file, flags=""):
+      return machine.execute(env + f"cix up {flags}/tmp/scenario/" + file + ".json 2>&1")
 
   def up_in_background(file):
       # The driver runs each command with set -e, which the subshell would inherit.
@@ -498,6 +498,38 @@ scenario.nodeWith {
       assert log_count("solo", "lease", old + " s1 leaves") == 0
       machine.succeed("systemctl stop " + unit("solo", "lease", old))
       settled("solo", "lease")
+
+  with subtest("in closed roots: a whole handover and a reboot"):
+      # Longer than the 31 characters of a user name, so systemd names the dynamic user by a hash.
+      sealed = "sealed-instances-of-a-long-name"
+      def owner(colour):
+          return machine.succeed(f"ps -o uid=,user:40= -p $(systemctl show -P MainPID {unit(sealed, 'lease', colour)})").split()
+      compose("sealed-1", sealed, {"lease": lease_service("c1")})
+      compose("sealed-2", sealed, {"lease": lease_service("c2")})
+      status, output = up("sealed-1", "--closed-root ")
+      assert status == 0, output
+      settled(sealed, "lease")
+      wait_for_log(sealed, "lease", "blue c1 active")
+      user = owner("blue")
+      assert user[1].startswith("_du"), user
+      machine.succeed(f"systemctl show -P RootDirectory {unit(sealed, 'lease', 'blue')} | grep -Fx /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')}")
+      sign(sealed, "lease", "warm-c2")
+      status, output = up("sealed-2", "--closed-root ")
+      assert status == 0, output
+      place = settled(sealed, "lease")
+      assert place["target"] == "green", place
+      wait_for_log(sealed, "lease", "green c2 active")
+      wait_for_log(sealed, "lease", "blue c1 passive")
+      assert owner("green") == user, (owner("green"), user)
+      machine.succeed(f"systemctl show -P RootDirectory {unit(sealed, 'lease', 'green')} | grep -Fx /run/cix/closed-roots/{unit(sealed, 'lease', 'green')}")
+      mark(sealed, "lease", "boot")
+      reboot()
+      place = settled(sealed, "lease")
+      assert place["target"] == "green", place
+      wait_for_log(sealed, "lease", "green c2 active", count=2)
+      assert owner("green") == user, (owner("green"), user)
+      machine.succeed(env + "cix down " + sealed)
+      machine.succeed(f"test ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'blue')} -a ! -e /run/cix/closed-roots/{unit(sealed, 'lease', 'green')}")
 
   with subtest("down removes the records"):
       for name in ["solo", "pair", "web"]:

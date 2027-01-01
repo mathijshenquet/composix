@@ -1186,7 +1186,8 @@ fn prepare_closed_roots(manifest: &Manifest) -> Result<()> {
         return Ok(());
     }
     for (unit, entry) in &manifest.units {
-        if entry.kind == UnitKind::Service {
+        // Preparing a root changes nothing that its running instance sees.
+        if matches!(entry.kind, UnitKind::Service | UnitKind::Instance) {
             prepare_closed_root(&options_for_unit(unit, false)?)?;
         }
     }
@@ -1198,7 +1199,7 @@ fn remove_closed_roots(manifest: &Manifest) -> Result<()> {
         return Ok(());
     }
     for (unit, entry) in &manifest.units {
-        if entry.kind == UnitKind::Service {
+        if matches!(entry.kind, UnitKind::Service | UnitKind::Instance) {
             remove_closed_root(&options_for_unit(unit, false)?)?;
         }
     }
