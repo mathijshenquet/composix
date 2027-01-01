@@ -6,6 +6,8 @@ let
   cfg = config.services.cix;
 in
 {
+  imports = [ ./refusals-module.nix ];
+
   options.services.cix = {
     enable = lib.mkEnableOption "cix, and starting the active cix composites at boot";
     package = lib.mkOption {
