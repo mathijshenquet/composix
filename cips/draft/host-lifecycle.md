@@ -1,0 +1,145 @@
+# host-lifecycle — a composite that survives its host
+
+Status: **draft** (2027-01-01; what cix needs before it can run long-lived
+services on a NixOS host).
+Companion draft: [blue-green](blue-green.md).
+
+## 1. The problem
+
+`cix up` builds and starts a composite well, but it does not yet keep one
+running on a real host. Measured on `0457cec0`:
+
+| # | What happens today | Evidence |
+| --- | --- | --- |
+| P1 | On stock NixOS `cix up` ends in `Read-only file system`: units go to `/etc/systemd/system`, which NixOS owns. Our VM scenarios hide this by mounting over that directory | VM |
+| P2 | After a reboot nothing starts. The composite target has no `WantedBy=`, and nothing else starts it | VM, real reboot |
+| P3 | After `kill -9` a service stays down unless it declares `LIVENESS` | VM |
+| P4 | **One failed `cix up` blocks the next one and `cix rollback`.** The profile moves before the units are linked. The retry then sees links of an older generation and refuses them as "unmanaged". `compose diff` says `no changes` while the old version still runs | VM, `.dev/probes/failed-activation.nix` |
+| P5 | `egress` outside a pod gives no network at all (`PrivateNetwork=yes`), while the warning calls it a "host-network no-op" | VM and code |
+| P6 | There are no limits for memory, CPU or open files (known gap, D30) | code |
+| P7 | Without `SHM` a service sees the host's `/dev/shm`, so two strangers can share memory there | VM |
+| P8 | The GC roots of every generation are kept forever; no command prunes them | code |
+| P9 | Two `cix up` runs at the same time are not excluded; they share the IPAM and profile state | code |
+
+P1 to P5 block even a trial with one listener that holds no key.
+
+## 2. Prior work
+
+- **NixOS** owns `/etc/systemd/system` and replaces it at a switch.
+  `/run/systemd/system` is an ordinary systemd unit path, writable, and
+  outside what `switch-to-configuration` compares (it looks at
+  `/etc/systemd/system`). It is empty after a boot.
+- **Docker** keeps its desired state in `/var/lib/docker`, and the daemon
+  starts the containers again at boot. The default is *no* restart after a
+  crash, which nearly every compose file overrides.
+- **systemd** has all the mechanisms: `Restart=on-failure` leaves an exit
+  with status 0 down; `MemoryHigh=`, `MemoryMax=`, `CPUQuota=`,
+  `AllowedCPUs=`, `Nice=` and `LimitNOFILE=` are the limits.
+- **CIP-79** made `LIVENESS` the restart opt-in. **D43** promised host
+  networking outside a pod. **D30** parked limits for after v0.
+
+## 3. Recommendation
+
+### 3.1 Desired state on disk, units in `/run`
+
+- cix links its units into `/run/systemd/system`, on every distribution.
+- `/var/lib/cix-compose/<name>/active` names the generation that should
+  run. It is also a GC root. `cix down` removes it, so a composite an
+  operator stopped stays down after a reboot.
+- A new `cix activate --all` brings up every active generation, with no
+  build and no network. A oneshot `cix-boot.service` runs it at boot. It
+  also recreates what else lives in `/run`: network fragments and closed
+  roots.
+- The flake gets a `nixosModules.default` that installs cix and
+  `cix-boot.service`. This takes one NixOS switch; composites update
+  without one after that. Other distributions install the same unit file.
+
+### 3.2 Activation is a transaction
+
+- A host-wide lock covers `up`, `down`, `rollback` and `activate`.
+- cix owns a link when it points into a generation *of this composite*,
+  whichever one. That alone repairs P4.
+- What to restart follows from the units that are really linked, not from
+  the profile.
+- The profile and `active` move only after the new units are up. On a
+  failure cix puts the old links back, restarts what it had touched, and
+  exits non-zero.
+- `cix compose diff` compares with what is active.
+- `cix prune --keep N` drops older generations and their GC roots.
+
+### 3.3 Restart after a crash becomes the default (amends CIP-79)
+
+Every `SERVICE` gets `Restart=on-failure`, with or without a probe. An exit
+with status 0 stays down. Compose can tune it:
+
+```json
+"restart": { "delay": "3s", "burst": 5, "window": "15min" }
+```
+
+`"restart": false` turns it off. `LIVENESS` keeps its meaning: it detects a
+hang.
+
+### 3.4 `egress` outside a pod dials out and nothing else (amends D43)
+
+The service uses the host's network, so there is no NAT or extra hop.
+It may bind only its declared ports. Loopback is closed, except for a
+resolver that lives there. A transient unit on systemd 262 confirmed it: TCP
+out, UDP out and DNS work, binding a TCP port is refused, and loopback times
+out.
+
+- A service that needs a local service says so with `CLAIM loopback`. It
+  opens all of loopback for now; choosing single services is stage 3.
+- One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
+  libraries do that. Such a service has to declare a UDP port. The
+  diagnostic must say so.
+
+### 3.5 Limits are operator policy, in compose
+
+```json
+"limits": { "memory": "4G", "memoryHigh": "3G", "cpu": "200%",
+            "cpus": "1-2,9-10", "nice": 10, "files": 65536 }
+```
+
+They map one to one onto systemd and need no manifest field.
+
+### 3.6 Private `/dev/shm` by default
+
+Every service gets its own. Sharing goes through a declared edge or a shared
+directory, which a VM test showed to work for live shared memory.
+
+### 3.7 Stages
+
+1. **Trial**: 3.1 to 3.6. Each of P1 to P7 gets a VM assertion, on stock
+   NixOS without the mount trick, with a real reboot and with a NixOS switch
+   beside a running composite. The switch test also covers a host with
+   `users.mutableUsers = false`, where cix's static users and groups may
+   disappear; nobody has tried that yet.
+2. **Live services**: [blue-green](blue-green.md), a socket an operator group
+   may use, `cix ps` as JSON (version, since when, claims), and a latency
+   measurement of the sandbox. If one sandbox property costs measurable
+   latency, compose gets a visible opt-out for that property.
+3. **Shared hosts**: loopback per named service, and shared memory between
+   services that recognise each other by process id. In cix every service is
+   pid 1 to itself, so such a library probably breaks; this needs a test
+   first. Both get their own draft.
+
+Already there: secrets per service, a stop time limit (`stopTimeout`), and
+taking over an existing directory (`host:` with a static `identity`).
+
+## 4. Open questions
+
+1. **Restart by default?** Lean: yes. It reverses a CIP-79 choice, but a
+   service that stays down after one crash surprises everybody who comes
+   from docker compose.
+2. **Automatic return to the old version when `up` fails?** Lean: yes. The
+   alternative is to stop halfway and let the operator choose.
+3. **Loopback closed under `egress`?** Lean: yes. It is stricter than docker
+   and will surprise people once; the error can teach the claim.
+4. **Order against the epoch sweep and the rename.** Lean: this goes first.
+   The dogfood gate in [release-01-scope](release-01-scope.md) depends on
+   it. Unit names are then live on a host, so the `cix-*` or `composix-*`
+   choice in [naming-table](naming-table.md) is best made before the trial.
+
+## Changelog
+
+- 2027-01-01: drafted.

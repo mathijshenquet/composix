@@ -1,5 +1,31 @@
 # composix work log
 
+## 2027-01-01 (new orchestrator; host-lifecycle and blue-green drafts; review after five idle months)
+
+- **Two drafts**, `host-lifecycle` and `blue-green`: what cix needs to run
+  long-lived services on a NixOS host.
+- **Review at `0457cec0`**: fmt, clippy and source-size green. Workspace tests
+  on a NixOS host with systemd 262: 325 passed, 5 failed, 6 ignored. VM matrix
+  not run.
+  - Four failures are one product bug: `cix run --user` always fails on
+    systemd 262. That version reports `Unknown key 'X'`, which
+    `rejected_directives` (cix-run `capabilities.rs`) does not know. The probe
+    unit also always contains an invalid `ExecStart=yes`, so without a
+    recognised rejection the probe bails. It also writes `StartLimit*` under
+    `[Service]`, so `--user` units lose their start limit wrongly.
+  - The fifth is a test that assumes `/usr/bin:/bin` contains `id`, which is
+    false on NixOS (`cix-run/src/shell.rs`).
+  - A failed `cix up` blocks the retry and `rollback`: reproduced with
+    `.dev/probes/failed-activation.nix`, cause and fix in `host-lifecycle`.
+- **Repo icon** added at `.herdr/icon.svg`.
+- **Open with Mathijs**: the two new drafts; still open from August: 0.1 scope,
+  naming table (now pressing: unit names go live with the trial), k8s wave,
+  ribbon trio, tour read. **Open for agents**: the systemd 262 fix and the
+  NixOS test fix; the epoch sweep (waits for naming); `track/ocimport` has six
+  unmerged commits of a concluded experiment; the other seven remote track
+  branches are merged and can go; the GitHub Pages deploy was already failing
+  in August and its logs have expired.
+
 ## 2026-08-06 evening close (CIP-110 merged; the integration tail repaired; main fully green locally)
 
 - **fmtkey-impl (terra) landed in three rounds**, all merged: the
