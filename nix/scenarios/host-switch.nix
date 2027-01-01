@@ -12,7 +12,6 @@ scenario.nodeWith {
   specialisation.immutable.configuration = {
     environment.etc."cix-switch-marker".text = "immutable\n";
     users.mutableUsers = false;
-    users.users.root.hashedPassword = "!";
   };
 } ''
   env = "CIX_STATE_DIR=/var/lib/cix-index "
