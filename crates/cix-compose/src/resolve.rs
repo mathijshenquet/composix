@@ -398,6 +398,25 @@ impl TreeBuilder<'_> {
             None => {}
         }
         let loopback = declared_loopback || declaration.loopback == Some(true);
+        if declaration.handover.is_some() {
+            if spec.kind == ManifestKind::App {
+                bail!(
+                    "children.{path}.handover: {} is an APP, which runs to completion; handover is for a SERVICE that keeps running",
+                    declaration.item
+                );
+            }
+            if service.readiness.is_none() {
+                bail!(
+                    "children.{path}.handover: {} declares no READINESS, so nothing would say READY and no instance would ever take over",
+                    declaration.item
+                );
+            }
+            if let Some(listener) = service.listeners.keys().next() {
+                bail!(
+                    "children.{path}.handover: listener {listener:?} is a socket that systemd passes to one service, so two instances cannot share it; with handover the program binds its ports itself"
+                );
+            }
+        }
         self.services.insert(
             path.to_owned(),
             CheckedService {
@@ -1440,6 +1459,52 @@ mod tests {
         assert_eq!(
             checked.warnings,
             ["children.client.loopback: the item already declares CLAIM loopback, so this adds nothing"]
+        );
+    }
+
+    #[test]
+    fn handover_needs_a_service_that_says_ready_and_binds_its_own_ports() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = write_item(
+            directory.path(),
+            "ready",
+            &item_spec(
+                r#""start":["/nix/store/fake/bin/app"],"readiness":{"type":"notify","timeout":"30s"}"#,
+            ),
+        );
+        let checked = check_children(
+            &ready,
+            r#"{"alerts":{"item":"ready:v1","handover":{"within":"20s"}}}"#,
+        )
+        .unwrap();
+        assert!(checked.services["alerts"].declaration.handover.is_some());
+
+        let silent = write_item(
+            directory.path(),
+            "silent",
+            &item_spec(r#""start":["/nix/store/fake/bin/app"]"#),
+        );
+        let error = check_children(&silent, r#"{"alerts":{"item":"silent:v1","handover":{}}}"#)
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("declares no READINESS"), "{error}");
+
+        let listening = write_item(
+            directory.path(),
+            "listening",
+            &item_spec(
+                r#""start":["/nix/store/fake/bin/app"],"readiness":{"type":"notify","timeout":"30s"},"listeners":{"http":{"type":"stream"}}"#,
+            ),
+        );
+        let error = check_children(
+            &listening,
+            r#"{"alerts":{"item":"listening:v1","bind":{"http":"127.0.0.1:8080"},"handover":{}}}"#,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("children.alerts.handover: listener \"http\""),
+            "{error}"
         );
     }
 
