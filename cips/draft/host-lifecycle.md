@@ -90,8 +90,11 @@ out.
 - A service that needs a local service says so with `CLAIM loopback`. It
   opens all of loopback for now; choosing single services is stage 3.
 - One trap: an explicit UDP `bind` to port 0 is refused too, and some QUIC
-  libraries do that. Such a service has to declare a UDP port. The
-  diagnostic must say so.
+  libraries do that. Such a service has to declare a UDP port.
+- A refused bind must be visible in the journal, with the unit, the protocol
+  and the port. systemd logs nothing: the program only gets `EPERM`, and one
+  that merely probes an address then drops it in silence. How to report it
+  (probably a small BPF program beside systemd's own) is part of the build.
 
 ### 3.5 Limits are operator policy, in compose
 

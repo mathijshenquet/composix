@@ -46,8 +46,9 @@ Support it natively, with the service as the only one that decides.
    cix reads that file and never writes it, except at the very first start
    and when an operator asks.
 3. **`cix up` with a new version** starts the colour that is not active and
-   waits until `active` names it. The running one is not touched. Then the
-   deploy is done. The old one leaves by itself with status 0 and stays down.
+   waits until `active` names it. The running one is not touched. `within`
+   sets how long that may take; it has no upper limit, since catching up can
+   take many minutes. Then the deploy is done. The old one leaves by itself with status 0 and stays down.
 4. **When the time passes**, `cix up` exits non-zero and says which colour is
    active. It kills nothing, because the new one might be taking the lease at
    that moment. `cix handover abort api` asks the passive one to stop.
