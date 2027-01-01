@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use cix_run::{
     capabilities::HostCapabilities,
     closed_root::options_for_unit,
@@ -638,54 +638,59 @@ fn render_units(
                     .any(|claim| Path::new(&claim.destination) == path)
             });
         }
-        let compiled = compile_unit_for_host(
-            &checked_service.store_path,
-            &directory_segment(service_name),
-            &compiled_service,
-            &checked_service.config,
-            UnitMode::System,
-            &UnitCompileOptions {
-                naming: UnitNaming {
-                    unit: service_unit.clone(),
-                    slice: service_slice,
-                    target: target.clone(),
-                    directory_prefix: prefix.clone(),
+        // An instance of a service in a closed root has a closed root of its own, named
+        // after its own unit, so that the other can start or stop next to it.
+        let compile = |unit: &str| {
+            compile_unit_for_host(
+                &checked_service.store_path,
+                &directory_segment(service_name),
+                &compiled_service,
+                &checked_service.config,
+                UnitMode::System,
+                &UnitCompileOptions {
+                    naming: UnitNaming {
+                        unit: unit.to_owned(),
+                        slice: service_slice.clone(),
+                        target: target.clone(),
+                        directory_prefix: prefix.clone(),
+                    },
+                    extra_properties: extra_properties.clone(),
+                    unit_properties: Vec::new(),
+                    log_fields: vec![
+                        ("CIX_COMPOSITE".into(), composite.clone()),
+                        ("CIX_SERVICE".into(), service_name.clone()),
+                    ],
+                    probe_binary: None,
+                    restart: restart_policy(checked_service),
+                    resolver_source: network_namespace
+                        .is_none()
+                        .then(|| resolver_source.to_owned()),
+                    network_namespace: network_namespace.clone(),
+                    shm_group: checked_service.shm_group.as_ref().map(|group| {
+                        let (directory, ipc_namespace) = shm_paths(composite, group);
+                        ShmGroup {
+                            directory,
+                            ipc_namespace,
+                        }
+                    }),
+                    closed_root: closed_root
+                        .then(|| {
+                            let options = options_for_unit(unit, false)?;
+                            Ok::<_, anyhow::Error>(
+                                if checked_service.pod.is_some() && checked_service.egress {
+                                    options.with_resolver_source(resolver_source)
+                                } else {
+                                    options
+                                },
+                            )
+                        })
+                        .transpose()?,
                 },
-                extra_properties,
-                unit_properties: Vec::new(),
-                log_fields: vec![
-                    ("CIX_COMPOSITE".into(), composite.clone()),
-                    ("CIX_SERVICE".into(), service_name.clone()),
-                ],
-                probe_binary: None,
-                restart: restart_policy(checked_service),
-                resolver_source: network_namespace
-                    .is_none()
-                    .then(|| resolver_source.to_owned()),
-                network_namespace,
-                shm_group: checked_service.shm_group.as_ref().map(|group| {
-                    let (directory, ipc_namespace) = shm_paths(composite, group);
-                    ShmGroup {
-                        directory,
-                        ipc_namespace,
-                    }
-                }),
-                closed_root: closed_root
-                    .then(|| {
-                        let options = options_for_unit(&service_unit, false)?;
-                        Ok::<_, anyhow::Error>(
-                            if checked_service.pod.is_some() && checked_service.egress {
-                                options.with_resolver_source(resolver_source)
-                            } else {
-                                options
-                            },
-                        )
-                    })
-                    .transpose()?,
-            },
-            capabilities,
-        )
-        .with_context(|| format!("compiling children.{service_name}"))?;
+                capabilities,
+            )
+            .with_context(|| format!("compiling children.{service_name}"))
+        };
+        let compiled = compile(&service_unit)?;
         degradations.extend(
             compiled
                 .degradations
@@ -724,13 +729,19 @@ fn render_units(
         let text =
             add_unit_dependencies(&compiled.text, &target, &requires, &after, &unit_properties);
         if declaration.handover.is_some() {
-            if closed_root {
-                bail!(
-                    "children.{service_name}.handover: two instances of different versions need two closed roots, which cix does not make yet; leave out the closed root or handover"
-                );
-            }
             for instance in instances::INSTANCES {
                 let unit = instances::unit_name(&service_unit, instance);
+                let text = if closed_root {
+                    add_unit_dependencies(
+                        &compile(&unit)?.text,
+                        &target,
+                        &requires,
+                        &after,
+                        &unit_properties,
+                    )
+                } else {
+                    text.clone()
+                };
                 units.insert(
                     unit.clone(),
                     instances::render(
