@@ -2,6 +2,29 @@ use std::path::PathBuf;
 
 use crate::UpdateRequest;
 
+impl Command {
+    /// An instance hook runs inside a unit, as the user it names, so it opens no index
+    /// store and touches no scratch: `Err` gives back every other command.
+    pub fn hook(self) -> Result<anyhow::Result<()>, Self> {
+        match self {
+            Self::InstanceHook {
+                composite,
+                service,
+                instance,
+                event,
+                invocation,
+            } => Ok(crate::instances::hook(
+                &composite,
+                &service,
+                &instance,
+                &event,
+                invocation.as_deref(),
+            )),
+            other => Err(other),
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Validate or compare a compose.json without activation.
@@ -194,19 +217,10 @@ impl Command {
             ),
             Self::Rollback { name, stop_first } => crate::rollback(&name, stop_first),
             Self::Activate { names, all } => crate::activate(&names, all),
-            Self::InstanceHook {
-                composite,
-                service,
-                instance,
-                event,
-                invocation,
-            } => crate::instances::hook(
-                &composite,
-                &service,
-                &instance,
-                &event,
-                invocation.as_deref(),
-            ),
+            Self::InstanceHook { .. } => match self.hook() {
+                Ok(result) => result,
+                Err(_) => unreachable!("an instance hook"),
+            },
             Self::Prune { name, keep } => crate::prune(name.as_deref(), keep),
         }
     }

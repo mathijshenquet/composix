@@ -114,9 +114,16 @@ enum CredentialsCommand {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Command::Compose(command) => match command.hook() {
+            Ok(result) => return result,
+            Err(command) => Command::Compose(command),
+        },
+        command => command,
+    };
     cix_build::sweep_stale_scratch()?;
     let state_directory = cli.state_directory;
-    match cli.command {
+    match command {
         Command::Inspect(options) => inspect(&state_directory, options),
         Command::Logs(options) => cix_compose::logs(cix_compose::LogsOptions {
             target: options.target,
