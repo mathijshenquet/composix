@@ -1,17 +1,16 @@
 use std::process::{self, ExitStatus};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 
 use crate::capabilities::HostCapabilities;
 use crate::config::ResolvedConfig;
-use crate::degradation::{warn_degradations, without_properties, without_user_capability_controls};
+use crate::degradation::warn_degradations;
 use crate::manager::{
-    capability_failure, current_uid, namespace_failure, nonce, run_transient_foreground,
-    with_unit_diagnostics, ForegroundResult,
+    app_unit_options, current_uid, host_capabilities, nonce, run_transient_foreground,
 };
 use crate::shell::{resolve_program, resolve_shell, ShellSource};
-use crate::target::{resolve_service, InstallableResolver, ResolvedService};
-use crate::unit::{build_unit_with_options, UnitCompileOptions, UnitDefinition, UnitMode};
+use crate::target::{resolve_service, InstallableResolver};
+use crate::unit::{build_unit_with_options, UnitDefinition, UnitMode};
 
 pub struct DebugOptions {
     pub installable: String,
@@ -73,110 +72,32 @@ pub fn debug(options: DebugOptions, resolver: &dyn InstallableResolver) -> Resul
     } else {
         UnitMode::System
     };
-    let baseline = debug_definition(
-        &target.output,
-        &target.name,
-        &target.service,
-        &config,
-        mode,
-        argv.clone(),
-        &HostCapabilities::all_supported(),
-    )?;
-    let capabilities = if options.user {
-        HostCapabilities::probe_user_directives(&baseline.properties)?
-    } else {
-        HostCapabilities::all_supported()
+    let build = |mode: UnitMode, capabilities: &HostCapabilities| {
+        debug_definition(
+            &target.output,
+            &target.name,
+            &target.service,
+            &config,
+            mode,
+            argv.clone(),
+            capabilities,
+        )
     };
-    let definition = debug_definition(
-        &target.output,
-        &target.name,
-        &target.service,
-        &config,
-        mode,
-        argv.clone(),
-        &capabilities,
-    )?;
+    let baseline = build(mode, &HostCapabilities::all_supported())?;
+    let definition = build(mode, &host_capabilities(mode, &baseline.properties)?)?;
     warn_degradations(&definition.degradations);
-    if !options.user {
-        let name = debug_name(&target.name);
-        let result = run_attempt(name.clone(), false, &definition, interactive)?;
-        // A command that ran is never run again; only a failed setup is retried.
-        if result.status.success()
-            || result.main_started == Some(true)
-            || !namespace_failure(&anyhow!(
-                "debug unit {name} failed: {}",
-                result.stderr.trim()
-            ))
-        {
-            return finish(result.status);
-        }
-        eprintln!(
-            "warning: the system manager rejected PrivatePIDs isolation (debug unit {name} failed: {})",
-            result.stderr.trim()
-        );
-        eprintln!(
-            "warning: retrying without PrivatePIDs; this debug sandbox shares the host PID namespace (D36 degraded fallback)"
-        );
-        let fallback = without_properties(&definition, &["PrivatePIDs"]);
-        return finish(
-            run_attempt(debug_name(&target.name), false, &fallback, interactive)?.status,
-        );
-    }
-
-    let (status, error, started) =
-        failed_attempt(debug_name(&target.name), true, &definition, interactive)?;
-    if status.success() || started == Some(true) {
-        return finish(status);
-    }
-    if capability_failure(&error) {
-        eprintln!("warning: user manager rejected capability controls ({error:#})");
-        eprintln!(
-            "warning: retrying after dropping AmbientCapabilities, CapabilityBoundingSet, ProtectKernelModules, ProtectKernelLogs, and PrivateDevices"
-        );
-        let without_capabilities = without_user_capability_controls(&definition);
-        let (retry_status, retry_error, retry_started) = failed_attempt(
-            debug_name(&target.name),
-            true,
-            &without_capabilities,
-            interactive,
-        )?;
-        if retry_status.success() || retry_started == Some(true) {
-            return finish(retry_status);
-        }
-        if !namespace_failure(&retry_error) {
-            return finish(retry_status);
-        }
-        return run_degraded(&target, &config, argv, interactive, retry_error);
-    }
-    if namespace_failure(&error) {
-        return run_degraded(&target, &config, argv, interactive, error);
-    }
-    finish(status)
+    let settled = crate::preflight::settle(options.user, definition, &|| {
+        build(UnitMode::UserDegraded, &HostCapabilities::all_supported())
+    })?;
+    finish(run_transient_foreground(
+        &debug_name(&target.name),
+        options.user,
+        &settled.definition,
+        interactive,
+    )?)
 }
 
-fn run_degraded(
-    target: &ResolvedService,
-    config: &ResolvedConfig,
-    argv: Vec<String>,
-    interactive: bool,
-    error: anyhow::Error,
-) -> Result<()> {
-    eprintln!("warning: the user manager rejected mount-namespace sandboxing ({error:#})");
-    eprintln!(
-        "warning: retrying without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; this is the D13 degraded development path"
-    );
-    let degraded = debug_definition(
-        &target.output,
-        &target.name,
-        &target.service,
-        config,
-        UnitMode::UserDegraded,
-        argv,
-        &HostCapabilities::all_supported(),
-    )?;
-    finish(run_attempt(debug_name(&target.name), true, &degraded, interactive)?.status)
-}
-
+/// An app's unit around the debug command: it runs once and is never restarted.
 fn debug_definition(
     output: &std::path::Path,
     service_name: &str,
@@ -192,7 +113,7 @@ fn debug_definition(
         service,
         config,
         mode,
-        &UnitCompileOptions::cix_run(service_name),
+        &app_unit_options(service_name),
         capabilities,
     )?;
     definition.override_argv(argv);
@@ -201,30 +122,6 @@ fn debug_definition(
 
 fn debug_name(service: &str) -> String {
     format!("cix-debug-{service}-{}.service", nonce())
-}
-
-fn run_attempt(
-    name: String,
-    user: bool,
-    definition: &UnitDefinition,
-    interactive: bool,
-) -> Result<ForegroundResult> {
-    run_transient_foreground(&name, user, definition, interactive)
-}
-
-fn failed_attempt(
-    name: String,
-    user: bool,
-    definition: &UnitDefinition,
-    interactive: bool,
-) -> Result<(ExitStatus, anyhow::Error, Option<bool>)> {
-    let result = run_attempt(name.clone(), user, definition, interactive)?;
-    let error = with_unit_diagnostics(
-        anyhow!("debug unit {name} failed: {}", result.stderr.trim()),
-        &name,
-        user,
-    );
-    Ok((result.status, error, result.main_started))
 }
 
 fn finish(status: ExitStatus) -> Result<()> {
@@ -239,12 +136,11 @@ mod tests {
     use std::path::Path;
 
     use crate::spec::Spec;
-    use crate::unit::build_unit;
 
     use super::*;
 
     #[test]
-    fn debug_overrides_only_the_generated_entrypoint() {
+    fn debug_runs_an_app_unit_that_overrides_only_the_entrypoint() {
         let spec = Spec::from_slice(
             br#"{
                 "cixManifest": 0,
@@ -257,7 +153,16 @@ mod tests {
         let service = spec.select_service(None).unwrap().1;
         let config = ResolvedConfig::resolve_debug(service, &[]).unwrap();
         let output = Path::new("/nix/store/00000000000000000000000000000000-web");
-        let normal = build_unit(output, "web", service, &config, UnitMode::System).unwrap();
+        let normal = build_unit_with_options(
+            output,
+            "web",
+            service,
+            &config,
+            UnitMode::System,
+            &app_unit_options("web"),
+            &HostCapabilities::all_supported(),
+        )
+        .unwrap();
         let debug = debug_definition(
             output,
             "web",
@@ -270,6 +175,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(debug.properties, normal.properties);
+        assert!(
+            !debug
+                .properties
+                .iter()
+                .any(|(name, _)| name.starts_with("Restart")),
+            "a debug command never restarts: {:?}",
+            debug.properties
+        );
         assert_eq!(debug.environment, normal.environment);
         assert_eq!(
             debug.argv,

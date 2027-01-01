@@ -218,6 +218,28 @@ pub fn add_to_store(path: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// `bin/<program>` of a nixpkgs package, for a fixture that must run inside a sandbox, where only
+/// the store is visible.
+pub fn nixpkgs_program(package: &str, program: &str) -> Result<String> {
+    let output = Command::new("nix")
+        .args(["build", "--print-out-paths", "--no-link"])
+        .arg(format!("nixpkgs#{package}"))
+        .output()
+        .with_context(|| format!("failed to build nixpkgs#{package}"))?;
+    if !output.status.success() {
+        bail!(
+            "nix build nixpkgs#{package} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8(output.stdout)?
+        .lines()
+        .map(|path| Path::new(path).join("bin").join(program))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .with_context(|| format!("nixpkgs#{package} has no bin/{program}"))
+}
+
 pub fn wait_for(path: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

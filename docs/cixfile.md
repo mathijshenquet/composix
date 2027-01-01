@@ -584,10 +584,10 @@ wins over the item; `cix compose diff` reports an effective SHM change. Services
 share memory name one group in compose, `shm: {"group": "bus", "size": "256M"}`: they share
 both kinds, through one tmpfs and one IPC namespace that a holder unit keeps, and nothing else,
 not `/tmp`, the network or process ids. The group's `size` replaces the items' `SHM`, and
-members that give a size must agree. Under `cix run --user`, some user managers start the
-program and then fail the unit's cleanup when it has its own `/dev/shm`; cix tests for that
-before the run and, where it fails, drops the private tmpfs with a `warning: dropped` line, so
-the service shares the host's `/dev/shm`. `grants:` is reserved for the future explicit
+members that give a size must agree. Under `cix run --user`, some user managers fail a unit with
+its own `/dev/shm` or System V IPC in a process next to the program; cix finds that with a probe
+unit before the run and drops what fails with a `warning: dropped` line, so the service shares
+the host's. `grants:` is reserved for the future explicit
 compose-side loosening field; it is deliberately not accepted yet, so compose cannot silently
 widen device access.
 

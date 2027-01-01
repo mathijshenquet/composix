@@ -1,22 +1,4 @@
-use crate::unit::{UnitDefinition, UnitDegradation};
-
-pub(crate) fn without_properties(definition: &UnitDefinition, names: &[&str]) -> UnitDefinition {
-    let mut definition = definition.clone();
-    definition
-        .properties
-        .retain(|(name, _)| !names.contains(&name.as_str()));
-    definition.text = definition
-        .text
-        .lines()
-        .filter(|line| {
-            line.split_once('=')
-                .is_none_or(|(name, _)| !names.contains(&name))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    definition.text.push('\n');
-    definition
-}
+use crate::unit::UnitDegradation;
 
 /// The directive that one line of systemd output calls unknown. The wording differs per systemd version.
 pub(crate) fn unknown_directive(line: &str) -> Option<&str> {
@@ -56,19 +38,6 @@ pub(crate) fn warn_degradations(degradations: &[UnitDegradation]) {
             property => eprintln!("warning: dropped {property}: {}", degradation.reason),
         }
     }
-}
-
-pub(crate) fn without_user_capability_controls(definition: &UnitDefinition) -> UnitDefinition {
-    without_properties(
-        definition,
-        &[
-            "AmbientCapabilities",
-            "CapabilityBoundingSet",
-            "ProtectKernelModules",
-            "ProtectKernelLogs",
-            "PrivateDevices",
-        ],
-    )
 }
 
 #[cfg(test)]

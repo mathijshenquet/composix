@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -12,15 +12,10 @@ use anyhow::{bail, Context, Result};
 use crate::capabilities::HostCapabilities;
 use crate::closed_root::{options_for_unit, prepare};
 use crate::config::ResolvedConfig;
-use crate::degradation::{
-    unknown_assignment_names, warn_degradations, without_properties,
-    without_user_capability_controls,
-};
+use crate::degradation::warn_degradations;
 use crate::runtime::RunOptions;
 use crate::spec::Service;
-use crate::unit::{
-    build_unit, build_unit_with_options, UnitCompileOptions, UnitDefinition, UnitMode,
-};
+use crate::unit::{build_unit_with_options, UnitCompileOptions, UnitDefinition, UnitMode};
 
 const SIGINT: i32 = 2;
 const SIG_ERR: usize = usize::MAX;
@@ -34,18 +29,6 @@ pub struct StartedUnit {
     pub name: String,
     pub user: bool,
     pub degraded: bool,
-}
-
-pub(crate) struct ForegroundResult {
-    pub status: ExitStatus,
-    pub stderr: String,
-    /// Whether the unit's main process got past systemd's setup and ran; None under a pty,
-    /// where systemd-run prints no summary. A failed unit whose program ran must never be
-    /// retried: that would run the program twice.
-    pub main_started: Option<bool>,
-    /// The main process's own exit status, when it exited; systemd-run's status may instead
-    /// report a process that failed after it.
-    pub main_exit_code: Option<i32>,
 }
 
 pub(crate) fn start_scheduled_app(
@@ -166,181 +149,62 @@ fn start_service_with_options(
         prepare(&root)?;
         unit_options.closed_root = Some(root);
     }
-    if !user {
-        let capabilities = HostCapabilities::probe()?;
-        let definition = build_unit_with_options(
+    let mode = if user {
+        UnitMode::UserFull
+    } else {
+        UnitMode::System
+    };
+    let build = |mode, capabilities: &HostCapabilities| {
+        build_unit_with_options(
             output,
             service_name,
             service,
             config,
-            UnitMode::System,
+            mode,
             &unit_options,
-            &capabilities,
-        )?;
-        warn_degradations(&definition.degradations);
-        return match start_with_listeners(&name, false, output, config, &definition) {
-            Ok(()) => Ok(StartedUnit {
-                name,
-                user: false,
-                degraded: !definition.degradations.is_empty(),
-            }),
-            Err(error) => {
-                let error = with_unit_diagnostics(error, &name, false);
-                let _ = stop_service(&name, false);
-                private_pids_fallback(output, service_name, config, &definition, error)
-            }
-        };
-    }
-
-    let baseline = build_unit_with_options(
-        output,
-        service_name,
-        service,
-        config,
-        UnitMode::UserFull,
-        &unit_options,
-        &HostCapabilities::all_supported(),
-    )?;
-    let capabilities = user_capabilities(service, &baseline.properties)?;
-    let definition = build_unit_with_options(
-        output,
-        service_name,
-        service,
-        config,
-        UnitMode::UserFull,
-        &unit_options,
-        &capabilities,
-    )?;
+            capabilities,
+        )
+    };
+    let baseline = build(mode, &HostCapabilities::all_supported())?;
+    let capabilities = host_capabilities(mode, &baseline.properties)?;
+    let definition = build(mode, &capabilities)?;
     warn_degradations(&definition.degradations);
-    match start_with_listeners(&name, true, output, config, &definition) {
-        Ok(()) => Ok(StartedUnit {
-            name,
-            user: true,
-            degraded: !definition.degradations.is_empty(),
-        }),
-        Err(full_error) => {
-            let full_error = with_unit_diagnostics(full_error, &name, true);
-            let _ = stop_service(&name, true);
-
-            if capability_failure(&full_error) {
-                let capability_name = format!("cix-run-{service_name}-{}.service", nonce());
-                eprintln!("warning: user manager rejected capability controls ({full_error:#})");
-                eprintln!(
-                    "warning: retrying after dropping AmbientCapabilities, CapabilityBoundingSet, ProtectKernelModules, ProtectKernelLogs, and PrivateDevices"
-                );
-                let without_capabilities = without_user_capability_controls(&definition);
-                match start_with_listeners(
-                    &capability_name,
-                    true,
-                    output,
-                    config,
-                    &without_capabilities,
-                ) {
-                    Ok(()) => {
-                        return Ok(StartedUnit {
-                            name: capability_name,
-                            user: true,
-                            degraded: true,
-                        });
-                    }
-                    Err(error) => {
-                        let error = with_unit_diagnostics(error, &capability_name, true);
-                        let _ = stop_service(&capability_name, true);
-                        return namespace_fallback(
-                            output,
-                            service_name,
-                            service,
-                            config,
-                            &without_capabilities,
-                            error,
-                        );
-                    }
-                }
-            }
-
-            namespace_fallback(
-                output,
-                service_name,
-                service,
-                config,
-                &definition,
-                full_error,
-            )
-        }
-    }
-}
-
-fn namespace_fallback(
-    output: &Path,
-    service_name: &str,
-    service: &Service,
-    config: &ResolvedConfig,
-    definition: &UnitDefinition,
-    error: anyhow::Error,
-) -> Result<StartedUnit> {
-    let rejected = unknown_assignment_names(&format!("{error:#}"));
-    if !rejected.is_empty() {
-        let fallback_name = format!("cix-run-{service_name}-{}.service", nonce());
-        for property in &rejected {
-            eprintln!(
-                "warning: dropped {property} after user-manager runtime rejection; systemd-analyze verify did not report it"
-            );
-        }
-        let names = rejected.iter().map(String::as_str).collect::<Vec<_>>();
-        let fallback = without_properties(definition, &names);
-        start_with_listeners(&fallback_name, true, output, config, &fallback)?;
-        return Ok(StartedUnit {
-            name: fallback_name,
-            user: true,
-            degraded: true,
-        });
-    }
-    if !namespace_failure(&error) {
+    let compiled_degraded = !definition.degradations.is_empty();
+    let settled = crate::preflight::settle(user, definition, &|| {
+        build(UnitMode::UserDegraded, &HostCapabilities::all_supported())
+    })?;
+    // The one start: a failure is reported, never retried, and the unit is stopped so its
+    // restart policy does not start the program again behind cix's back.
+    if let Err(error) = start_with_listeners(&name, user, output, config, &settled.definition) {
+        let error = with_unit_diagnostics(error, &name, user);
+        let _ = stop_service(&name, user);
         return Err(error);
     }
-    let fallback_name = format!("cix-run-{service_name}-{}.service", nonce());
-    eprintln!("warning: the user manager rejected mount-namespace sandboxing ({error:#})");
-    eprintln!(
-        "warning: retrying without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; managed *Directory persistence remains, but declared app paths will not be remapped"
-    );
-    let degraded = build_unit(
-        output,
-        service_name,
-        service,
-        config,
-        UnitMode::UserDegraded,
-    )?;
-    warn_degradations(&degraded.degradations);
-    start_with_listeners(&fallback_name, true, output, config, &degraded)?;
     Ok(StartedUnit {
-        name: fallback_name,
-        user: true,
-        degraded: true,
+        name,
+        user,
+        degraded: compiled_degraded || settled.degraded,
     })
 }
 
-fn private_pids_fallback(
-    output: &Path,
-    service_name: &str,
-    config: &ResolvedConfig,
-    definition: &UnitDefinition,
-    error: anyhow::Error,
-) -> Result<StartedUnit> {
-    if !namespace_failure(&error) {
-        return Err(error);
+/// The options of an app's unit: it runs to completion, is never restarted, and resolves names
+/// through the uplink resolver.
+pub(crate) fn app_unit_options(service_name: &str) -> UnitCompileOptions {
+    let mut options = UnitCompileOptions::cix_run_app(service_name);
+    options.resolver_source = Some(crate::network::uplink_resolver_source());
+    options
+}
+
+/// What the manager of `mode` can apply to a unit with `properties`.
+pub(crate) fn host_capabilities(
+    mode: UnitMode,
+    properties: &[(String, String)],
+) -> Result<HostCapabilities> {
+    match mode {
+        UnitMode::UserFull => HostCapabilities::probe_user_directives(properties),
+        UnitMode::System => HostCapabilities::probe(),
+        UnitMode::UserDegraded => Ok(HostCapabilities::all_supported()),
     }
-    let fallback_name = format!("cix-run-{service_name}-{}.service", nonce());
-    eprintln!("warning: the system manager rejected PrivatePIDs isolation ({error:#})");
-    eprintln!(
-        "warning: retrying without PrivatePIDs; this service shares the host PID namespace (D36 degraded fallback)"
-    );
-    let fallback = without_properties(definition, &["PrivatePIDs"]);
-    start_with_listeners(&fallback_name, false, output, config, &fallback)?;
-    Ok(StartedUnit {
-        name: fallback_name,
-        user: false,
-        degraded: true,
-    })
 }
 
 /// The unit of an app, which runs to completion and is never restarted.
@@ -353,43 +217,25 @@ pub(crate) fn build_app_unit(
     closed_root: bool,
     unit_name: &str,
 ) -> Result<UnitDefinition> {
-    let mut options = UnitCompileOptions::cix_run_app(service_name);
-    options.resolver_source = Some(crate::network::uplink_resolver_source());
+    let mut options = app_unit_options(service_name);
     if closed_root {
         let root = options_for_unit(unit_name, mode != UnitMode::System)?;
         prepare(&root)?;
         options.closed_root = Some(root);
     }
-    let baseline = build_unit_with_options(
-        output,
-        service_name,
-        service,
-        config,
-        mode,
-        &options,
-        &HostCapabilities::all_supported(),
-    )?;
-    let capabilities = match mode {
-        UnitMode::UserFull => user_capabilities(service, &baseline.properties)?,
-        UnitMode::System => HostCapabilities::probe()?,
-        UnitMode::UserDegraded => HostCapabilities::all_supported(),
+    let build = |capabilities: &HostCapabilities| {
+        build_unit_with_options(
+            output,
+            service_name,
+            service,
+            config,
+            mode,
+            &options,
+            capabilities,
+        )
     };
-    build_unit_with_options(
-        output,
-        service_name,
-        service,
-        config,
-        mode,
-        &options,
-        &capabilities,
-    )
-}
-
-fn user_capabilities(
-    _service: &Service,
-    properties: &[(String, String)],
-) -> Result<HostCapabilities> {
-    HostCapabilities::probe_user_directives(properties)
+    let baseline = build(&HostCapabilities::all_supported())?;
+    build(&host_capabilities(mode, &baseline.properties)?)
 }
 
 pub fn stop_service(name: &str, user: bool) -> Result<()> {
@@ -573,7 +419,7 @@ fn gc_root_cleanup_line(rm: &Path, link: &Path) -> Result<String> {
     Ok(format!("+{rm} -f {link}"))
 }
 
-fn find_path_program(name: &str, store_only: bool) -> Result<PathBuf> {
+pub(crate) fn find_path_program(name: &str, store_only: bool) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").context("PATH is not set")?;
     find_path_program_in(
         name,
@@ -605,7 +451,7 @@ pub(crate) fn find_path_program_in(
         Some(prefix) => format!(" in {}", prefix.display()),
         None => String::new(),
     };
-    bail!("could not find {name}{location} on PATH for GC-root cleanup")
+    bail!("could not find {name}{location} on PATH")
 }
 
 fn remove_gc_root(link: Option<&PathBuf>) {
@@ -870,7 +716,7 @@ pub(crate) fn run_transient_foreground(
     user: bool,
     definition: &UnitDefinition,
     interactive: bool,
-) -> Result<ForegroundResult> {
+) -> Result<ExitStatus> {
     run_transient_foreground_with_type(name, user, definition, interactive, "exec")
 }
 
@@ -879,7 +725,7 @@ pub(crate) fn run_transient_app(
     user: bool,
     output: &Path,
     definition: &UnitDefinition,
-) -> Result<ForegroundResult> {
+) -> Result<ExitStatus> {
     let definition = with_log_unit_name(definition, name);
     let (definition, gc_root) = definition_with_gc_root(name, user, output, &definition)?;
     let result = run_transient_foreground_with_type(name, user, &definition, false, "oneshot");
@@ -893,23 +739,34 @@ fn run_transient_foreground_with_type(
     definition: &UnitDefinition,
     interactive: bool,
     service_type: &str,
-) -> Result<ForegroundResult> {
+) -> Result<ExitStatus> {
+    let mut command = transient_command(name, user, definition)?;
+    command
+        .arg("--quiet")
+        .arg("--collect")
+        .arg("--wait")
+        .arg(if interactive { "--pty" } else { "--pipe" })
+        .arg(format!("--service-type={service_type}"));
+    for (name, value) in &definition.environment {
+        command.arg(format!("--setenv={name}={value}"));
+    }
+    command.arg("--").args(&definition.argv);
+    command
+        .status()
+        .with_context(|| format!("failed to invoke systemd-run for {name}"))
+}
+
+/// systemd-run with the unit's name and properties; the caller adds its mode and the command.
+pub(crate) fn transient_command(
+    name: &str,
+    user: bool,
+    definition: &UnitDefinition,
+) -> Result<Command> {
     let mut command = Command::new("systemd-run");
     if user {
         command.arg("--user");
     }
-    // Under --pipe, systemd-run's summary says whether the main process ran; a pty gets
-    // none, so it stays quiet there.
-    if interactive {
-        command.arg("--quiet");
-    }
-    command
-        .arg("--collect")
-        .arg("--wait")
-        .arg(if interactive { "--pty" } else { "--pipe" })
-        .arg(format!("--service-type={service_type}"))
-        .arg(format!("--unit={name}"));
-
+    command.arg(format!("--unit={name}"));
     for (property, value) in &definition.properties {
         let value = if user && property == "BindPaths" {
             expand_user_directory_specifiers(value)?
@@ -926,93 +783,7 @@ fn run_transient_foreground_with_type(
             }
         }
     }
-    for (name, value) in &definition.environment {
-        command.arg(format!("--setenv={name}={value}"));
-    }
-    command.arg("--").args(&definition.argv);
-    command.stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed to invoke systemd-run for {name}"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("failed to capture systemd-run diagnostics")?;
-    let diagnostics = thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut summary = Vec::new();
-        let mut first = true;
-        let mut stderr = BufReader::new(stderr);
-        loop {
-            let mut line = Vec::new();
-            match stderr.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let text = String::from_utf8_lossy(&line);
-                    let text = text.trim();
-                    let banner =
-                        std::mem::take(&mut first) && text.starts_with("Running as unit: ");
-                    if !summary.is_empty() || text.starts_with("Finished with result: ") {
-                        summary.extend_from_slice(&line);
-                    } else if !banner {
-                        if should_stream_systemd_diagnostic(&line) {
-                            let _ = std::io::stderr().write_all(&line);
-                        }
-                        captured.extend_from_slice(&line);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        (captured, summary)
-    });
-    let status = child
-        .wait()
-        .with_context(|| format!("failed to wait for systemd-run for {name}"))?;
-    let (stderr, summary) = diagnostics
-        .join()
-        .map_err(|_| anyhow::anyhow!("systemd-run diagnostics thread panicked"))?;
-    let summary = String::from_utf8_lossy(&summary);
-    let (main_started, main_exit_code) = main_termination(&summary);
-    Ok(ForegroundResult {
-        status,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        main_started: (!interactive).then_some(main_started),
-        main_exit_code,
-    })
-}
-
-/// Reads systemd-run's summary: whether the main process ran, and its exit status if it
-/// exited. Statuses 200 to 245 are systemd's own (systemd.exec(5), up to EXIT_BPF): the main
-/// process failed in a setup step such as NAMESPACE, before the program ran. No summary means
-/// the unit never started.
-pub(crate) fn main_termination(summary: &str) -> (bool, Option<i32>) {
-    let Some(termination) = summary
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Main processes terminated with: "))
-    else {
-        return (false, None);
-    };
-    let exit_code = termination
-        .contains("code=exited")
-        .then(|| termination.split_once("status="))
-        .flatten()
-        .and_then(|(_, status)| {
-            status
-                .split(|character: char| !character.is_ascii_digit())
-                .next()?
-                .parse::<i32>()
-                .ok()
-        });
-    let setup_failure = exit_code.is_some_and(|status| (200..=245).contains(&status));
-    (!setup_failure, exit_code)
-}
-
-fn should_stream_systemd_diagnostic(line: &[u8]) -> bool {
-    let line = String::from_utf8_lossy(line);
-    line.trim_end_matches(['\r', '\n'])
-        .strip_prefix("Unknown assignment: ")
-        .is_none_or(|property| property.is_empty())
+    Ok(command)
 }
 
 fn expand_user_directory_specifiers(value: &str) -> Result<String> {
@@ -1152,26 +923,6 @@ pub(crate) fn nonce() -> String {
     format!("{nanos:016x}{:08x}", std::process::id())
 }
 
-pub(crate) fn namespace_failure(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}").to_ascii_lowercase();
-    [
-        "namespace",
-        "privateusers",
-        "bindpaths",
-        "invalid argument",
-        "unknown assignment",
-        "not supported",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-}
-
-pub(crate) fn capability_failure(error: &anyhow::Error) -> bool {
-    format!("{error:#}")
-        .to_ascii_lowercase()
-        .contains("capabilit")
-}
-
 pub(crate) fn with_unit_diagnostics(error: anyhow::Error, name: &str, user: bool) -> anyhow::Error {
     match unit_diagnostics(name, user) {
         Ok(diagnostics) if !diagnostics.is_empty() => {
@@ -1221,61 +972,9 @@ mod tests {
     use crate::target::split_single_hash;
 
     #[test]
-    fn the_summary_tells_a_program_that_ran_from_a_failed_setup() {
-        let ran = "Failed to set up mount namespacing: Operation not supported\n          Finished with result: exit-code\nMain processes terminated with: code=exited, status=0/SUCCESS\n               Service runtime: 97ms\n";
-        assert_eq!(main_termination(ran), (true, Some(0)));
-        let setup = "          Finished with result: exit-code\nMain processes terminated with: code=exited, status=226/NAMESPACE\n";
-        assert_eq!(main_termination(setup), (false, Some(226)));
-        let failed = "          Finished with result: exit-code\nMain processes terminated with: code=exited, status=23\n";
-        assert_eq!(main_termination(failed), (true, Some(23)));
-        let killed = "          Finished with result: signal\nMain processes terminated with: code=killed, status=9/KILL\n";
-        assert_eq!(main_termination(killed), (true, None));
-        assert_eq!(main_termination(""), (false, None));
-    }
-
-    #[test]
     fn splits_store_and_double_hash_service_selectors() {
         assert_eq!(split_single_hash(".#package"), Some((".", "package")));
         assert!(split_single_hash("github:owner/repo#package#web").is_none());
-    }
-
-    #[test]
-    fn identifies_namespace_failures_only() {
-        assert!(namespace_failure(&anyhow::anyhow!(
-            "Failed at step NAMESPACE: Operation not permitted"
-        )));
-        assert!(namespace_failure(&anyhow::anyhow!(
-            "PrivatePIDs is not supported"
-        )));
-        assert!(!namespace_failure(&anyhow::anyhow!(
-            "executable was not found"
-        )));
-        assert!(capability_failure(&anyhow::anyhow!(
-            "Failed at step CAPABILITIES"
-        )));
-    }
-
-    #[test]
-    fn synchronous_user_capability_fallback_drops_private_devices() {
-        let definition = UnitDefinition {
-            name: "cix-run-web.service".into(),
-            target: "cix-run.target".into(),
-            text: "[Service]\nPrivateDevices=yes\nCapabilityBoundingSet=\n".into(),
-            properties: vec![
-                ("PrivateDevices".into(), "yes".into()),
-                ("CapabilityBoundingSet".into(), String::new()),
-            ],
-            environment: Vec::new(),
-            argv: Vec::new(),
-            degradations: Vec::new(),
-        };
-
-        let fallback = without_user_capability_controls(&definition);
-        assert!(!fallback.text.contains("PrivateDevices="));
-        assert!(!fallback
-            .properties
-            .iter()
-            .any(|(name, _)| name == "PrivateDevices"));
     }
 
     #[test]
@@ -1302,18 +1001,6 @@ mod tests {
             .unwrap(),
             "+/usr/bin/rm -f /run/user/1001/cix/gcroots/cix-run-faithful.service.root"
         );
-    }
-
-    #[test]
-    fn captures_old_systemd_unknown_property_diagnostics_without_streaming_them() {
-        assert!(!should_stream_systemd_diagnostic(
-            b"Unknown assignment: PrivatePIDs=yes\n"
-        ));
-        assert!(!should_stream_systemd_diagnostic(
-            b"Unknown assignment: PrivatePIDs=yes\r\n"
-        ));
-        assert!(should_stream_systemd_diagnostic(b"Failed to start unit\n"));
-        assert!(should_stream_systemd_diagnostic(b"Unknown assignment: \n"));
     }
 
     #[test]

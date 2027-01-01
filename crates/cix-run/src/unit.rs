@@ -260,6 +260,7 @@ pub fn compile_unit_for_host(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_unit(
     output: &Path,
     service_name: &str,
@@ -685,38 +686,6 @@ fn apply_host_capabilities(
                 property: "PrivatePIDs=yes".into(),
                 reason: reason.into(),
             });
-        }
-    }
-
-    if mode == UnitMode::UserFull
-        && properties
-            .iter()
-            .any(|(name, value)| name == "PrivateDevices" && value == "yes")
-    {
-        if let Some(reason) = capabilities.user_private_devices.unsupported_reason() {
-            properties.retain(|(name, _)| name != "PrivateDevices");
-            degradations.push(UnitDegradation {
-                property: "PrivateDevices=yes".into(),
-                reason: reason.into(),
-            });
-        }
-    }
-
-    if mode == UnitMode::UserFull {
-        if let Some(reason) = capabilities.user_private_shm.unsupported_reason() {
-            let private_shm = |name: &str, value: &str| {
-                name == "TemporaryFileSystem" && value.starts_with("/dev/shm:")
-            };
-            for (name, value) in properties
-                .iter()
-                .filter(|(name, value)| private_shm(name, value))
-            {
-                degradations.push(UnitDegradation {
-                    property: format!("{name}={value}"),
-                    reason: reason.into(),
-                });
-            }
-            properties.retain(|(name, value)| !private_shm(name, value));
         }
     }
 

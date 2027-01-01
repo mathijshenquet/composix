@@ -543,7 +543,7 @@ fn normalize(raw: &str, base: &Path) -> String {
     // permissive kernels (unrestricted userns) the manager accepts everything and the pair
     // never appears at all. Presence is host-specific, so the pair is removed entirely.
     let degraded_fallback = Regex::new(
-        r"(?ms)^warning: (?:the )?user manager rejected .*?^warning: retrying [^\n]*\n?",
+        r"(?ms)^warning: (?:the )?user manager rejected .*?^warning: (?:retrying|running) [^\n]*\n?",
     )
     .expect("valid degraded fallback regex");
     // CIP-97's granular degradation emits one `warning: dropped X: …` line per
@@ -1160,6 +1160,7 @@ fn normalize_swallows_every_host_specific_degraded_fallback_detail() {
     let namespace = "warning: the user manager rejected mount-namespace sandboxing (Operation not supported\ncaused by: host policy)\nwarning: retrying without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; managed *Directory persistence remains";
     let capability = "warning: user manager rejected capability controls (Failed to set capabilities)\nwarning: retrying after dropping AmbientCapabilities, CapabilityBoundingSet, ProtectKernelModules, and ProtectKernelLogs";
     let private_devices = "warning: user manager rejected PrivateDevices isolation (Operation not permitted)\nwarning: retrying without PrivateDevices; this --user service can access the host device namespace (D13 degraded fallback)";
+    let probed = "warning: the user manager rejected mount-namespace sandboxing (Failed to set up mount namespacing\ncaused by: host policy)\nwarning: running without PrivateUsers, PrivatePIDs, ProtectSystem, ProtectHome, PrivateTmp, and BindPaths; this is the D13 degraded development path";
     let old_systemd = "Unknown assignment: PrivatePIDs=yes\nwarning: the user manager rejected mount-namespace sandboxing (Operation not supported)\nwarning: retrying without PrivateUsers";
     let granular = "warning: dropped PrivatePIDs=yes: user manager rejected PrivatePIDs= (systemd-analyze --user verify: Unknown key name 'PrivatePIDs' in section 'Service', ignoring.); this service shares the host PID namespace (D36 degraded fallback)\nwarning: dropped StartLimitIntervalSec=5min: user manager rejected StartLimitIntervalSec= (systemd-analyze --user verify: Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring.)";
     // Presence of the pair is itself host-specific (permissive kernels emit nothing), so
@@ -1168,6 +1169,7 @@ fn normalize_swallows_every_host_specific_degraded_fallback_detail() {
     assert_eq!(normalize(capability, base), "");
     assert_eq!(normalize(private_devices, base), "");
     assert_eq!(normalize(old_systemd, base), "");
+    assert_eq!(normalize(probed, base), "");
     assert_eq!(normalize(granular, base), "");
 }
 
