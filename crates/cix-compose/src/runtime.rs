@@ -462,6 +462,11 @@ pub fn rollback(name: &str, stop_first: bool) -> Result<()> {
     let layout = Layout::system();
     activation::complete(&layout, name)?;
     let aborted = activation::abort(&layout, &host, name)?;
+    if aborted.is_none() {
+        // A READY between the complete above and the abort finished the handover: the
+        // rollback goes back from the version it committed.
+        activation::complete(&layout, name)?;
+    }
     activation::stop_leaving(&host, name)?;
     let mut history = host::history(name)?;
     let index = host::rollback_target(&history).with_context(|| match history.last() {

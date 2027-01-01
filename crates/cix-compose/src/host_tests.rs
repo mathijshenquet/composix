@@ -330,3 +330,45 @@ fn an_up_whose_commit_fails_stays_at_active() {
         one.join("units/cix-w-x.service")
     );
 }
+
+#[test]
+#[ignore = "a host test: scripts/host-tests.sh"]
+fn a_rollback_that_meets_ready_goes_back_one_version() {
+    reset();
+    let (one, two, three) = three();
+    active(&two, &[&one, &two]);
+    linked(&two, &[BLUE]);
+    linked(&three, &[GREEN]);
+    running(&[("blue", true), ("green", false)]);
+    instances::write_record(
+        COMPOSITE,
+        SERVICE,
+        &place("blue", Some("green"), &[("blue", &two), ("green", &three)]),
+    )
+    .unwrap();
+    journal(&[&two, &three], Some((&three, &[&one, &two, &three])));
+    // The rollback finds the record under this lock, and READY comes meanwhile.
+    let service = instances::lock(COMPOSITE, SERVICE).unwrap();
+    let rollback = std::thread::spawn(|| crate::runtime::rollback(COMPOSITE, false));
+    std::thread::sleep(Duration::from_secs(1));
+    let mut flipped = record();
+    flipped.target = "green".into();
+    flipped.candidate = None;
+    instances::write_record(COMPOSITE, SERVICE, &flipped).unwrap();
+    running(&[("blue", true), ("green", true)]);
+    drop(service);
+    let responder = std::thread::spawn(|| {
+        for _ in 0..50 {
+            if record().candidate.as_deref() == Some("blue") {
+                say_ready("blue");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let result = rollback.join().unwrap();
+    responder.join().unwrap();
+    assert_eq!(record().generation["blue"], two, "{result:?}");
+    result.unwrap();
+    assert_eq!(host::active_generation(COMPOSITE).unwrap(), Some(two));
+}
