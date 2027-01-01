@@ -1,0 +1,671 @@
+//! Services with `handover` run as two instances, `blue` and `green`, of which one is the
+//! target (CIP-116). This module renders their units and keeps their record; the hooks in
+//! those units and `cix up` are the only writers of it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    generation::{Manifest, UnitKind},
+    host::{self, Lock},
+    unit_path,
+};
+
+pub(crate) const INSTANCES: [&str; 2] = ["blue", "green"];
+
+/// Where the condition hook writes `CIX_ROLE` for the start it allowed.
+pub(crate) fn env_file(composite: &str, service: &str, instance: &str) -> PathBuf {
+    directory(composite).join(format!("{}@{instance}.env", unit_path(service)))
+}
+
+/// The directory in `/run` with what the hooks know about the instances of `composite`.
+pub(crate) fn directory(composite: &str) -> PathBuf {
+    Path::new("/run/cix-compose")
+        .join(composite)
+        .join("instances")
+}
+
+/// The command line of the hooks, without the event.
+pub(crate) fn hook_command(composite: &str, service: &str, instance: &str) -> Result<Vec<String>> {
+    let binary = match std::env::var_os("CIX_RUNTIME_HELPER") {
+        Some(binary) => PathBuf::from(binary),
+        None => std::env::current_exe().context("finding the cix binary for the instance hooks")?,
+    };
+    Ok(vec![
+        binary.display().to_string(),
+        "instance-hook".into(),
+        composite.into(),
+        service.into(),
+        instance.into(),
+    ])
+}
+
+/// `cix-<composite>-<service>@<instance>.service`, from the unit name the service would have
+/// without `handover`.
+pub(crate) fn unit_name(service_unit: &str, instance: &str) -> String {
+    let base = service_unit
+        .strip_suffix(".service")
+        .expect("a service unit name");
+    format!("{base}@{instance}.service")
+}
+
+/// The unit text of `instance`, from the text the service would have without `handover`.
+///
+/// Both instances share what belongs to the service: identity, secrets, durable
+/// directories. Each has its own runtime directory, restarts always (the hooks decide
+/// whether it may start at all), and has no start timeout, since one could hit the moment
+/// at which it takes the lease.
+pub(crate) fn render(
+    service_text: &str,
+    runtime_base: &str,
+    env_file: &Path,
+    hook: &[String],
+    instance: &str,
+) -> String {
+    let own_base = format!("{runtime_base}@{instance}");
+    // A dynamic user is named after its unit unless User= names it, and the
+    // instances must be one user to share their state and their lease.
+    let shared_user = service_text.lines().any(|line| line == "DynamicUser=yes")
+        && !service_text.lines().any(|line| line.starts_with("User="));
+    let mut output = String::new();
+    let mut section = "";
+    for line in service_text.lines() {
+        if line.starts_with('[') {
+            if section == "[Service]" {
+                push_instance_properties(&mut output, env_file, hook, instance);
+            }
+            section = line;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let line = match (section, key) {
+            ("[Unit]", "Description") => format!("{line} ({instance})"),
+            ("[Unit]", "StartLimitIntervalSec" | "StartLimitBurst") => continue,
+            ("[Service]", "Restart" | "TimeoutStartSec") => continue,
+            ("[Service]", "DynamicUser") if shared_user => format!("{line}\nUser={runtime_base}"),
+            ("[Service]", "RuntimeDirectory") => format!(
+                "RuntimeDirectory={}",
+                value
+                    .split(' ')
+                    .map(|path| rebase(path, runtime_base, &own_base))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            ("[Service]", "BindPaths") => format!(
+                "BindPaths={}",
+                value
+                    .strip_prefix("/run/")
+                    .map(|rest| format!("/run/{}", rebase(rest, runtime_base, &own_base)))
+                    .unwrap_or_else(|| value.to_owned())
+            ),
+            _ => line.to_owned(),
+        };
+        output.push_str(&line);
+        output.push('\n');
+        if line == "[Unit]" {
+            output.push_str("StartLimitIntervalSec=0\n");
+        }
+    }
+    if section == "[Service]" {
+        push_instance_properties(&mut output, env_file, hook, instance);
+    }
+    output
+}
+
+fn rebase(path: &str, base: &str, own_base: &str) -> String {
+    match path.strip_prefix(base) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{own_base}{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+fn push_instance_properties(output: &mut String, env_file: &Path, hook: &[String], instance: &str) {
+    let hook = |event: &str| {
+        hook.iter()
+            .map(String::as_str)
+            .chain([event])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    output.push_str(&format!(
+        "Restart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE={instance}\nEnvironmentFile=-{}\nExecCondition=+{}\nExecStartPost=-+{}\nExecStopPost=-+{}\n",
+        env_file.display(),
+        hook("condition"),
+        hook("ready"),
+        hook("stopped"),
+    ));
+}
+
+/// One place of a service: the target, at most one candidate, and the generation each
+/// instance was started from. cix keeps it, and nobody else writes it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Place {
+    pub(crate) target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate: Option<String>,
+    pub(crate) generation: BTreeMap<String, PathBuf>,
+}
+
+impl Place {
+    pub(crate) fn other(instance: &str) -> &'static str {
+        if instance == "blue" {
+            "green"
+        } else {
+            "blue"
+        }
+    }
+}
+
+/// The only place the first version has (CIP-116 §3.2).
+const MAIN: &str = "main";
+
+/// What the hooks know of one instance's current run: it passed its condition, and
+/// whether it said `READY` since.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Run {
+    pub(crate) invocation: String,
+    pub(crate) ready: bool,
+}
+
+/// The services of `manifest` that have `handover`, with their two instance units.
+pub(crate) fn services(manifest: &Manifest) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut services: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (unit, entry) in &manifest.units {
+        if entry.kind == UnitKind::Instance {
+            let service = entry
+                .service
+                .clone()
+                .expect("an instance names its service");
+            let instance = unit
+                .rsplit_once('@')
+                .and_then(|(_, rest)| rest.strip_suffix(".service"))
+                .expect("an instance unit name");
+            services
+                .entry(service)
+                .or_default()
+                .insert(instance.to_owned(), unit.clone());
+        }
+    }
+    services
+}
+
+fn record_directory(composite: &str) -> PathBuf {
+    host::composite_directory(composite).join("instances")
+}
+
+fn record_path(composite: &str, service: &str) -> PathBuf {
+    record_directory(composite).join(format!("{}.json", unit_path(service)))
+}
+
+/// The lock of a service's record and runs. Never held while waiting for a job.
+pub(crate) fn lock(composite: &str, service: &str) -> Result<Lock> {
+    Lock::service(
+        &directory(composite),
+        &format!("{}.lock", unit_path(service)),
+    )
+}
+
+pub(crate) fn read_record(composite: &str, service: &str) -> Result<Option<Place>> {
+    let path = record_path(composite, service);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut places: BTreeMap<String, Place> = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "{} is not a record of instances; cix writes it, so restore it or remove it to start again from blue",
+            path.display()
+        )
+    })?;
+    let place = places
+        .remove(MAIN)
+        .with_context(|| format!("{} has no place {MAIN:?}", path.display()))?;
+    if !INSTANCES.contains(&place.target.as_str())
+        || place
+            .candidate
+            .as_deref()
+            .is_some_and(|candidate| candidate == place.target || !INSTANCES.contains(&candidate))
+        || !place.generation.contains_key(&place.target)
+    {
+        bail!("{} names instances that cannot be", path.display());
+    }
+    Ok(Some(place))
+}
+
+/// Replaces the record whole and flushes it before it returns.
+pub(crate) fn write_record(composite: &str, service: &str, place: &Place) -> Result<()> {
+    let record = BTreeMap::from([(MAIN, place)]);
+    host::write_durably(
+        &record_path(composite, service),
+        &serde_json::to_vec_pretty(&record)?,
+    )
+}
+
+/// Every record of `composite`, by service.
+pub(crate) fn records(composite: &str) -> Result<BTreeMap<String, Place>> {
+    let directory = record_directory(composite);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", directory.display()))
+        }
+    };
+    let mut records = BTreeMap::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let service = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("a record file name")?
+            .to_owned();
+        records.insert(
+            service.clone(),
+            read_record(composite, &service)?.context("a record that was just listed")?,
+        );
+    }
+    Ok(records)
+}
+
+pub(crate) fn forget(composite: &str) -> Result<()> {
+    for directory in [record_directory(composite), directory(composite)] {
+        match fs::remove_dir_all(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", directory.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn runs_path(composite: &str, service: &str) -> PathBuf {
+    directory(composite).join(format!("{}.runs", unit_path(service)))
+}
+
+/// The instances that passed their condition and have not stopped since.
+pub(crate) fn runs(composite: &str, service: &str) -> Result<BTreeMap<String, Run>> {
+    let path = runs_path(composite, service);
+    match fs::read(&path) {
+        // A half-written file cannot be: it is replaced whole.
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn write_runs(composite: &str, service: &str, runs: &BTreeMap<String, Run>) -> Result<()> {
+    replace(&runs_path(composite, service), &serde_json::to_vec(runs)?)
+}
+
+/// Replaces a file in `/run` whole; it does not outlive a reboot, so no flush.
+fn replace(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path.parent().context("a file in a directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temporary = parent.join(format!(
+        ".{}.new",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .context("a file name")?
+    ));
+    fs::write(&temporary, contents).with_context(|| format!("writing {}", temporary.display()))?;
+    fs::rename(&temporary, path).with_context(|| format!("saving {}", path.display()))
+}
+
+/// `cix instance-hook`. A hook never takes a healthy service down: the condition exits
+/// with 1 only for "not wanted" and with 255 on an error, so that systemd tries the start
+/// again; the others may fail without touching the program.
+pub(crate) fn hook(composite: &str, service: &str, instance: &str, event: &str) -> Result<()> {
+    if !INSTANCES.contains(&instance) {
+        bail!("{instance:?} is not an instance");
+    }
+    match event {
+        "condition" => match condition(composite, service, instance) {
+            Ok(Condition::Start) => Ok(()),
+            Ok(Condition::NotWanted) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                std::process::exit(255)
+            }
+        },
+        "ready" => ready(composite, service, instance),
+        "stopped" => stopped(composite, service, instance),
+        _ => bail!("{event:?} is not an instance hook"),
+    }
+}
+
+/// What the condition hook answers systemd.
+pub(crate) enum Condition {
+    Start,
+    NotWanted,
+}
+
+/// `ExecCondition=`: only the target and the candidate may start. It writes the role it
+/// decided on for the process, and records the run.
+pub(crate) fn condition(composite: &str, service: &str, instance: &str) -> Result<Condition> {
+    let _lock = lock(composite, service)?;
+    let place = read_record(composite, service)?
+        .with_context(|| format!("no record of the instances of {service}"))?;
+    let role = if place.target == instance {
+        "target"
+    } else if place.candidate.as_deref() == Some(instance) {
+        "candidate"
+    } else {
+        return Ok(Condition::NotWanted);
+    };
+    replace(
+        &env_file(composite, service, instance),
+        format!("CIX_ROLE={role}\n").as_bytes(),
+    )?;
+    let mut runs = runs(composite, service)?;
+    runs.insert(
+        instance.to_owned(),
+        Run {
+            invocation: std::env::var("INVOCATION_ID").unwrap_or_default(),
+            ready: false,
+        },
+    );
+    write_runs(composite, service, &runs)?;
+    Ok(Condition::Start)
+}
+
+/// `ExecStartPost=`: the candidate that says `READY` becomes the target, and the deploy
+/// completes when every service has handed over.
+pub(crate) fn ready(composite: &str, service: &str, instance: &str) -> Result<()> {
+    {
+        let _lock = lock(composite, service)?;
+        let mut runs = runs(composite, service)?;
+        runs.entry(instance.to_owned()).or_default().ready = true;
+        write_runs(composite, service, &runs)?;
+        let mut place = read_record(composite, service)?
+            .with_context(|| format!("no record of the instances of {service}"))?;
+        if place.candidate.as_deref() == Some(instance) {
+            place.target = instance.to_owned();
+            place.candidate = None;
+            write_record(composite, service, &place)?;
+        }
+    }
+    crate::activation::complete_after_release(composite);
+    Ok(())
+}
+
+/// `ExecStopPost=`: a candidate that stops is no longer one. A target that leaves by
+/// itself while the other one lives hands over to it; an operator's stop or a shutdown
+/// (a pending job) changes nothing.
+pub(crate) fn stopped(composite: &str, service: &str, instance: &str) -> Result<()> {
+    {
+        let _lock = lock(composite, service)?;
+        let mut runs = runs(composite, service)?;
+        runs.remove(instance);
+        write_runs(composite, service, &runs)?;
+        let mut place = read_record(composite, service)?
+            .with_context(|| format!("no record of the instances of {service}"))?;
+        let variable = |name: &str| std::env::var(name).unwrap_or_default();
+        let result = variable("SERVICE_RESULT");
+        // Lack of memory stops a service with SIGTERM, so its status can be 0 too: the
+        // result tells. An exit before READY is a "protocol" failure to systemd.
+        let voluntary = variable("EXIT_CODE") == "exited"
+            && variable("EXIT_STATUS") == "0"
+            && (result == "success" || result == "protocol");
+        let other = Place::other(instance);
+        if place.candidate.as_deref() == Some(instance) {
+            place.candidate = None;
+            write_record(composite, service, &place)?;
+        } else if place.target == instance && voluntary && runs.contains_key(other) {
+            let unit = unit_name(
+                &crate::activation::service_unit_name(composite, service),
+                instance,
+            );
+            let job = host::command("systemctl", &["show", "-P", "Job", &unit])?;
+            let job = String::from_utf8_lossy(&job.stdout);
+            if job.trim().is_empty() || result == "protocol" {
+                place.target = other.to_owned();
+                if place.candidate.as_deref() == Some(other) {
+                    place.candidate = None;
+                }
+                write_record(composite, service, &place)?;
+            }
+        }
+    }
+    crate::activation::complete_after_release(composite);
+    Ok(())
+}
+
+/// What converge does with the instances of a generation.
+#[derive(Debug, Default)]
+pub(crate) struct Plan {
+    /// Each instance unit that runs or is about to, and the generation it links into.
+    pub(crate) links: BTreeMap<String, PathBuf>,
+    /// The target instances, which converge starts.
+    pub(crate) targets: BTreeSet<String>,
+    /// The services whose instance in the goal differs from their target's.
+    pub(crate) handovers: BTreeSet<String>,
+    /// What a running instance needs, by the service it belongs to.
+    needs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Reads, or for a new service writes, each record: blue is the first target. A
+/// candidate that no longer runs is dropped. The target links into `goal` when its text
+/// there is the same, else into its own generation.
+pub(crate) fn plan(composite: &str, goal: &Path, manifest: &Manifest) -> Result<Plan> {
+    let mut plan = Plan::default();
+    for (service, units) in services(manifest) {
+        let _lock = lock(composite, &service)?;
+        let runs = runs(composite, &service)?;
+        let mut place = match read_record(composite, &service)? {
+            Some(place) => place,
+            None => {
+                let place = Place {
+                    target: INSTANCES[0].to_owned(),
+                    candidate: None,
+                    generation: BTreeMap::from([(INSTANCES[0].to_owned(), goal.to_path_buf())]),
+                };
+                write_record(composite, &service, &place)?;
+                place
+            }
+        };
+        if place
+            .candidate
+            .as_ref()
+            .is_some_and(|candidate| !runs.contains_key(candidate))
+        {
+            place.candidate = None;
+            write_record(composite, &service, &place)?;
+        }
+        let target = &units[&place.target];
+        let own = &place.generation[&place.target];
+        let source = if same_text(goal, own, target)? {
+            goal.to_path_buf()
+        } else {
+            plan.handovers.insert(service.clone());
+            own.clone()
+        };
+        plan.links.insert(target.clone(), source);
+        plan.targets.insert(target.clone());
+        for (instance, unit) in &units {
+            if *instance != place.target && runs.contains_key(instance) {
+                if let Some(generation) = place.generation.get(instance) {
+                    plan.links.insert(unit.clone(), generation.clone());
+                }
+            }
+        }
+        if !runs.is_empty() {
+            plan.needs.insert(
+                service,
+                crate::activation::unit_text(goal, target)?
+                    .iter()
+                    .filter_map(|line| line.strip_prefix("Requires="))
+                    .flat_map(|value| value.split(' ').map(str::to_owned))
+                    .collect(),
+            );
+        }
+    }
+    Ok(plan)
+}
+
+fn same_text(one: &Path, other: &Path, unit: &str) -> Result<bool> {
+    Ok(one == other
+        || crate::activation::unit_text(one, unit)? == crate::activation::unit_text(other, unit)?)
+}
+
+/// CIP-116 §3.4: nothing that cix restarts takes an instance along.
+pub(crate) fn refuse_restarts_under(plan: &Plan, restarts: &BTreeSet<String>) -> Result<()> {
+    for (service, needs) in &plan.needs {
+        let taken = needs.intersection(restarts).cloned().collect::<Vec<_>>();
+        if !taken.is_empty() {
+            bail!(
+                "this change restarts {}, which the running instances of {service} need, and a restart would take them along; with handover cix refuses such a change (CIP-116)",
+                taken.join(" ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// At a commit of `goal`: each target whose text there is the same now counts as
+/// running `goal`, and records of services that `goal` no longer hands over go.
+pub(crate) fn advance(composite: &str, goal: &Path, manifest: &Manifest) -> Result<()> {
+    let services = services(manifest);
+    for (service, units) in &services {
+        let _lock = lock(composite, service)?;
+        let Some(mut place) = read_record(composite, service)? else {
+            continue;
+        };
+        let own = place.generation[&place.target].clone();
+        if place.candidate.is_none() && same_text(goal, &own, &units[&place.target])? && own != goal
+        {
+            place
+                .generation
+                .insert(place.target.clone(), goal.to_path_buf());
+            write_record(composite, service, &place)?;
+        }
+    }
+    for service in records(composite)?.into_keys() {
+        if !services.keys().any(|kept| unit_path(kept) == service) {
+            let path = record_path(composite, &service);
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the other instance of each service in `services` its candidate, from `goal`,
+/// and returns those units with the generation they link into. The record is written
+/// before any of them starts.
+pub(crate) fn begin(
+    composite: &str,
+    goal: &Path,
+    services: &BTreeSet<String>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut candidates = BTreeMap::new();
+    for service in services {
+        let _lock = lock(composite, service)?;
+        let mut place = read_record(composite, service)?
+            .with_context(|| format!("no record of the instances of {service}"))?;
+        let other = Place::other(&place.target);
+        place.candidate = Some(other.to_owned());
+        place
+            .generation
+            .insert(other.to_owned(), goal.to_path_buf());
+        write_record(composite, service, &place)?;
+        candidates.insert(
+            unit_name(
+                &crate::activation::service_unit_name(composite, service),
+                other,
+            ),
+            goal.to_path_buf(),
+        );
+    }
+    Ok(candidates)
+}
+
+/// Each candidate stops being one, so that its `READY` changes nothing; returns their
+/// units, for the caller to stop.
+pub(crate) fn withdraw(composite: &str) -> Result<BTreeSet<String>> {
+    let mut units = BTreeSet::new();
+    for service in records(composite)?.into_keys() {
+        let _lock = lock(composite, &service)?;
+        let Some(mut place) = read_record(composite, &service)? else {
+            continue;
+        };
+        if let Some(candidate) = place.candidate.take() {
+            write_record(composite, &service, &place)?;
+            units.insert(unit_name(
+                &crate::activation::service_unit_name(composite, &service),
+                &candidate,
+            ));
+        }
+    }
+    Ok(units)
+}
+
+/// An up or a rollback while a candidate runs is refused (CIP-116 §3.4).
+pub(crate) fn refuse_overlap(composite: &str) -> Result<()> {
+    for (service, place) in records(composite)? {
+        if let Some(candidate) = &place.candidate {
+            if runs(composite, &service)?.contains_key(candidate) {
+                bail!(
+                    "{service} of {composite} is handing over from {} to {candidate}; wait for its READY, or run cix rollback {composite} to stop {candidate}",
+                    place.target
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every generation a record names: an instance may run from it.
+pub(crate) fn generations(composite: &str) -> Result<BTreeSet<PathBuf>> {
+    Ok(records(composite)?
+        .into_values()
+        .flat_map(|place| place.generation.into_values())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instance_keeps_what_the_service_shares_and_owns_its_run_directory() {
+        let service = "[Unit]\nDescription=cix run: alerts\nStartLimitIntervalSec=0\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestart=on-failure\nRestartSec=1s\nTimeoutStartSec=30s\nDynamicUser=yes\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\n";
+        let hook = [
+            "/nix/store/c/bin/cix",
+            "instance-hook",
+            "w",
+            "alerts",
+            "green",
+        ]
+        .map(String::from);
+        let text = render(
+            service,
+            "cix-w-alerts",
+            Path::new("/run/cix-compose/w/instances/alerts@green.env"),
+            &hook,
+            "green",
+        );
+        assert_eq!(
+            text,
+            "[Unit]\nStartLimitIntervalSec=0\nDescription=cix run: alerts (green)\nPartOf=cix-w.target\n\n[Service]\nType=notify\nRestartSec=1s\nDynamicUser=yes\nUser=cix-w-alerts\nStateDirectory=cix-w-alerts cix-w-alerts/var/lib/alerts\nBindPaths=/var/lib/cix-w-alerts/var/lib/alerts:/var/lib/alerts\nRuntimeDirectory=cix-w-alerts@green/run/alerts cix-w-alertsx/run/a\nBindPaths=/run/cix-w-alerts@green/run/alerts:/run/alerts\nBindPaths=/run/cix-w-edge-db:/run/db:rbind\nExecStart=\"/nix/store/x/bin/alerts\"\nRestart=always\nTimeoutStartSec=infinity\nEnvironment=CIX_INSTANCE=green\nEnvironmentFile=-/run/cix-compose/w/instances/alerts@green.env\nExecCondition=+/nix/store/c/bin/cix instance-hook w alerts green condition\nExecStartPost=-+/nix/store/c/bin/cix instance-hook w alerts green ready\nExecStopPost=-+/nix/store/c/bin/cix instance-hook w alerts green stopped\n"
+        );
+        assert_eq!(
+            unit_name("cix-w-alerts.service", "blue"),
+            "cix-w-alerts@blue.service"
+        );
+    }
+}

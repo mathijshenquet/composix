@@ -66,6 +66,15 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Runs a hook of an instance of a service with handover. Internal: the
+    /// instance units run it (CIP-116).
+    #[command(hide = true)]
+    InstanceHook {
+        composite: String,
+        service: String,
+        instance: String,
+        event: String,
+    },
     /// Drop older generations and their GC roots; the active one always stays.
     Prune {
         /// Composite name; defaults to every composite on this host.
@@ -180,6 +189,12 @@ impl Command {
             ),
             Self::Rollback { name } => crate::rollback(&name),
             Self::Activate { names, all } => crate::activate(&names, all),
+            Self::InstanceHook {
+                composite,
+                service,
+                instance,
+                event,
+            } => crate::instances::hook(&composite, &service, &instance, &event),
             Self::Prune { name, keep } => crate::prune(name.as_deref(), keep),
         }
     }
