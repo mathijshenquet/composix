@@ -15,7 +15,7 @@ only that one does the work. **The program decides when the lease moves.** cix
 starts the new version, waits for it, and remembers which one to start after a
 reboot.
 
-The program keeps six promises:
+The program keeps seven promises:
 
 1. It says `READY=1` when it holds the lease, and not before.
 2. As `candidate` it waits for the lease, or asks the holder for it.
@@ -24,6 +24,9 @@ The program keeps six promises:
 4. It exits with status 0 when it has given the lease away and is done.
 5. Two instances are never active together.
 6. The lease ends when its holder dies.
+7. It exits when it gets SIGTERM. In its own PID namespace the program is
+   process 1, and the kernel gives process 1 no signal that it does not handle:
+   without a handler it would ignore the stop signal.
 
 cix tells the program which case it is in, in `CIX_ROLE`.
 
@@ -42,6 +45,7 @@ holder sees the file, stops sending, and lets go.
 #!/usr/bin/env python3
 import fcntl
 import os
+import signal
 import socket
 import sys
 import time
@@ -63,6 +67,7 @@ def log(event):
         file.write(f"{time.time():.3f} {VERSION} {event}\n")
 
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # promise 7
 lease = open(f"{STATE}/lease", "a")
 asked = f"{STATE}/asked"
 if candidate:
