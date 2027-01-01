@@ -143,6 +143,7 @@
           systemdPackage = systemd257;
         };
         scenario-secrets = import ./nix/scenarios/secrets.nix { inherit pkgs cix; };
+        scenario-control-socket = import ./nix/scenarios/control-socket.nix { inherit pkgs cix; };
         scenario-host-surface = import ./nix/scenarios/host-surface.nix { inherit pkgs cix; };
         scenario-adopt-state = import ./nix/scenarios/adopt-state.nix { inherit pkgs cix; };
         scenario-dirs2 = import ./nix/scenarios/dirs2.nix { inherit pkgs cix; };
