@@ -15,7 +15,8 @@ let
   python = pkgs.python3;
   inherit (scenario) lease;
   # Both instances bind the port with SO_REUSEPORT; nothing tells the old one
-  # to leave, so only `retire` ends it.
+  # to leave, so only `retire` ends it. It says READY itself once it listens: a
+  # probe on the shared port would be answered by the old one too.
   web = pkgs.runCommand "handover-web" { } ''
     mkdir -p "$out/opt/web"
     cat > "$out/opt/web/web.py" <<'PY'
@@ -57,11 +58,15 @@ let
 
 
     signal.signal(signal.SIGTERM, term)
+    server = Server(("127.0.0.1", 18300), Handler)
+    address = os.environ["NOTIFY_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", "\0" + address[1:] if address[0] == "@" else address)
     log("serves")
-    Server(("127.0.0.1", 18300), Handler).serve_forever()
+    server.serve_forever()
     PY
     cat > "$out/cix-manifest.json" <<EOF
-    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"ports":{"http":{"value":18300,"protocol":"tcp"}},"env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"]},"readiness":{"type":"http","target":"http://127.0.0.1:18300/","timeout":"30s"}}
+    {"cixManifest":0,"start":["${python}/bin/python3","opt/web/web.py"],"mounts":["/opt/web"],"ports":{"http":{"value":18300,"protocol":"tcp"}},"env":{"VERSION":{"default":"v1"}},"dirs":{"state":["/var/lib/web"]},"readiness":{"type":"notify","timeout":"30s"}}
     EOF
   '';
 in

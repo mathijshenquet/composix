@@ -405,10 +405,20 @@ impl TreeBuilder<'_> {
                     declaration.item
                 );
             }
-            if service.readiness.is_none() {
+            let Some(readiness) = &service.readiness else {
                 bail!(
                     "children.{path}.handover: {} declares no READINESS, so nothing would say READY and no instance would ever take over",
                     declaration.item
+                );
+            };
+            if readiness.probe.probe_type != cix_manifest::ProbeType::Notify {
+                bail!(
+                    "children.{path}.handover: {} says READY by a {} probe, which the old instance answers too, since both share the network; with handover the program says READY itself (READINESS notify) once it holds the lease",
+                    declaration.item,
+                    match readiness.probe.probe_type {
+                        cix_manifest::ProbeType::Http => "http",
+                        _ => "tcp",
+                    }
                 );
             }
             if let Some(listener) = service.listeners.keys().next() {
@@ -1488,6 +1498,31 @@ mod tests {
             .unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("declares no READINESS"), "{error}");
+
+        for (kind, target) in [
+            ("http", "http://127.0.0.1:8080/"),
+            ("tcp", "tcp://127.0.0.1:8080"),
+        ] {
+            let probed = write_item(
+                directory.path(),
+                kind,
+                &item_spec(&format!(
+                    r#""start":["/nix/store/fake/bin/app"],"readiness":{{"type":"{kind}","target":"{target}","timeout":"30s"}}"#
+                )),
+            );
+            let error = check_children(
+                &probed,
+                &format!(r#"{{"alerts":{{"item":"{kind}:v1","handover":{{}}}}}}"#),
+            )
+            .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&format!(
+                    "says READY by a {kind} probe, which the old instance answers too"
+                )),
+                "{error}"
+            );
+        }
 
         let listening = write_item(
             directory.path(),
