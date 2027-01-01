@@ -190,7 +190,7 @@ pub(crate) fn watch_handovers(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     let mut announced = false;
-    loop {
+    'watch: loop {
         // The goal can be active already while an instance hands back to it.
         let settled = services.iter().try_fold(true, |settled, service| {
             Ok::<_, anyhow::Error>(
@@ -217,7 +217,20 @@ pub(crate) fn watch_handovers(
             if place.candidate.is_none() && place.generation[&place.target] != goal {
                 let _composite = Lock::composite(name)?;
                 let host = Lock::host()?;
-                let active = activation::return_to_active(&Layout::system(), &host, name)?;
+                let layout = Layout::system();
+                // While this waited for the lock, a later up or rollback may have opened
+                // a change of its own, with a candidate that this must not stop.
+                if activation::pending(&layout, name)?.as_deref() != Some(goal) {
+                    bail!(
+                        "a later cix up or cix rollback of {name} took over before {service} said READY; this one changed nothing"
+                    );
+                }
+                let place = instances::read_record(name, service)?
+                    .with_context(|| format!("the record of {service} is gone"))?;
+                if place.candidate.is_some() || place.generation[&place.target] == goal {
+                    continue 'watch;
+                }
+                let active = activation::return_to_active(&layout, &host, name)?;
                 bail!(
                     "the new instance of {service} exited before it said READY; {} stays the target, and {name} returned to the active generation {}",
                     place.target,
