@@ -153,7 +153,9 @@ pub fn remove(options: &ClosedRootOptions) -> Result<()> {
     }
 }
 
-pub fn write_nss_for_directory(identity: &str, directory: &Path) -> Result<()> {
+/// `nss` holds the two files that the unit mounts at `/etc`. The launcher runs this on the
+/// mounts of the host; a user manager, and a debug build, run it on those of the unit.
+pub fn write_nss_for_directory(identity: &str, directory: &Path, nss: &Path) -> Result<()> {
     validate_identity(identity)?;
     let metadata = fs::metadata(directory).with_context(|| {
         format!(
@@ -165,8 +167,9 @@ pub fn write_nss_for_directory(identity: &str, directory: &Path) -> Result<()> {
     let uid = metadata.uid();
     let gid = metadata.gid();
     let (passwd, group) = synthetic_nss(identity, uid, gid);
-    write_nss_file(Path::new("/etc/passwd"), &passwd)?;
-    write_nss_file(Path::new("/etc/group"), &group)
+    let nss = if nss.is_dir() { nss } else { Path::new("/etc") };
+    write_nss_file(&nss.join("passwd"), &passwd)?;
+    write_nss_file(&nss.join("group"), &group)
 }
 
 fn write_nss_file(path: &Path, contents: &str) -> Result<()> {

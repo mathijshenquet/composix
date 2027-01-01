@@ -35,6 +35,20 @@ fn fixture() -> (Spec, ResolvedConfig) {
 }
 
 #[test]
+fn no_value_adds_a_line_to_a_unit() {
+    let environment = [("A".to_owned(), "x\nUser=root\ry".to_owned())];
+    let argv = ["/bin/app".to_owned(), "a\nb".to_owned()];
+    let text = render("s", &argv, &environment, &[], &[]).unwrap();
+    assert!(
+        text.contains("ExecStart=\"/bin/app\" \"a\\nb\"\nEnvironment=\"A=x\\nUser=root\\ry\"\n"),
+        "{text}"
+    );
+    let property = [("BindPaths".to_owned(), "/a\nUser=root".to_owned())];
+    assert!(render("s", &argv, &[], &property, &[]).is_err());
+    assert!(render("s", &argv, &[], &[], &property).is_err());
+}
+
+#[test]
 fn closed_root_snapshots_cover_claims_dirs_materializations_and_modes() {
     let spec = Spec::from_slice(
             br#"{"cixManifest":0,"start":["bin/app"],"dirs":{"state":["/var/lib/app"],"cache":["/cache"],"logs":["/var/log/app"],"config":["/etc/app"],"run":["/run/app"]},"claims":["egress","gpu",{"device":"/dev/cix-device"}],"shm":"64M"}"#,
